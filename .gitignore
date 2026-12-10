@@ -1,0 +1,29 @@
+# Local user runtime data, settings & SQLite ledger
+data/
+logs/
+*.log
+*.db
+*.db-wal
+*.db-shm
+
+# Embedded portable Python runtime & build artifacts
+runtime/
+*.exe
+*.zip
+
+# Python caches & packaging artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Environment & OS files
+.env
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+desktop.ini

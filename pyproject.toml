@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tidydrive"
+version = "0.1.0"
+description = "TidyDrive · 磁盘轻收纳 — AI-assisted multi-drive disk insight, safe cleanup, and lossless C-drive migration tool with modular switchboard and built-in MCP server."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+tidydrive = "disk_cleaner.app:main"
+tidydrive-mcp = "disk_cleaner.mcp_server:main"
+disk-cleaner = "disk_cleaner.app:main"
+disk-cleaner-mcp = "disk_cleaner.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+disk_cleaner = ["ui/*.html"]

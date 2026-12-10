@@ -1,0 +1,414 @@
+{
+  "rules": [
+    {
+      "id": "win_user_temp",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "用户临时目录 (AppData\\Local\\Temp)",
+      "path": "%LOCALAPPDATA%\\Temp",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "Windows 与应用临时解压/缓存文件，可安全清理（正在占用的会自动跳过）。"
+    },
+    {
+      "id": "win_system_temp",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "系统临时目录 (Windows\\Temp)",
+      "path": "C:\\Windows\\Temp",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "系统服务临时文件，清理时自动跳过当前被占用的文件。"
+    },
+    {
+      "id": "win_d3d_cache",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "DirectX 着色器缓存 (D3DSCache)",
+      "path": "%LOCALAPPDATA%\\D3DSCache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "系统与游戏编译的图形着色器缓存，清理后按需自动再生。"
+    },
+    {
+      "id": "win_nvidia_dxcache",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "NVIDIA DX 着色器缓存 (NVIDIA\\DXCache)",
+      "path": "%LOCALAPPDATA%\\NVIDIA\\DXCache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "显卡 DirectX 着色器缓存，清理安全（正在运行的游戏条目会自动跳过）。"
+    },
+    {
+      "id": "win_nvidia_glcache",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "NVIDIA OpenGL 缓存 (NVIDIA\\GLCache)",
+      "path": "%LOCALAPPDATA%\\NVIDIA\\GLCache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "显卡 OpenGL 着色器编译缓存，可安全清理。"
+    },
+    {
+      "id": "win_crash_dumps",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "应用崩溃转储文件 (CrashDumps)",
+      "path": "%LOCALAPPDATA%\\CrashDumps",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "软件闪退时生成的大体积 .dmp 故障转储文件，通常可放心清理。"
+    },
+    {
+      "id": "win_update_download",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "Windows 更新下载缓存",
+      "path": "C:\\Windows\\SoftwareDistribution\\Download",
+      "risk": "L2",
+      "action": "clean_children",
+      "reason": "历史 Windows Update 安装包缓存；确认当前不在安装系统更新后再清理。"
+    },
+    {
+      "id": "win_minidump",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "系统崩溃转储 (Minidump)",
+      "path": "C:\\Windows\\Minidump",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "历史蓝屏/崩溃小转储日志，排查完故障后可清理。"
+    },
+    {
+      "id": "lark_aha_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "飞书本地资源缓存 (LarkShell\\aha)",
+      "path": "%APPDATA%\\LarkShell\\aha",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "飞书静态/图片/富文本离线缓存，实测常达数 GB，清理后按需重新拉取。"
+    },
+    {
+      "id": "quark_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "夸克浏览器媒体与网页缓存",
+      "path": "%LOCALAPPDATA%\\Quark\\User Data\\Default\\Cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "仅清理纯 Cache 子目录，严格保留书签、扩展与账号登录态。"
+    },
+    {
+      "id": "quark_code_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "夸克浏览器 JS 编译缓存 (Code Cache)",
+      "path": "%LOCALAPPDATA%\\Quark\\User Data\\Default\\Code Cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "可再生 V8 字节码缓存，不影响登录状态与书签。"
+    },
+    {
+      "id": "quark_sw_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "夸克浏览器离线脚本缓存 (CacheStorage)",
+      "path": "%LOCALAPPDATA%\\Quark\\User Data\\Default\\Service Worker\\CacheStorage",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "网页 PWA 离线资源缓存，清理不影响登录状态与收藏夹。"
+    },
+    {
+      "id": "jianying_log",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "剪映运行日志 (JianyingPro Log)",
+      "path": "%LOCALAPPDATA%\\JianyingPro\\User Data\\Log",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "剪映历史运行日志，不动工程草稿 Projects。"
+    },
+    {
+      "id": "jianying_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "剪映媒体解码缓存 (JianyingPro Cache)",
+      "path": "%LOCALAPPDATA%\\JianyingPro\\User Data\\Cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "波形与缩略图解码缓存，可由工程重新生成，不影响草稿正文。"
+    },
+    {
+      "id": "edge_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "Edge 浏览器缓存 (Cache_Data)",
+      "path": "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Cache\\Cache_Data",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "Edge 网页静态缓存，不触碰 Cookie 与收藏夹。"
+    },
+    {
+      "id": "edge_code_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "Edge JS 编译缓存 (Code Cache)",
+      "path": "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Code Cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "Edge 浏览器脚本编译缓存，打开网页会自动重建。"
+    },
+    {
+      "id": "chrome_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "Chrome 浏览器缓存 (Cache_Data)",
+      "path": "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Cache\\Cache_Data",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "Chrome 网页静态缓存，不触碰 Cookie 与收藏夹。"
+    },
+    {
+      "id": "chrome_code_cache",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "Chrome JS 编译缓存 (Code Cache)",
+      "path": "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Code Cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "Chrome 浏览器脚本编译缓存，不触碰登录态与书签。"
+    },
+    {
+      "id": "downloads_old_installers",
+      "module": "system_app_cache",
+      "category": "app",
+      "name": "下载目录 30 天以上旧安装包/压缩包",
+      "path": "%USERPROFILE%\\Downloads",
+      "risk": "L2",
+      "action": "clean_old_installers",
+      "min_age_days": 30,
+      "reason": "按微软存储感知策略：仅匹配超过 30 天未动过的 .exe/.msi/.zip/.7z/.rar/.iso 旧安装包，绝不碰近期下载与文档图片。"
+    },
+    {
+      "id": "win_hiberfil",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "Windows 休眠文件 (hiberfil.sys)",
+      "path": "C:\\hiberfil.sys",
+      "risk": "L3",
+      "action": "inspect_only",
+      "reason": "系统休眠/快速启动保留文件（不可直接删除）。如不需要休眠，可在管理员终端执行 powercfg -h off 释放。"
+    },
+    {
+      "id": "win_old_backup",
+      "module": "system_app_cache",
+      "category": "system",
+      "name": "系统更新备份 (Windows.old)",
+      "path": "C:\\Windows.old",
+      "risk": "L3",
+      "action": "inspect_only",
+      "reason": "Windows 大版本升级回退备份；如确定不再回退旧系统，建议通过 Windows 设置 -> 存储 -> 临时文件安全清理。"
+    },
+    {
+      "id": "tencent_roaming_data",
+      "module": "system_app_cache",
+      "category": "migrate",
+      "name": "微信/QQ Roaming 数据目录",
+      "path": "%APPDATA%\\Tencent",
+      "risk": "L3",
+      "action": "migrate_candidate",
+      "reason": "含聊天记录与接收文件，禁止自动删除；建议先在应用内清理缓存或使用无损搬家去 E 盘。"
+    },
+    {
+      "id": "wechat_docs_files",
+      "module": "system_app_cache",
+      "category": "migrate",
+      "name": "微信文档默认目录 (WeChat Files)",
+      "path": "%USERPROFILE%\\Documents\\WeChat Files",
+      "risk": "L3",
+      "action": "migrate_candidate",
+      "reason": "存放微信收发文件与历史聊天附件，禁止直接删除；建议在微信设置更改存储位置或无损搬家。"
+    },
+    {
+      "id": "xwechat_docs_files",
+      "module": "system_app_cache",
+      "category": "migrate",
+      "name": "新版微信数据目录 (xwechat_files)",
+      "path": "%USERPROFILE%\\Documents\\xwechat_files",
+      "risk": "L3",
+      "action": "migrate_candidate",
+      "reason": "新版微信 PC 端接收文件与数据库目录，禁止直接删除；建议迁移至 E/F 盘。"
+    },
+    {
+      "id": "scoop_pkg_cache",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "Scoop 安装包缓存 (scoop\\cache)",
+      "path": "%USERPROFILE%\\scoop\\cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "Scoop 下载过的历史安装压缩包缓存，清理不影响已装软件运行。"
+    },
+    {
+      "id": "vscode_cache",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "VS Code 界面缓存 (Code\\Cache)",
+      "path": "%APPDATA%\\Code\\Cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "VS Code 缓存文件，不影响工作区配置、打开历史与已装插件。"
+    },
+    {
+      "id": "vscode_cached_data",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "VS Code 编译缓存 (Code\\CachedData)",
+      "path": "%APPDATA%\\Code\\CachedData",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "VS Code 历史版本 V8 编译缓存，可放心清理。"
+    },
+    {
+      "id": "vscode_vsix_cache",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "VS Code 旧扩展包缓存 (CachedExtensionVSIXs)",
+      "path": "%APPDATA%\\Code\\CachedExtensionVSIXs",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "扩展安装更新后残留的 VSIX 压缩包，删除不影响已安装插件。"
+    },
+    {
+      "id": "cursor_cache",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "Cursor 缓存目录 (Cursor\\Cache)",
+      "path": "%APPDATA%\\Cursor\\Cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "Cursor 编辑器静态缓存，不影响设置与扩展。"
+    },
+    {
+      "id": "npm_cache_local",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "npm 本地下载缓存 (Local\\npm-cache)",
+      "path": "%LOCALAPPDATA%\\npm-cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "reason": "npm 包下载 tarballs 缓存，可随时按需重新下载。"
+    },
+    {
+      "id": "pnpm_store_cache",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "pnpm 包存储缓存 (pnpm\\store)",
+      "path": "%LOCALAPPDATA%\\pnpm\\store",
+      "risk": "L2",
+      "action": "clean_children",
+      "reason": "pnpm 全局硬链接包存储库，清理后下次 pnpm install 会重新拉取。"
+    },
+    {
+      "id": "playwright_browsers",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "Playwright 浏览器内核缓存 (ms-playwright)",
+      "path": "%LOCALAPPDATA%\\ms-playwright",
+      "risk": "L2",
+      "action": "clean_children",
+      "reason": "自动化测试下载的多版本 Chromium/Firefox 内核（通常数 GB），不跑测试可清理。"
+    },
+    {
+      "id": "uv_cache",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "uv Python 包缓存 (Local\\uv\\cache)",
+      "path": "%LOCALAPPDATA%\\uv\\cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "env_var": "UV_CACHE_DIR",
+      "env_example": "{DATA_DRIVE}\\DevCache\\uv",
+      "reason": "uv 解压与 wheel 缓存；建议清理后配合环境变量 UV_CACHE_DIR 重定向到数据盘。"
+    },
+    {
+      "id": "pip_cache",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "pip 下载缓存 (Local\\pip\\Cache)",
+      "path": "%LOCALAPPDATA%\\pip\\Cache",
+      "risk": "L1",
+      "action": "clean_children",
+      "env_var": "PIP_CACHE_DIR",
+      "env_example": "{DATA_DRIVE}\\DevCache\\pip",
+      "reason": "pip wheel 与 http 缓存，删除不影响已安装 Python 环境；可设 PIP_CACHE_DIR 改存数据盘。"
+    },
+    {
+      "id": "huggingface_hub_cache",
+      "module": "dev_ai_cache",
+      "category": "migrate",
+      "name": "Hugging Face 模型仓库缓存",
+      "path": "%USERPROFILE%\\.cache\\huggingface\\hub",
+      "risk": "L2",
+      "action": "migrate_candidate",
+      "env_var": "HF_HOME",
+      "env_example": "{DATA_DRIVE}\\AI_Models\\huggingface",
+      "reason": "本地大模型权重缓存，体积极大；建议按单个模型核验删除或设 HF_HOME 迁移至数据盘。"
+    },
+    {
+      "id": "ollama_models",
+      "module": "dev_ai_cache",
+      "category": "migrate",
+      "name": "Ollama 本地模型目录 (.ollama)",
+      "path": "%USERPROFILE%\\.ollama\\models",
+      "risk": "L2",
+      "action": "migrate_candidate",
+      "env_var": "OLLAMA_MODELS",
+      "env_example": "{DATA_DRIVE}\\AI_Models\\ollama",
+      "reason": "Ollama 模型权重，建议设置 OLLAMA_MODELS 迁移到独立数据盘。"
+    },
+    {
+      "id": "app_upgrade_leftovers",
+      "module": "dev_ai_cache",
+      "category": "dev",
+      "name": "用户目录软件升级残留 (*.new*)",
+      "path": "%LOCALAPPDATA%\\Programs",
+      "glob": "*.new*",
+      "risk": "L2",
+      "action": "clean_glob",
+      "reason": "部分桌面应用升级后遗留的旧版解包副本，确认新版正常运行后可移入回收站。"
+    },
+    {
+      "id": "c_appdata_ollama_app",
+      "module": "c_drive_migrator",
+      "category": "migrate",
+      "name": "Ollama C 盘程序目录",
+      "path": "%LOCALAPPDATA%\\Programs\\Ollama",
+      "risk": "L3",
+      "action": "migrate_candidate",
+      "reason": "位于 C 盘用户目录的程序本体，可评估无损迁往独立数据盘。"
+    },
+    {
+      "id": "c_appdata_claude",
+      "module": "c_drive_migrator",
+      "category": "migrate",
+      "name": "Claude 桌面版 C 盘目录",
+      "path": "%LOCALAPPDATA%\\AnthropicClaude",
+      "risk": "L3",
+      "action": "migrate_candidate",
+      "reason": "Electron 桌面客户端位于 C 盘 LocalAppData，可评估无损迁移至独立数据盘。"
+    },
+    {
+      "id": "c_appdata_postman",
+      "module": "c_drive_migrator",
+      "category": "migrate",
+      "name": "Postman C 盘目录",
+      "path": "%LOCALAPPDATA%\\Postman",
+      "risk": "L3",
+      "action": "migrate_candidate",
+      "reason": "位于 C 盘的 Electron 客户端，可评估无损迁移至独立数据盘。"
+    }
+  ]
+}

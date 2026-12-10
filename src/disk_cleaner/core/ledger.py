@@ -1,0 +1,271 @@
+"""SQLite audit ledger, scan snapshot history, and single-use plan store."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from .switchboard import default_project_root
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+class Ledger:
+    """Thread-safe SQLite store for snapshots, plans, audit logs, and migrations."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = db_path or (default_project_root() / "data" / "ledger.db")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout=15000;")
+                yield conn
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS scan_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    drive TEXT NOT NULL,
+                    free_bytes INTEGER NOT NULL,
+                    used_bytes INTEGER NOT NULL,
+                    hotspots_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cleanup_plans (
+                    plan_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    source TEXT NOT NULL,
+                    items_json TEXT NOT NULL,
+                    status TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS operation_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target_path TEXT NOT NULL,
+                    bytes_affected INTEGER NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    detail TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS migration_records (
+                    migration_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    target_path TEXT NOT NULL,
+                    backup_path TEXT NOT NULL,
+                    bytes_copied INTEGER NOT NULL,
+                    status TEXT NOT NULL
+                );
+                """
+            )
+
+    def save_snapshot(
+        self,
+        drive: str,
+        free_bytes: int,
+        used_bytes: int,
+        hotspots: dict[str, int],
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scan_snapshots (created_at, drive, free_bytes, used_bytes, hotspots_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (_utc_iso(), drive.upper(), int(free_bytes), int(used_bytes), json.dumps(hotspots, ensure_ascii=False)),
+            )
+
+    def get_previous_snapshot(self, drive: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT created_at, drive, free_bytes, used_bytes, hotspots_json
+                FROM scan_snapshots
+                WHERE drive = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (drive.upper(),),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "created_at": row["created_at"],
+            "drive": row["drive"],
+            "free_bytes": row["free_bytes"],
+            "used_bytes": row["used_bytes"],
+            "hotspots": json.loads(row["hotspots_json"]),
+        }
+
+    def list_snapshots(self, drive: str = "C:", limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, drive, free_bytes, used_bytes, hotspots_json
+                FROM scan_snapshots
+                WHERE drive = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (drive.upper(), int(limit)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            out.append(
+                {
+                    "id": int(row["id"]),
+                    "created_at": row["created_at"],
+                    "drive": row["drive"],
+                    "free_bytes": int(row["free_bytes"]),
+                    "used_bytes": int(row["used_bytes"]),
+                    "hotspots": json.loads(row["hotspots_json"]),
+                }
+            )
+        return out
+
+    def create_plan(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        source: str = "local",
+        ttl_sec: int = 900,
+    ) -> dict[str, Any]:
+        plan_id = f"plan_{uuid.uuid4().hex[:12]}"
+        created_at = _utc_iso()
+        expires_at = time.time() + ttl_sec
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO cleanup_plans (plan_id, created_at, expires_at, source, items_json, status)
+                VALUES (?, ?, ?, ?, ?, 'pending')
+                """,
+                (plan_id, created_at, expires_at, source, json.dumps(items, ensure_ascii=False)),
+            )
+        return {
+            "plan_id": plan_id,
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "source": source,
+            "status": "pending",
+            "items": items,
+        }
+
+    def get_plan(self, plan_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cleanup_plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+        if not row:
+            return None
+        status = row["status"]
+        if status == "pending" and time.time() > row["expires_at"]:
+            status = "expired"
+        return {
+            "plan_id": row["plan_id"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "source": row["source"],
+            "status": status,
+            "items": json.loads(row["items_json"]),
+        }
+
+    def mark_plan_status(self, plan_id: str, status: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE cleanup_plans SET status = ? WHERE plan_id = ?",
+                (status, plan_id),
+            )
+
+    def record_operation(
+        self,
+        *,
+        action: str,
+        target_path: str,
+        bytes_affected: int,
+        risk_level: str,
+        status: str,
+        detail: str = "",
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO operation_logs
+                    (created_at, action, target_path, bytes_affected, risk_level, status, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (_utc_iso(), action, target_path, int(bytes_affected), risk_level, status, detail),
+            )
+
+    def get_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, action, target_path, bytes_affected, risk_level, status, detail
+                FROM operation_logs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_migration(
+        self,
+        migration_id: str,
+        source_path: str,
+        target_path: str,
+        backup_path: str,
+        bytes_copied: int,
+        status: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO migration_records
+                    (migration_id, created_at, source_path, target_path, backup_path, bytes_copied, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (migration_id, _utc_iso(), source_path, target_path, backup_path, int(bytes_copied), status),
+            )
+
+    def get_migrations(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM migration_records ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_migration(self, migration_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM migration_records WHERE migration_id = ?",
+                (migration_id,),
+            ).fetchone()
+        return dict(row) if row else None

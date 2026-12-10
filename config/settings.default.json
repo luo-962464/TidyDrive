@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "ui": {
+    "theme": "light",
+    "lang": "zh-CN",
+    "default_scan_drive": "C:\\",
+    "default_big_file_mb": 100,
+    "default_dup_min_mb": 20,
+    "disclaimer_accepted_v1": false
+  },
+  "mcp": {
+    "enabled": true,
+    "server_name": "tidydrive"
+  },
+  "scope": {
+    "allowed_drives": [],
+    "preferred_migration_drives": [],
+    "low_space_warning_gb": 20.0,
+    "rule_preview_timeout_sec": 1.2,
+    "rule_preview_max_entries": 25000,
+    "custom_exclusions": [],
+    "custom_migration_presets": []
+  },
+  "ai": {
+    "enabled": true,
+    "active_profile_id": "builtin_offline",
+    "send_filenames": true,
+    "timeout_sec": 25,
+    "profiles": [
+      {
+        "id": "builtin_offline",
+        "name": "内置离线特征识别（免 API）",
+        "provider": "offline",
+        "base_url": "",
+        "model": "builtin-heuristic-v1",
+        "api_key": ""
+      }
+    ]
+  },
+  "custom_rules": [],
+  "modules": {
+    "drive_insight": {
+      "enabled": true,
+      "mcp_read": true,
+      "mcp_propose": false,
+      "label": "全盘空间透视",
+      "description": "查看 C/D/E/F 各盘余量、物理盘归属、历史快照变化与热点目录"
+    },
+    "system_app_cache": {
+      "enabled": true,
+      "mcp_read": true,
+      "mcp_propose": true,
+      "label": "系统与常用软件缓存",
+      "description": "扫描 Temp、更新缓存、飞书/夸克/剪映/浏览器缓存，以及休眠文件只读诊断"
+    },
+    "dev_ai_cache": {
+      "enabled": true,
+      "mcp_read": true,
+      "mcp_propose": true,
+      "label": "开发与 AI 工具缓存",
+      "description": "扫描 npm/pnpm/uv/pip 缓存、散落依赖、Ollama/HF 模型及常见 AI 客户端缓存"
+    },
+    "duplicate_finder": {
+      "enabled": true,
+      "mcp_read": true,
+      "mcp_propose": true,
+      "label": "跨盘重复大文件检测",
+      "description": "支持 czkawka BLAKE3 参照盘保护去重与 Python 三段式 SHA-256 兜底"
+    },
+    "c_drive_migrator": {
+      "enabled": true,
+      "mcp_read": true,
+      "mcp_propose": true,
+      "label": "C 盘无损迁移向导",
+      "description": "环境变量重定向与事务式 robocopy + mklink /J 迁移至 E/F 盘"
+    }
+  },
+  "engines": {
+    "win32_native": {
+      "enabled": true,
+      "label": "内置 Win32 多线程极速引擎 (免装第三方软件)"
+    },
+    "everything_http": {
+      "enabled": false,
+      "url": "http://127.0.0.1:26401",
+      "timeout_sec": 1.5,
+      "label": "Everything 本地 HTTP 加速 (可选)"
+    },
+    "czkawka_cli": {
+      "enabled": false,
+      "exe_path": "",
+      "timeout_sec": 60,
+      "label": "czkawka_cli BLAKE3 加速 (可选)"
+    },
+    "wiztree_csv": {
+      "enabled": false,
+      "exe_path": "",
+      "label": "WizTree CSV 导入解析 (可选)"
+    },
+    "python_fallback": {
+      "enabled": true,
+      "label": "Python 跨平台安全兜底"
+    }
+  }
+}
