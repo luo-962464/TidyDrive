@@ -30,6 +30,20 @@ def measure_tree_bounded(
     root = Path(os.path.expandvars(str(root_path)))
     if not root.exists():
         raise FileNotFoundError(f"Path not found: {root}")
+    if is_reparse_point(root):
+        return {
+            "root": str(root),
+            "measured_bytes": 0,
+            "top_directories": [],
+            "large_files": [],
+            "stats": {
+                "nodes_visited": 0,
+                "truncated": False,
+                "skipped_reparse_points": 1,
+                "permission_or_io_errors": 0,
+                "elapsed_ms": 0.0,
+            },
+        }
 
     excluded_norms = tuple(
         os.path.abspath(os.path.expandvars(p)).rstrip("\\/").lower()
@@ -41,7 +55,10 @@ def measure_tree_bounded(
         if not excluded_norms:
             return False
         norm = os.path.abspath(p).rstrip("\\/").lower()
-        return any(norm == ex or norm.startswith(ex + "\\") for ex in excluded_norms)
+        return any(
+            norm == ex or norm.startswith(ex + os.sep) or norm.startswith(ex + "\\") or norm.startswith(ex + "/")
+            for ex in excluded_norms
+        )
 
     started = time.monotonic()
     nodes_visited = 0
@@ -154,12 +171,20 @@ def find_duplicates_python(
     cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """3-stage duplicate detection: size -> head/tail 64KB hash -> full SHA-256."""
-    min_bytes = max(1, int(min_size_mb)) * 1024 * 1024
-    ref_list = [Path(r).resolve() for r in (reference_dirs or []) if Path(r).exists()]
+    # When min_size_mb <= 0, check non-empty files (>= 1 byte) while avoiding 0-byte placeholder noise.
+    min_bytes = 1 if int(min_size_mb) <= 0 else int(min_size_mb) * 1024 * 1024
+    ref_list: list[Path] = []
+    for raw_r in (reference_dirs or []):
+        cand = Path(os.path.expandvars(str(raw_r)))
+        if cand.exists() and not is_reparse_point(cand):
+            ref_list.append(cand.resolve())
     ref_prefixes = tuple(os.path.abspath(str(r)).rstrip("\\/").lower() for r in ref_list)
     # Process reference dirs first so overlapping paths always retain is_ref=True
-    all_roots = [(r, True) for r in ref_list]
-    all_roots.extend((Path(d).resolve(), False) for d in target_dirs if Path(d).exists())
+    all_roots: list[tuple[Path, bool]] = [(r, True) for r in ref_list]
+    for raw_d in target_dirs:
+        cand = Path(os.path.expandvars(str(raw_d)))
+        if cand.exists() and not is_reparse_point(cand):
+            all_roots.append((cand.resolve(), False))
 
     by_size: dict[int, list[tuple[Path, bool]]] = defaultdict(list)
     seen_paths: set[str] = set()
@@ -195,7 +220,16 @@ def find_duplicates_python(
                                     norm = os.path.abspath(entry.path).lower()
                                     if norm not in seen_paths:
                                         seen_paths.add(norm)
-                                        eff_ref = bool(is_ref or any(norm == rp or norm.startswith(rp + "\\") for rp in ref_prefixes))
+                                        eff_ref = bool(
+                                            is_ref
+                                            or any(
+                                                norm == rp
+                                                or norm.startswith(rp + os.sep)
+                                                or norm.startswith(rp + "\\")
+                                                or norm.startswith(rp + "/")
+                                                for rp in ref_prefixes
+                                            )
+                                        )
                                         by_size[int(st.st_size)].append((Path(entry.path), eff_ref))
                                         scanned += 1
                         except OSError:

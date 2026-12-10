@@ -2076,7 +2076,9 @@
     async function callApi(httpPath, httpMethod, body, mcpToolName, mcpArgs, signal = undefined) {
       if (isMcpIframe) {
         await ensureMcpReady();
-        const res = await sendRpc("tools/call", { name: mcpToolName, arguments: mcpArgs || {} });
+        const appToken = document.querySelector('meta[name="tidydrive-app-token"]')?.content || "";
+        const callArgs = appToken ? { ...(mcpArgs || {}), _app_token: appToken } : (mcpArgs || {});
+        const res = await sendRpc("tools/call", { name: mcpToolName, arguments: callArgs });
         if (res?.isError) throw new Error(res.content?.[0]?.text || "AI 工具调用失败");
         return res.structuredContent || JSON.parse(res.content?.[0]?.text || "{}");
       }
@@ -2394,7 +2396,12 @@
     }
 
     function redactUserPath(raw) {
-      return String(raw || "").replace(/([A-Za-z]:\\Users\\)[^\\]+/gi, "$1<User>");
+      return String(raw || "")
+        .replace(/(\\\\\?\\UNC\\[^\\]+\\Users\\)[^\\]+/gi, "$1<User>")
+        .replace(/(\\\\[^\\]+\\Users\\)[^\\]+/gi, "$1<User>")
+        .replace(/([A-Za-z]:[\\/]+Users[\\/]+)[^\\/]+/gi, "$1<User>")
+        .replace(/(\/Users\/)[^\/]+/gi, "$1<User>")
+        .replace(/(\/home\/)[^\/]+/gi, "$1<User>");
     }
 
     function exportSanitizedDiagnostic() {

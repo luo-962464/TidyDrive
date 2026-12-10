@@ -268,11 +268,20 @@ def build_drive_index(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Build or refresh built-in full-drive file index using $MFT (if Admin) or Win32 scanner."""
-    drv = drive.strip().rstrip("\\/").upper()
-    if os.name == "nt" and not drv.endswith(":"):
-        drv += ":"
-    if os.name == "nt" and not switchboard.is_drive_allowed(f"{drv}\\"):
-        raise PermissionError(f"盘符 {drv} 不在允许范围")
+    raw_strip = drive.strip()
+    if os.name == "nt":
+        drv = raw_strip.rstrip("\\/").upper()
+        if not drv.endswith(":"):
+            drv += ":"
+        if not switchboard.is_drive_allowed(f"{drv}\\"):
+            raise PermissionError(f"盘符 {drv} 不在允许范围")
+        root = f"{drv}\\"
+    else:
+        drv = raw_strip.rstrip("/") or "/"
+        root = raw_strip
+
+    if not os.path.isdir(root):
+        raise FileNotFoundError(f"目标索引路径不存在或不可访问: {root}")
 
     cfg = switchboard.load()
     exclusions = cfg.get("scope", {}).get("custom_exclusions", [])
@@ -297,7 +306,6 @@ def build_drive_index(
             pass
 
     # Fallback: Multi-entry Win32 FindFirstFileExW breadth/depth indexing (non-admin safe)
-    root = f"{drv}\\" if os.name == "nt" else drv
     excluded_norms = tuple(
         os.path.abspath(os.path.expandvars(p)).rstrip("\\/").lower()
         for p in exclusions
@@ -308,7 +316,10 @@ def build_drive_index(
         if not excluded_norms:
             return False
         norm = os.path.abspath(p).rstrip("\\/").lower()
-        return any(norm == ex or norm.startswith(ex + "\\") for ex in excluded_norms)
+        return any(
+            norm == ex or norm.startswith(ex + os.sep) or norm.startswith(ex + "\\") or norm.startswith(ex + "/")
+            for ex in excluded_norms
+        )
 
     entries: list[tuple[str, str, str, int, int, float, str]] = []
     skip_sys = {"$recycle.bin", "system volume information", "$windows.~bt", "winsxs"}

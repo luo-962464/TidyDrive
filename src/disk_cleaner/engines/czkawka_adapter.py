@@ -105,6 +105,13 @@ class CzkawkaAdapter:
             return json.loads(content) if content else []
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val) if val not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _normalize_big_files(raw: Any) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     if isinstance(raw, list):
@@ -113,7 +120,7 @@ def _normalize_big_files(raw: Any) -> list[dict[str, Any]]:
                 items.append(
                     {
                         "path": str(entry["path"]),
-                        "size_bytes": int(entry.get("size", 0)),
+                        "size_bytes": _safe_int(entry.get("size"), 0),
                         "modified": entry.get("modified_date"),
                         "engine": "czkawka_cli",
                     }
@@ -126,7 +133,7 @@ def _normalize_big_files(raw: Any) -> list[dict[str, Any]]:
                         items.append(
                             {
                                 "path": str(entry["path"]),
-                                "size_bytes": int(entry.get("size", 0)),
+                                "size_bytes": _safe_int(entry.get("size"), 0),
                                 "modified": entry.get("modified_date"),
                                 "engine": "czkawka_cli",
                             }
@@ -139,6 +146,12 @@ def _normalize_duplicates(raw: Any, reference_dirs: list[str]) -> list[dict[str,
     ref_prefixes = tuple(os.path.abspath(r).rstrip("\\/").lower() for r in reference_dirs)
     groups: list[dict[str, Any]] = []
 
+    def _matches_ref(norm_p: str) -> bool:
+        for p in ref_prefixes:
+            if norm_p == p or norm_p.startswith(p + os.sep) or norm_p.startswith(p + "\\") or norm_p.startswith(p + "/"):
+                return True
+        return False
+
     def _consume_group(entries: list[Any], group_hash: str = "") -> None:
         files: list[dict[str, Any]] = []
         seen_norms: set[str] = set()
@@ -150,11 +163,11 @@ def _normalize_duplicates(raw: Any, reference_dirs: list[str]) -> list[dict[str,
             if norm in seen_norms:
                 continue
             seen_norms.add(norm)
-            is_ref = any(norm == p or norm.startswith(p + "\\") for p in ref_prefixes)
+            is_ref = _matches_ref(norm)
             files.append(
                 {
                     "path": path_str,
-                    "size_bytes": int(entry.get("size", 0)),
+                    "size_bytes": _safe_int(entry.get("size"), 0),
                     "is_reference": is_ref,
                 }
             )
@@ -183,6 +196,10 @@ def _normalize_duplicates(raw: Any, reference_dirs: list[str]) -> list[dict[str,
                 if value and isinstance(value[0], list):
                     for sub in value:
                         _consume_group(sub, str(key))
+                elif value and isinstance(value[0], dict) and isinstance(value[0].get("files"), list):
+                    for sub in value:
+                        if isinstance(sub, dict) and isinstance(sub.get("files"), list):
+                            _consume_group(sub["files"], str(sub.get("hash") or key))
                 else:
                     _consume_group(value, str(key))
     elif isinstance(raw, list):

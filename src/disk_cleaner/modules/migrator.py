@@ -480,6 +480,17 @@ def execute_migration_transaction(
     }
 
 
+def _remove_reparse_point(path: Path) -> None:
+    """Remove a directory junction on Windows or a symlink on POSIX without touching target files."""
+    if os.name == "nt":
+        try:
+            path.rmdir()
+        except OSError:
+            path.unlink()
+    else:
+        path.unlink()
+
+
 def rollback_migration(migration_id: str, ledger: Ledger, switchboard: Switchboard | None = None) -> dict[str, Any]:
     """Remove Junction at source_path and restore original folder (syncing newer files if target exists)."""
     rec = ledger.get_migration(migration_id)
@@ -516,7 +527,7 @@ def rollback_migration(migration_id: str, ledger: Ledger, switchboard: Switchboa
     if src.exists() or is_reparse_point(src):
         if not is_reparse_point(src):
             raise RuntimeError(f"原路径不是 Junction 联接点，拒绝覆盖: {src}")
-        src.rmdir()  # On Windows, rmdir removes a directory junction without touching target files.
+        _remove_reparse_point(src)
 
     rename_path_with_retry(bak, src)
     ledger.save_migration(
@@ -559,12 +570,12 @@ def restore_junction_to_origin(
     safety_src = check_path_safety(src, operation="migrate", risk=RiskLevel.L2)
     if not safety_src.allowed and not safety_src.is_reparse_point:
         raise PermissionError(safety_src.reason)
+    if _normalize_dir_key(src) == _normalize_dir_key(dst):
+        raise ValueError("原路径与目标路径不能相同")
     if not dst.exists() or not dst.is_dir() or is_reparse_point(dst):
         raise FileNotFoundError(f"目标盘真实数据目录不存在或异常: {dst}")
     if src.exists() and not is_reparse_point(src):
         raise RuntimeError(f"原位置 {src} 已存在普通实体文件夹而非软连接；请先在软连接巡检中使用合并修复。")
-    if _normalize_dir_key(src) == _normalize_dir_key(dst):
-        raise ValueError("原路径与目标路径不能相同")
 
     blocking = _find_blocking_processes(src.name)
     if blocking:
@@ -617,7 +628,7 @@ def restore_junction_to_origin(
         raise RuntimeError(f"搬回校验不一致: 原目标({dst_files}文件/{dst_bytes}B) vs 已拷回({tmp_files}文件/{tmp_bytes}B)")
 
     if is_reparse_point(src):
-        src.rmdir()
+        _remove_reparse_point(src)
     try:
         rename_path_with_retry(tmp_restore, src)
     except Exception:
@@ -1690,7 +1701,7 @@ def repair_junction_link(
         return {"status": "dry_run", "source_path": str(src), "target_path": str(dst), "mode": mode}
 
     if is_reparse_point(src):
-        src.rmdir()
+        _remove_reparse_point(src)
     elif src.exists() and src.is_dir():
         if mode == "merge_new_into_target":
             rc = subprocess.run(

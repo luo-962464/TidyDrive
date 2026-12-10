@@ -491,10 +491,16 @@ def list_files_for_dedup_win32(
 
     def _is_excluded(p: str) -> bool:
         norm = os.path.abspath(p).rstrip("\\/").lower()
-        return any(norm == ex or norm.startswith(ex + "\\") for ex in excluded_norms)
+        return any(
+            norm == ex or norm.startswith(ex + os.sep) or norm.startswith(ex + "\\") or norm.startswith(ex + "/")
+            for ex in excluded_norms
+        )
 
     def _is_in_ref(norm_p: str) -> bool:
-        return any(norm_p == rp or norm_p.startswith(rp + "\\") for rp in ref_prefixes)
+        return any(
+            norm_p == rp or norm_p.startswith(rp + os.sep) or norm_p.startswith(rp + "\\") or norm_p.startswith(rp + "/")
+            for rp in ref_prefixes
+        )
 
     by_size: dict[int, list[tuple[Path, bool, float]]] = defaultdict(list)
     seen: set[str] = set()

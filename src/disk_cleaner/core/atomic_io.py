@@ -70,9 +70,26 @@ def is_pid_alive(pid: int) -> bool:
         return exc.errno != errno.ESRCH
 
 
+def _cleanup_stale_atomic_tmps(path: Path, *, max_age_sec: float = 3600.0) -> None:
+    """Opportunistically prune ancient `.tmp` leftovers from hard-killed processes without touching active writers."""
+    prefix = f"{path.name}."
+    now = time.time()
+    try:
+        for sibling in path.parent.iterdir():
+            if sibling.name.startswith(prefix) and sibling.name.endswith(".tmp"):
+                try:
+                    if (now - sibling.stat().st_mtime) >= max_age_sec:
+                        sibling.unlink(missing_ok=True)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+
 def write_text_atomic(path: Path, content: str, encoding: str = "utf-8") -> None:
     """Write `content` to a sibling temp file and atomically replace `path`."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_atomic_tmps(path)
     tmp_path = path.parent / f"{path.name}.{secrets.token_hex(6)}.tmp"
     try:
         fd = os.open(
@@ -131,17 +148,22 @@ def write_json_atomic(path: Path, payload: Any) -> None:
     write_text_atomic(path, text, encoding="utf-8")
 
 
-def _try_take_over_dead_lock(lock_path: Path) -> bool:
+def _try_take_over_dead_lock(lock_path: Path, *, orphan_grace_sec: float = 0.05) -> bool:
     try:
+        st = lock_path.stat()
         record = lock_path.read_text(encoding="utf-8")
     except OSError:
         return False
     stripped = record.strip()
-    if not stripped.isdigit():
-        return False
-    holder_pid = int(stripped)
-    if is_pid_alive(holder_pid):
-        return False
+    if stripped.isdigit():
+        holder_pid = int(stripped)
+        if is_pid_alive(holder_pid):
+            return False
+    else:
+        # Process crashed between O_EXCL lock creation and writing its PID (0-byte / partial lock).
+        if (time.time() - st.st_mtime) < orphan_grace_sec:
+            return False
+        holder_pid = -1
 
     digest = hashlib.sha256(record.encode("utf-8")).hexdigest()[:16]
     claim_path = lock_path.parent / f"{lock_path.name}.takeover-{digest}"
@@ -159,7 +181,7 @@ def _try_take_over_dead_lock(lock_path: Path) -> bool:
             current = lock_path.read_text(encoding="utf-8")
         except OSError:
             return False
-        if current != record or is_pid_alive(holder_pid):
+        if current != record or (holder_pid > 0 and is_pid_alive(holder_pid)):
             return False
         try:
             lock_path.unlink()

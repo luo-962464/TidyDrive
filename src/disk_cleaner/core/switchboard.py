@@ -8,6 +8,7 @@ import json
 import os
 import string
 import struct
+import time
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -124,6 +125,51 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return result
 
 
+_BUILTIN_FALLBACK_DEFAULTS: dict[str, Any] = {
+    "version": 1,
+    "ui": {
+        "theme": "light",
+        "lang": "zh-CN",
+        "default_scan_drive": "C:\\",
+        "default_big_file_mb": 100,
+        "default_dup_min_mb": 20,
+        "disclaimer_accepted_v1": False,
+    },
+    "mcp": {"enabled": True, "server_name": "tidydrive"},
+    "scope": {
+        "allowed_drives": [],
+        "preferred_migration_drives": [],
+        "low_space_warning_gb": 20.0,
+        "rule_preview_timeout_sec": 1.2,
+        "rule_preview_max_entries": 25000,
+        "custom_exclusions": [],
+        "custom_migration_presets": [],
+    },
+    "ai": {
+        "enabled": True,
+        "active_profile_id": "builtin_offline",
+        "send_filenames": True,
+        "timeout_sec": 25,
+        "profiles": [],
+    },
+    "custom_rules": [],
+    "modules": {
+        "drive_insight": {"enabled": True, "mcp_read": True, "mcp_propose": False},
+        "system_app_cache": {"enabled": True, "mcp_read": True, "mcp_propose": True},
+        "dev_ai_cache": {"enabled": True, "mcp_read": True, "mcp_propose": True},
+        "duplicate_finder": {"enabled": True, "mcp_read": True, "mcp_propose": True},
+        "c_drive_migrator": {"enabled": True, "mcp_read": True, "mcp_propose": True},
+    },
+    "engines": {
+        "win32_native": {"enabled": True},
+        "everything_http": {"enabled": False, "url": "http://127.0.0.1:26401", "timeout_sec": 1.5},
+        "czkawka_cli": {"enabled": False, "exe_path": "", "timeout_sec": 60},
+        "wiztree_csv": {"enabled": False, "exe_path": ""},
+        "python_fallback": {"enabled": True},
+    },
+}
+
+
 class Switchboard:
     """Manages persistent feature toggles, engine toggles, and drive scope."""
 
@@ -135,13 +181,19 @@ class Switchboard:
         root = default_project_root()
         self.default_settings_path = default_settings_path or (root / "config" / "settings.default.json")
         self.settings_path = settings_path or (root / "data" / "settings.json")
-        self._defaults = self._read_json(self.default_settings_path)
+        try:
+            self._defaults = self._read_json(self.default_settings_path)
+        except (OSError, json.JSONDecodeError, ValueError):
+            self._defaults = copy.deepcopy(_BUILTIN_FALLBACK_DEFAULTS)
         self._ensure_initialized()
 
     @staticmethod
     def _read_json(path: Path) -> dict[str, Any]:
         with path.open("r", encoding="utf-8") as fh:
-            return json.load(fh)
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError(f"Settings JSON must be an object: {path}")
+        return data
 
     def _resolve_dynamic_defaults(self) -> dict[str, Any]:
         resolved = copy.deepcopy(self._defaults)
@@ -164,7 +216,15 @@ class Switchboard:
         base = self._resolve_dynamic_defaults()
         if not self.settings_path.exists():
             return base
-        raw = self._read_json(self.settings_path)
+        try:
+            raw = self._read_json(self.settings_path)
+        except (OSError, json.JSONDecodeError, ValueError):
+            try:
+                corrupt_bak = self.settings_path.with_name(f"{self.settings_path.name}.corrupt.{int(time.time())}")
+                self.settings_path.replace(corrupt_bak)
+            except OSError:
+                pass
+            return base
         merged = _deep_merge(base, raw)
         scope = merged.setdefault("scope", {})
         if not scope.get("allowed_drives"):

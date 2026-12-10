@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import ntpath
 import os
+import re
 import struct
 import subprocess
 import threading
@@ -115,10 +117,114 @@ class SafetyVerdict:
     is_reparse_point: bool
 
 
+_ADMIN_SHARE_RE = re.compile(r"^\\\\[^\\]+\\([A-Za-z])\$(?:\\(.*))?$")
+_DEVICE_UNC_RE = re.compile(r"^\\\\\?\\UNC\\(.*)$", re.I)
+
+
+def _get_long_win_path(raw: str) -> str:
+    """Resolve 8.3 short paths (e.g. PROGRA~1) via Windows GetLongPathNameW, walking up to existing ancestors."""
+    if os.name != "nt" or not raw:
+        return raw
+    try:
+        k32 = ctypes.windll.kernel32
+        get_long = k32.GetLongPathNameW
+        get_long.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_long.restype = wintypes.DWORD
+
+        def _resolve_one(cand: str) -> str | None:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = int(get_long(cand, buf, len(buf)))
+            if 0 < n < len(buf):
+                return buf.value
+            if n >= len(buf):
+                buf2 = ctypes.create_unicode_buffer(n + 1)
+                n2 = int(get_long(cand, buf2, len(buf2)))
+                if 0 < n2 < len(buf2):
+                    return buf2.value
+            return None
+
+        direct = _resolve_one(raw)
+        if direct:
+            return direct
+        # If leaf doesn't exist yet (e.g. C:\PROGRA~1\FutureDir), resolve deepest existing ancestor.
+        if "~" in raw:
+            parts = raw.split("\\")
+            for idx in range(len(parts) - 1, 0, -1):
+                prefix = "\\".join(parts[:idx])
+                if not prefix or prefix.endswith(":"):
+                    prefix_probe = prefix + "\\"
+                else:
+                    prefix_probe = prefix
+                resolved_prefix = _resolve_one(prefix_probe)
+                if resolved_prefix:
+                    tail = "\\".join(parts[idx:])
+                    return f"{resolved_prefix.rstrip('\\')}\\{tail}" if tail else resolved_prefix
+    except Exception:
+        pass
+    return raw
+
+
 def _normalize_win_path(raw: str | Path) -> str:
-    expanded = os.path.expandvars(str(raw))
-    resolved = os.path.abspath(expanded)
+    expanded = os.path.expandvars(str(raw).strip())
+    cleaned = expanded.replace("/", "\\")
+    unc_m = _DEVICE_UNC_RE.match(cleaned)
+    if unc_m:
+        cleaned = "\\\\" + unc_m.group(1)
+    elif cleaned.startswith("\\\\?\\") or cleaned.startswith("\\\\.\\"):
+        cleaned = cleaned[4:]
+
+    adm_m = _ADMIN_SHARE_RE.match(cleaned)
+    if adm_m:
+        rest = adm_m.group(2) or ""
+        cleaned = f"{adm_m.group(1)}:\\{rest}"
+
+    parts = cleaned.split("\\")
+    fixed_parts = []
+    for seg in parts:
+        if seg not in ("", ".", ".."):
+            seg = seg.rstrip(".")
+        fixed_parts.append(seg)
+    cleaned = "\\".join(fixed_parts)
+
+    if os.name == "nt":
+        cleaned = _get_long_win_path(cleaned)
+        resolved = ntpath.abspath(cleaned)
+    elif re.match(r"^[A-Za-z]:", cleaned) or cleaned.startswith("\\\\"):
+        resolved = ntpath.normpath(cleaned)
+    else:
+        resolved = os.path.abspath(expanded)
     return resolved.rstrip("\\/").lower() or resolved.lower()
+
+
+def _contains_nested_reparse_point(root_dir: Path, *, max_entries: int = 10_000) -> bool:
+    """Return True if any entry inside `root_dir` is a nested symlink/junction."""
+    if is_reparse_point(root_dir):
+        return True
+    try:
+        if not root_dir.is_dir():
+            return False
+    except OSError:
+        return False
+    visited = 0
+    stack = [str(root_dir)]
+    while stack and visited < max_entries:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    visited += 1
+                    if visited > max_entries:
+                        return False
+                    if is_reparse_point(entry.path):
+                        return True
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
 
 
 def _get_file_attributes(path: str | Path) -> int:
@@ -377,6 +483,12 @@ def check_path_safety(
                 reason="目标已是 NTFS Junction/符号链接，禁止穿透删除或二次迁移。",
                 is_reparse_point=True,
             )
+        if operation in {"delete", "recycle"} and _contains_nested_reparse_point(path_obj):
+            return SafetyVerdict(
+                allowed=False,
+                reason="目录内包含嵌套 NTFS Junction/符号链接，为防误穿透已拦截整目录删除。",
+                is_reparse_point=True,
+            )
 
     return SafetyVerdict(True, "通过安全校验", reparse)
 
@@ -563,7 +675,14 @@ def move_to_recycle_bin(paths: Iterable[str | Path], dry_run: bool = False) -> d
         if not target.exists():
             skipped.append({"path": str(target), "reason": "路径不存在"})
             continue
-        validated.append(_prepare_recycle_path(target))
+        prepared = _prepare_recycle_path(target)
+        # Re-verify canonical path after any 8.3 shortening / \\?\ normalization + right before shell op
+        if prepared != str(target):
+            prep_verdict = check_path_safety(prepared, operation="recycle", risk=RiskLevel.L1)
+            if not prep_verdict.allowed:
+                skipped.append({"path": str(target), "reason": prep_verdict.reason})
+                continue
+        validated.append(prepared)
 
     if dry_run or not validated:
         return {
@@ -575,6 +694,18 @@ def move_to_recycle_bin(paths: Iterable[str | Path], dry_run: bool = False) -> d
 
     if os.name != "nt":
         raise RuntimeError("Recycle Bin operation is only supported on Windows.")
+
+    # Re-verify no TOCTOU reparse swap occurred between check_path_safety and SHFileOperationW
+    final_validated: list[str] = []
+    for item in validated:
+        recheck = check_path_safety(item, operation="recycle", risk=RiskLevel.L1)
+        if not recheck.allowed or is_reparse_point(item):
+            skipped.append({"path": item, "reason": recheck.reason if not recheck.allowed else "检测到符号链接替换，已安全跳过"})
+            continue
+        final_validated.append(item)
+    validated = final_validated
+    if not validated:
+        return {"dry_run": False, "moved": [], "skipped": skipped, "error_code": 0}
 
     ret, aborted = _shfileop_recycle(validated)
     if ret == 0 and not aborted:

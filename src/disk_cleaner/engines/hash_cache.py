@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import threading
 from collections import defaultdict
@@ -10,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from ..core.guardrails import is_cloud_placeholder
+from ..core.guardrails import is_cloud_placeholder, is_reparse_point
 from ..core.switchboard import default_project_root
 from .win32_fast_scanner import build_duplicate_group, list_files_for_dedup_win32
 
@@ -105,10 +106,17 @@ def find_duplicates_native(
     cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """Find exact duplicates using Win32 enumeration + SQLite hash cache + threaded SHA-256."""
-    min_bytes = max(1, int(min_size_mb)) * 1024 * 1024
-    ref_list = [Path(r).resolve() for r in (reference_dirs or []) if Path(r).exists()]
-    roots = [(r, True) for r in ref_list]
-    roots.extend((Path(d).resolve(), False) for d in target_dirs if Path(d).exists())
+    min_bytes = 1 if int(min_size_mb) <= 0 else int(min_size_mb) * 1024 * 1024
+    ref_list: list[Path] = []
+    for raw_r in (reference_dirs or []):
+        cand = Path(os.path.expandvars(str(raw_r)))
+        if cand.exists() and not is_reparse_point(cand):
+            ref_list.append(cand.resolve())
+    roots: list[tuple[Path, bool]] = [(r, True) for r in ref_list]
+    for raw_d in target_dirs:
+        cand = Path(os.path.expandvars(str(raw_d)))
+        if cand.exists() and not is_reparse_point(cand):
+            roots.append((cand.resolve(), False))
 
     def _enum_cb(scanned_cnt: int, cur_dir: str) -> None:
         if progress_cb:

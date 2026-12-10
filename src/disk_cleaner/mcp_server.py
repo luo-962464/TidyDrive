@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
 import io
 import json
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,22 @@ UI_META_PANE = {
     },
 }
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
+_APP_ONLY_TOOLS = frozenset(
+    {
+        "execute_cleanup_plan",
+        "execute_cleanup_direct",
+        "execute_migration",
+        "rollback_migration",
+        "cleanup_migration_backup",
+        "apply_env_redirect",
+        "empty_recycle_bin",
+        "get_settings",
+        "update_settings",
+        "reset_settings",
+        "test_engine",
+        "get_history",
+    }
+)
 
 
 def _load_ui_html() -> str:
@@ -408,6 +426,15 @@ class McpServer:
 
     def __init__(self, service: DiskCleanerService | None = None) -> None:
         self.service = service or DiskCleanerService()
+        # Ephemeral per-server UI session token so raw LLM callers cannot bypass app-only tool gating.
+        self._app_session_token = secrets.token_urlsafe(24)
+
+    def _render_app_html(self) -> str:
+        html = _load_ui_html()
+        meta_tag = f'<meta name="tidydrive-app-token" content="{self._app_session_token}" />'
+        if "<head>" in html:
+            return html.replace("<head>", f"<head>\n  {meta_tag}", 1)
+        return meta_tag + "\n" + html
 
     def handle_request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         method = msg.get("method")
@@ -434,7 +461,10 @@ class McpServer:
                 return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
             if method == "tools/list":
-                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _tool_catalog(self.service)}}
+                tools = _tool_catalog(self.service)
+                if str(params.get("caller", "")).strip().lower() == "model":
+                    tools = [t for t in tools if t.get("_meta") != APP_ONLY_META]
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
             if method == "resources/list":
                 return {
@@ -463,7 +493,7 @@ class McpServer:
                             {
                                 "uri": APP_URI,
                                 "mimeType": "text/html;profile=mcp-app",
-                                "text": _load_ui_html(),
+                                "text": self._render_app_html(),
                                 "_meta": {"ui": {"prefersBorder": False}},
                             }
                         ]
@@ -496,10 +526,14 @@ class McpServer:
                 },
             }
 
-    def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def _dispatch_tool(self, name: str, raw_args: dict[str, Any]) -> dict[str, Any]:
+        args = dict(raw_args or {})
+        supplied_token = str(args.pop("_app_token", "") or "")
         cfg = self.service.get_settings()
         if not cfg.get("mcp", {}).get("enabled", False):
             raise ModuleDisabledError("MCP 总开关已关闭，请在桌面软件开关面板启用 MCP 桥接。")
+        if name in _APP_ONLY_TOOLS and not hmac.compare_digest(supplied_token, self._app_session_token):
+            raise ModuleDisabledError("安全拒绝：该高风险或配置变更工具仅限交互式界面人工确认调用，AI 模型不得直接绕过调用。")
 
         data: dict[str, Any]
         if name == "open_disk_cleaner":
