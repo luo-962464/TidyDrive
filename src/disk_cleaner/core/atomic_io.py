@@ -16,7 +16,7 @@ import time
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 _TRANSIENT_WIN_ERRORS = {errno.EACCES, errno.EBUSY, errno.EPERM}
 _TRANSIENT_WINERRORS = {5, 32, 33}  # ERROR_ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION
@@ -90,16 +90,7 @@ def write_text_atomic(path: Path, content: str, encoding: str = "utf-8") -> None
         finally:
             os.close(fd)
 
-        delay = 0.02
-        for attempt in range(9):
-            try:
-                os.replace(tmp_path, path)
-                return
-            except OSError as exc:
-                if not _is_transient_windows_error(exc) or attempt >= 8:
-                    raise
-                time.sleep(delay)
-                delay = min(delay * 2.0, 0.2)
+        _retry_transient_win(lambda: os.replace(tmp_path, path), max_attempts=9, initial_delay=0.02)
     except BaseException:
         try:
             if tmp_path.exists():
@@ -107,6 +98,31 @@ def write_text_atomic(path: Path, content: str, encoding: str = "utf-8") -> None
         except OSError:
             pass
         raise
+
+
+def _retry_transient_win(
+    op: Callable[[], None],
+    *,
+    max_attempts: int = 9,
+    initial_delay: float = 0.02,
+    max_delay: float = 0.25,
+) -> None:
+    """Retry transient Windows file/folder lock errors (Defender/Indexer handles)."""
+    delay = initial_delay
+    for attempt in range(max_attempts):
+        try:
+            op()
+            return
+        except OSError as exc:
+            if not _is_transient_windows_error(exc) or attempt >= max_attempts - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2.0, max_delay)
+
+
+def rename_path_with_retry(src: Path, dst: Path, *, max_attempts: int = 9) -> None:
+    """Rename a file or directory with Windows transient lock retry backoff."""
+    _retry_transient_win(lambda: src.rename(dst), max_attempts=max_attempts, initial_delay=0.03, max_delay=0.25)
 
 
 def write_json_atomic(path: Path, payload: Any) -> None:

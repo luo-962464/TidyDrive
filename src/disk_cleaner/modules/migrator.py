@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from ..core.atomic_io import rename_path_with_retry
 from ..core.guardrails import (
     RiskLevel,
     check_path_safety,
@@ -446,7 +447,7 @@ def execute_migration_transaction(
     # Step 4: rename source to .bak_migrate_<ts>
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = src.parent / f"{src.name}.bak_migrate_{ts}"
-    src.rename(backup_path)
+    rename_path_with_retry(src, backup_path)
 
     if progress_cb:
         progress_cb("5/5 正在建立无缝 NTFS Junction 联接...", 95, 100)
@@ -456,7 +457,7 @@ def execute_migration_transaction(
     except Exception:
         # Roll back rename immediately if junction creation fails
         if backup_path.exists() and not src.exists():
-            backup_path.rename(src)
+            rename_path_with_retry(backup_path, src)
         raise
 
     mig_id = f"mig_{uuid.uuid4().hex[:10]}"
@@ -517,7 +518,7 @@ def rollback_migration(migration_id: str, ledger: Ledger, switchboard: Switchboa
             raise RuntimeError(f"原路径不是 Junction 联接点，拒绝覆盖: {src}")
         src.rmdir()  # On Windows, rmdir removes a directory junction without touching target files.
 
-    bak.rename(src)
+    rename_path_with_retry(bak, src)
     ledger.save_migration(
         migration_id,
         rec["source_path"],
@@ -618,7 +619,7 @@ def restore_junction_to_origin(
     if is_reparse_point(src):
         src.rmdir()
     try:
-        tmp_restore.rename(src)
+        rename_path_with_retry(tmp_restore, src)
     except Exception:
         # Attempt to restore junction if rename failed
         if not src.exists():
@@ -636,7 +637,7 @@ def restore_junction_to_origin(
         if dst.exists() or rb.get("error_code", 0) != 0:
             old_bak = dst.parent / f"{dst.name}.restored_old_{ts}"
             try:
-                dst.rename(old_bak)
+                rename_path_with_retry(dst, old_bak)
                 target_note = f"目标盘原目录已重命名为 {old_bak.name}（确认无误可随时删除）"
             except OSError:
                 target_note = f"原目标盘副本 {dst} 仍保留，可手动检查后删除"
