@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..core.guardrails import is_cloud_placeholder, is_reparse_point
-from .win32_fast_scanner import build_duplicate_group
+from .win32_fast_scanner import build_duplicate_group, is_migration_artifact_path
 
 _PARTIAL_CHUNK_BYTES = 64 * 1024
 
@@ -167,23 +167,51 @@ def find_duplicates_python(
     reference_dirs: list[str | Path] | None = None,
     min_size_mb: int = 10,
     max_files: int = 40_000,
+    excluded_paths: list[str] | None = None,
+    protected_ref_dirs: list[str] | None = None,
     progress_cb: Callable[[str, int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """3-stage duplicate detection: size -> head/tail 64KB hash -> full SHA-256."""
     # When min_size_mb <= 0, check non-empty files (>= 1 byte) while avoiding 0-byte placeholder noise.
     min_bytes = 1 if int(min_size_mb) <= 0 else int(min_size_mb) * 1024 * 1024
+    excluded_norms = tuple(
+        os.path.abspath(os.path.expandvars(p)).rstrip("\\/").lower()
+        for p in (excluded_paths or [])
+        if str(p).strip()
+    )
+
+    def _is_excluded(p: str | Path) -> bool:
+        if is_migration_artifact_path(p):
+            return True
+        if not excluded_norms:
+            return False
+        norm = os.path.abspath(str(p)).rstrip("\\/").lower()
+        return any(
+            norm == ex or norm.startswith(ex + os.sep) or norm.startswith(ex + "\\") or norm.startswith(ex + "/")
+            for ex in excluded_norms
+        )
+
     ref_list: list[Path] = []
     for raw_r in (reference_dirs or []):
         cand = Path(os.path.expandvars(str(raw_r)))
-        if cand.exists() and not is_reparse_point(cand):
+        if cand.exists() and not is_reparse_point(cand) and not _is_excluded(cand):
             ref_list.append(cand.resolve())
-    ref_prefixes = tuple(os.path.abspath(str(r)).rstrip("\\/").lower() for r in ref_list)
+    ref_prefixes = tuple(
+        sorted(
+            {os.path.abspath(str(r)).rstrip("\\/").lower() for r in ref_list}
+            | {
+                os.path.abspath(os.path.expandvars(p)).rstrip("\\/").lower()
+                for p in (protected_ref_dirs or [])
+                if str(p).strip()
+            }
+        )
+    )
     # Process reference dirs first so overlapping paths always retain is_ref=True
     all_roots: list[tuple[Path, bool]] = [(r, True) for r in ref_list]
     for raw_d in target_dirs:
         cand = Path(os.path.expandvars(str(raw_d)))
-        if cand.exists() and not is_reparse_point(cand):
+        if cand.exists() and not is_reparse_point(cand) and not _is_excluded(cand):
             all_roots.append((cand.resolve(), False))
 
     by_size: dict[int, list[tuple[Path, bool]]] = defaultdict(list)
@@ -193,7 +221,7 @@ def find_duplicates_python(
     for root, is_ref in all_roots:
         if cancel_event is not None and cancel_event.is_set():
             return []
-        if is_reparse_point(root):
+        if is_reparse_point(root) or _is_excluded(root):
             continue
         stack = [root]
         while stack and scanned < max_files:
@@ -206,7 +234,7 @@ def find_duplicates_python(
                         if scanned >= max_files or (cancel_event is not None and cancel_event.is_set()):
                             break
                         try:
-                            if is_reparse_point(entry.path):
+                            if is_reparse_point(entry.path) or _is_excluded(entry.path):
                                 continue
                             if entry.is_dir(follow_symlinks=False):
                                 if entry.name.lower() in {".git", "$recycle.bin", "system volume information"}:
@@ -267,7 +295,7 @@ def find_duplicates_python(
                     digest=digest,
                     size_bytes=size_bytes,
                     matches=matches,
-                    has_references=bool(ref_list),
+                    has_references=bool(ref_list or protected_ref_dirs),
                     engine="python_fallback",
                 )
                 if grp is not None:

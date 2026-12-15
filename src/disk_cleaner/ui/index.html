@@ -1772,7 +1772,7 @@
                   </div>
                   <div class="field">
                     <label for="aiFormUrl">API Base URL</label>
-                    <input type="text" id="aiFormUrl" placeholder="https://api.deepseek.com/v1" />
+                    <input type="text" id="aiFormUrl" placeholder="https://api.deepseek.com/v1" oninput="_syncAiEndpointKeyHint()" />
                   </div>
                   <div class="field">
                     <label for="aiFormModel">模型名称 (Model)</label>
@@ -2404,10 +2404,33 @@
         .replace(/(\/home\/)[^\/]+/gi, "$1<User>");
     }
 
-    function exportSanitizedDiagnostic() {
+    function redactDiagnosticPath(raw, dirTokenMap) {
+      const base = redactUserPath(raw);
+      const isWin = /^[A-Za-z]:[\\/]/.test(base);
+      const parts = base.split(/[\\/]+/).filter(Boolean);
+      if (!parts.length) return base;
+      const safeSegments = new Set([
+        "<user>", "users", "windows", "program files", "program files (x86)",
+        "programdata", "appdata", "local", "roaming", "locallow", "temp", "tmp",
+        "downloads", "desktop", "documents", "migratedfromc", "cache", "logs"
+      ]);
+      const maskedParts = parts.map((seg, idx) => {
+        if (idx === 0 && isWin && /^[A-Za-z]:$/.test(seg)) return seg;
+        const low = seg.toLowerCase();
+        if (safeSegments.has(low)) return seg;
+        if (!dirTokenMap.has(low)) {
+          dirTokenMap.set(low, `[目录#${dirTokenMap.size + 1}]`);
+        }
+        return dirTokenMap.get(low);
+      });
+      return isWin ? `${maskedParts[0]}\\${maskedParts.slice(1).join("\\")}` : `/${maskedParts.join("/")}`;
+    }
+
+    async function exportSanitizedDiagnostic() {
       const ov = currentOverviewData || {};
       const drives = ov.drives || [];
       const bd = currentBreakdownData || {};
+      const dirTokenMap = new Map();
       const lines = [
         currentLang === "en" ? "# TidyDrive · Sanitized Storage Diagnostic Report" : "# TidyDrive 磁盘轻收纳 · 脱敏空间体检报告",
         `Generated: ${new Date().toLocaleString()}`,
@@ -2424,9 +2447,9 @@
           lines.push(`- ${catLabel(s.id, s.label)}: ${fmtBytes(s.bytes)} (${s.pct}%)`);
         });
         lines.push("");
-        lines.push(currentLang === "en" ? "## 3. Top Redacted Directories" : "## 三、前排占用目录（已自动脱敏用户名）");
+        lines.push(currentLang === "en" ? "## 3. Top Redacted Directories" : "## 三、前排占用目录（已自动隐藏用户名与业务目录名）");
         (bd.top_folders || []).slice(0, 12).forEach(f => {
-          lines.push(`- ${redactUserPath(f.path)} — ${fmtBytes(f.size_bytes)}`);
+          lines.push(`- ${redactDiagnosticPath(f.path, dirTokenMap)} — ${fmtBytes(f.size_bytes)}`);
         });
       }
       if (_sessionFreedBytes > 0 || _sessionMigratedBytes > 0) {
@@ -2434,6 +2457,16 @@
         lines.push(`## Session Actions: Recycled=${fmtBytes(_sessionFreedBytes)}, Migrated=${fmtBytes(_sessionMigratedBytes)}`);
       }
       const reportTxt = lines.join("\n");
+      const ok = await showAppleConfirm({
+        title: currentLang === "en" ? "Preview Sanitized Report Before Export?" : "预览脱敏体检单后再导出？",
+        message: currentLang === "en"
+          ? "Username and business/project folder names have been anonymized. Confirm to download Markdown and copy to clipboard."
+          : "已自动隐藏用户名及非系统目录/项目名称。请先确认下方脱敏内容无误，再下载文件并复制到剪贴板：",
+        detail: reportTxt,
+        confirmText: currentLang === "en" ? "Download & Copy" : "确认导出并复制",
+        cancelText: currentLang === "en" ? "Cancel" : "取消",
+      });
+      if (!ok) return;
       const blob = new Blob([reportTxt], { type: "text/markdown;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -2441,7 +2474,7 @@
       a.download = `disk-cleaner-diagnostic-${new Date().toISOString().slice(0, 10)}.md`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      copyText(reportTxt, currentLang === "en" ? "Sanitized report downloaded & copied" : "已下载脱敏体检单，并顺手复制到剪贴板");
+      copyText(reportTxt, currentLang === "en" ? "Sanitized report downloaded & copied" : "已下载脱敏体检单，并复制到剪贴板");
     }
 
     const SHARE_RATIOS = {
@@ -4145,18 +4178,28 @@
       if (state.error) return `<span style="color:var(--red)">${esc(state.error)}</span>`;
       const children = state.children || [];
       if (!children.length) return '<span class="muted">目录为空或已被保护跳转。</span>';
+      const parentProtected = state.parentCleanable === false || state.parentRisk === "L3";
+      const ageHint = Number(state.minAgeDays || 0) > 0 ? `<span class="pill accent">已过滤：仅显示 ≥${Number(state.minAgeDays)} 天前文件</span>` : "";
       return `
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
-          <b>内部体积排行（前 ${children.length} 项 / 共 ${state.total_children || children.length} 项）</b>
-          <button class="btn btn-danger" style="padding:4px 12px;font-size:12px" onclick="recycleSelectedChildren(${idx})">仅把勾选子项移入回收站</button>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <b>内部体积排行（前 ${children.length} 项 / 共 ${state.total_children || children.length} 项）</b>
+            ${ageHint}
+            ${parentProtected ? '<span class="pill danger">⛔ 受 L3 规则保护：禁止子项清理，仅支持只读浏览或搬家</span>' : ""}
+          </div>
+          ${parentProtected ? "" : `<button class="btn btn-danger" style="padding:4px 12px;font-size:12px" onclick="recycleSelectedChildren(${idx})">仅把勾选子项移入回收站</button>`}
         </div>
         <table>
           <thead><tr><th style="width:34px"></th><th>子项名称</th><th style="width:100px">大小</th><th style="width:80px">操作</th></tr></thead>
           <tbody>
             ${children.map((ch, cidx) => `
               <tr>
-                <td><input type="checkbox" class="child-chk-${idx}" data-cidx="${cidx}" ${ch.cleanable ? "" : "disabled"} /></td>
-                <td><div class="mono">${esc(ch.name)}${ch.is_dir ? " (文件夹)" : ""}</div></td>
+                <td><input type="checkbox" class="child-chk-${idx}" data-cidx="${cidx}" ${(!parentProtected && ch.cleanable) ? "" : "disabled"} /></td>
+                <td>
+                  <div class="mono">${esc(ch.name)}${ch.is_dir ? " (文件夹)" : ""}</div>
+                  ${ch.has_excluded_descendant ? '<div class="muted" style="font-size:11px">🛡️ 内含自定义排除目录，清理会自动跳过受保护子目录</div>' : ""}
+                  ${!ch.cleanable && ch.safety_reason ? `<div class="muted" style="font-size:11px;color:var(--red)">${esc(ch.safety_reason)}</div>` : ""}
+                </td>
                 <td class="nums"><b>${fmtBytes(ch.size_bytes)}</b></td>
                 <td>
                   <div class="toolbar" style="gap:4px">
@@ -4198,6 +4241,10 @@
           loading: false,
           children: res.children || [],
           total_children: res.total_children || 0,
+          parentCleanable: res.parent_cleanable !== false && item.risk !== "L3",
+          parentRisk: res.parent_risk || item.risk || "L2",
+          minAgeDays: Number(res.min_age_days ?? ageDays ?? 0),
+          onlyInstallers: !!res.only_installers,
         };
       } catch (e) {
         expandedChildCache[idx] = { open: true, loading: false, error: e.message };
@@ -4208,31 +4255,54 @@
 
     async function recycleSelectedChildren(idx) {
       const parent = currentCacheItems[idx];
-      const children = expandedChildCache[idx]?.children || [];
+      const state = expandedChildCache[idx] || {};
+      if (parent?.risk === "L3" || state.parentCleanable === false || state.parentRisk === "L3") {
+        return showToast("该目录受 L3 高风险保护规则约束，禁止逐项清理！", true);
+      }
+      const children = state.children || [];
+      const activeAge = Number(state.minAgeDays || parent?.min_age_days || 0) || (document.getElementById("chkCacheMinAge7")?.checked ? 7 : 0);
+      const activeOnlyInst = !!state.onlyInstallers || parent?.action === "clean_old_installers";
       const picked = [];
       document.querySelectorAll(`.child-chk-${idx}:checked`).forEach(chk => {
         const ch = children[Number(chk.dataset.cidx)];
-        if (ch) picked.push({
-          path: ch.path,
-          name: ch.name,
-          module: parent.module || "system_app_cache",
-          risk: parent.risk === "L1" ? "L1" : "L2",
-          action: "clean_file",
-        });
+        if (ch && ch.cleanable !== false) {
+          picked.push({
+            path: ch.path,
+            name: ch.name,
+            module: parent.module || "system_app_cache",
+            risk: parent.risk === "L3" ? "L3" : (parent.risk === "L1" ? "L1" : "L2"),
+            action: ch.is_dir ? "clean_children" : "clean_file",
+            min_age_days: activeAge,
+            only_installers: activeOnlyInst,
+            expected_mtime: ch.mtime ?? undefined,
+          });
+        }
       });
-      if (!picked.length) return showToast("请先勾选要清理的子项", true);
+      if (!picked.length) return showToast("请先勾选可清理的子项", true);
       const ok = await showAppleConfirm({
         title: `移入回收站（${picked.length} 项）？`,
-        message: "这些勾选的子项会先进入 Windows 回收站，随时可去回收站右键还原。",
+        message: "这些勾选的子项将按当前时间/类型过滤规则移入 Windows 回收站（若目标盘禁用回收站或超限，软件会自动阻止静默直删）。",
         detail: picked.slice(0, 8).map(p => p.path).join("\n") + (picked.length > 8 ? `\n...等共 ${picked.length} 项` : ""),
         confirmText: "移入回收站",
         danger: true,
       });
       if (!ok) return;
       try {
-        const res = await callApi("/api/cleanup/execute", "POST", { items: picked, dry_run: false }, "execute_cleanup_direct", { items: picked, dry_run: false });
+        const res = await callApi(
+          "/api/cleanup/execute",
+          "POST",
+          { items: picked, dry_run: false, min_age_days: activeAge },
+          "execute_cleanup_direct",
+          { items: picked, dry_run: false }
+        );
         renderCleanupReport(res, false);
-        showToast(`已清理勾选子项，释放 ${fmtBytes(res.total_freed_bytes || 0)}`);
+        const partialCount = (res.results || []).filter(r => r.status === "partial" || r.status === "blocked").length;
+        showToast(
+          partialCount
+            ? `部分子项已跳过或被阻止，已移入回收站 ${fmtBytes(res.total_recycled_bytes ?? res.total_freed_bytes ?? 0)}`
+            : `已清理勾选子项，移入回收站 ${fmtBytes(res.total_recycled_bytes ?? res.total_freed_bytes ?? 0)}`,
+          partialCount > 0 && !(res.total_freed_bytes > 0)
+        );
         await Promise.all([refreshAll(), scanCaches()]);
       } catch (e) {
         showToast(e.message, true);
@@ -4298,30 +4368,44 @@
       const results = res.results || [];
       const movedCount = results.reduce((a, r) => a + Number(r.moved_count || 0), 0);
       const skippedAll = [];
+      const blockedReasons = [];
       results.forEach(r => {
+        if (r.status === "blocked" && r.reason) blockedReasons.push(`${r.path} (${r.reason})`);
         (r.skipped || []).forEach(s => skippedAll.push(s));
       });
+      const partialCnt = results.filter(r => r.status === "partial").length;
+      const blockedCnt = results.filter(r => r.status === "blocked").length;
+      const recycledBytes = Number(res.total_recycled_bytes ?? res.total_freed_bytes ?? 0);
+      const volFreedBytes = Number(res.total_volume_freed_bytes ?? 0);
+      const hasIssues = partialCnt > 0 || blockedCnt > 0 || skippedAll.length > 0;
+      const allFailed = !dryRun && movedCount === 0 && (blockedCnt > 0 || skippedAll.length > 0);
       box.style.display = "block";
-      box.style.borderColor = skippedAll.length ? "var(--amber)" : "var(--green)";
-      box.style.background = skippedAll.length ? "var(--amber-soft)" : "var(--green-soft)";
+      box.style.borderColor = allFailed ? "var(--red)" : (hasIssues ? "var(--amber)" : "var(--green)");
+      box.style.background = allFailed ? "var(--red-soft)" : (hasIssues ? "var(--amber-soft)" : "var(--green-soft)");
+      const statusLabel = dryRun
+        ? "安全演练预估结果"
+        : (allFailed ? "清理部分受阻 / 未能执行" : (hasIssues ? "清理部分完成（部分项目被跳过/拦截）" : "清理执行报告"));
+      const volNote = !dryRun && movedCount > 0
+        ? `（硬盘实时可用空间变化: ${volFreedBytes >= 0 ? "+" : ""}${fmtBytes(volFreedBytes)}；清空回收站后将彻底释放卷空间）`
+        : "";
       box.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:${skippedAll.length ? "8px" : "0"}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:${hasIssues ? "8px" : "0"}">
           <div>
-            <b>${dryRun ? "安全演练预估结果" : "清理执行报告"}</b>：
+            <b>${statusLabel}</b>：
             ${dryRun
-              ? `若正式清理，预计向回收站移走 <b>${movedCount}</b> 个顶层项（不会真正删文件）。`
-              : `已安全移入回收站 <b>${movedCount}</b> 项，释放约 <b>${fmtBytes(res.total_freed_bytes || 0)}</b>。`}
+              ? `若正式清理，预计向回收站移走 <b>${movedCount}</b> 个项目（不会真正删文件）。`
+              : `已移入回收站 <b>${movedCount}</b> 项（原目录缩减 <b>${fmtBytes(recycledBytes)}</b>）${esc(volNote)}。`}
           </div>
           <div class="toolbar" style="gap:6px">
-            ${!dryRun ? `<button class="btn btn-primary" style="padding:3px 10px;font-size:12px" onclick="openShareCardModal()">📸 生成瘦身战报</button>` : ""}
+            ${!dryRun && movedCount > 0 ? `<button class="btn btn-primary" style="padding:3px 10px;font-size:12px" onclick="openShareCardModal()">📸 生成瘦身战报</button>` : ""}
             ${!dryRun ? `<button class="btn" style="padding:3px 10px;font-size:12px" onclick="openSystemRecycleBin(this)">打开回收站查看 / 还原</button>` : ""}
             <button class="btn" style="padding:3px 10px;font-size:12px" onclick="document.getElementById('cleanupReportBox').style.display='none'">关闭</button>
           </div>
         </div>
-        ${skippedAll.length ? `
+        ${hasIssues ? `
           <div class="muted" style="margin-top:6px">
-            有 ${skippedAll.length} 个路径正被运行中软件占用或受系统保护已自动跳过（可关闭对应软件后重试）：
-            <div class="mono" style="margin-top:4px;max-height:90px;overflow:auto">${skippedAll.slice(0, 8).map(s => `${esc(s.path)} (${esc(s.reason)})`).join("<br>")}</div>
+            共有 ${skippedAll.length + blockedReasons.length} 处项目被保护、跳过或策略拦截（含文件占用、L3/排除名单或回收站策略限制）：
+            <div class="mono" style="margin-top:4px;max-height:95px;overflow:auto">${[...blockedReasons, ...skippedAll.map(s => `${s.path} (${s.reason})`)].slice(0, 10).map(t => esc(t)).join("<br>")}</div>
           </div>
         ` : ""}
       `;
@@ -4335,8 +4419,8 @@
         const ok = await showAppleConfirm({
           title: `移入回收站（共 ${selected.length} 项）？`,
           message: l2Items.length
-            ? `包含 ${l2Items.length} 项需核对项（L2）。所有项目均会先放进 Windows 回收站，误删后可随时打开回收站还原。`
-            : "所选均为放心可再生缓存，将安全放进 Windows 回收站（进回收站后可随时还原）。",
+            ? `包含 ${l2Items.length} 项需核对项（L2）。默认先移入 Windows 回收站（若所在盘禁用回收站或超容量上限，软件将自动阻止静默永久删除）。`
+            : "所选均为放心可再生缓存，将先移入 Windows 回收站（若所在盘禁用了回收站，软件会自动阻止静默直删）。",
           detail: l2Items.length
             ? "需核对项预览：\n" + l2Items.slice(0, 6).map(i => `${i.name}: ${i.path}`).join("\n")
             : "",
@@ -4915,9 +4999,16 @@
       const nextGroups = [];
       for (const g of currentDupGroups) {
         const remain = (g.files || []).filter(f => !removed.has(String(f.path).toLowerCase()));
-        if (remain.length < 2) continue;
         const nonRef = remain.filter(f => !f.is_reference).length;
-        if (nonRef <= 0) continue;
+        if (remain.length < 2 || nonRef <= 0) {
+          // Prune any remaining paths of dissolved groups from selectedDupPaths too!
+          remain.forEach(f => {
+            for (const sp of Array.from(selectedDupPaths)) {
+              if (String(sp).toLowerCase() === String(f.path).toLowerCase()) selectedDupPaths.delete(sp);
+            }
+          });
+          continue;
+        }
         const sizeEach = Number(g.size_bytes || remain[0]?.size_bytes || 0);
         const reclaimCopies = Math.min(remain.length - 1, nonRef);
         nextGroups.push({
@@ -4931,11 +5022,29 @@
       renderDupGroupsPage();
     }
 
+    function _findDupGroupForPath(pathStr) {
+      const low = String(pathStr || "").toLowerCase();
+      return currentDupGroups.find(g => (g.files || []).some(f => String(f.path).toLowerCase() === low)) || null;
+    }
+
     function onDupCheckboxChange(el) {
       const p = el.dataset.path;
       if (!p) return;
-      if (el.checked) selectedDupPaths.add(p);
-      else selectedDupPaths.delete(p);
+      if (el.checked) {
+        const grp = _findDupGroupForPath(p);
+        if (grp) {
+          const files = grp.files || [];
+          const selectedInGrp = files.filter(f => selectedDupPaths.has(f.path) || String(f.path).toLowerCase() === String(p).toLowerCase()).length;
+          if (selectedInGrp >= files.length) {
+            el.checked = false;
+            showToast("每组相同文件必须至少保留 1 份原件，无法勾选同一组内所有副本！", true);
+            return;
+          }
+        }
+        selectedDupPaths.add(p);
+      } else {
+        selectedDupPaths.delete(p);
+      }
       updateDupSelectionUi();
     }
 
@@ -4945,13 +5054,17 @@
         const files = g.files || [];
         const hasRef = files.some(f => !!f.is_reference);
         let keptOne = false;
+        let grpSelected = 0;
         for (const f of files) {
+          if (String(f.path).toLowerCase().includes(".bak_migrate_")) continue;
           if (f.is_reference) continue;
           if (!hasRef && !keptOne) {
             keptOne = true;
             continue;
           }
+          if (grpSelected + 1 >= files.length) continue;
           selectedDupPaths.add(f.path);
+          grpSelected += 1;
         }
       }
       renderDupGroupsPage();
@@ -4963,25 +5076,37 @@
       if (!paths.length) return;
       const ok = await showAppleConfirm({
         title: `批量移入 ${paths.length} 份多余副本？`,
-        message: "每组至少为您保留了 1 份基准原件；多余副本将先放入 Windows 回收站，误删可还原。",
+        message: "后端将在删除前重新做全文件 SHA-256 核验，确保每组至少保留 1 份可用原件，并先移入回收站（若禁用回收站或内容已变将自动阻止）。",
         detail: paths.slice(0, 6).join("\n") + (paths.length > 6 ? `\n...等共 ${paths.length} 项` : ""),
-        confirmText: "移入回收站",
+        confirmText: "核验并移入回收站",
         danger: true,
       });
       if (!ok) return;
-      const items = paths.map(p => ({ path: p, module: "duplicate_finder", risk: "L2", action: "clean_file" }));
+      const items = paths.map(p => ({
+        path: p,
+        module: "duplicate_finder",
+        risk: "L2",
+        action: "clean_file",
+        group_files: (_findDupGroupForPath(p)?.files || []),
+      }));
       try {
-        const res = await callApi("/api/cleanup/execute", "POST", { items, dry_run: false }, "execute_cleanup_direct", { items, dry_run: false });
+        const res = await callApi(
+          "/api/duplicates/cleanup",
+          "POST",
+          { paths, groups: currentDupGroups, dry_run: false },
+          "execute_cleanup_direct",
+          { items, dry_run: false }
+        );
         const moved = (res.results || []).filter(r => r.status === "ok").map(r => r.path);
         const blocked = (res.results || []).filter(r => r.status !== "ok");
         _sessionFreedBytes += Number(res.total_freed_bytes || 0);
-        pruneRecycledDupPaths(moved.length ? moved : ((res.total_freed_bytes || 0) > 0 ? paths : []));
+        pruneRecycledDupPaths(moved);
         if (blocked.length) {
-          showToast(`已清理 ${moved.length} 项（${fmtBytes(res.total_freed_bytes || 0)}），另有 ${blocked.length} 项被跳过：${blocked[0].reason || blocked[0].status}`, true);
+          showToast(`已清理 ${moved.length} 项（${fmtBytes(res.total_freed_bytes || 0)}），另有 ${blocked.length} 项被保护跳过：${blocked[0].reason || blocked[0].status}`, true);
         } else {
-          showToast(`批量移入回收站完成，释放 ${fmtBytes(res.total_freed_bytes || 0)}`);
+          showToast(`批量核验并移入回收站完成，共清理 ${fmtBytes(res.total_freed_bytes || 0)}`);
         }
-          refreshAll();
+        refreshAll();
       } catch (e) {
         showToast(e.message, true);
       }
@@ -5042,24 +5167,35 @@
     }
 
     async function recycleSingle(path) {
+      const grp = _findDupGroupForPath(path);
+      if (grp && (grp.files || []).length <= 1) {
+        return showToast("该文件是组内唯一留存原件，禁止删除！", true);
+      }
       const ok = await showAppleConfirm({
         title: "把这份副本移入回收站？",
-        message: "文件将移入 Windows 回收站，可随时还原：",
+        message: "后端将做实时 SHA-256 校验，确认同组仍有其它存活原件后再移入回收站（回收站被禁用时会自动阻止）：",
         detail: path,
         confirmText: "移入回收站",
         danger: true,
       });
       if (!ok) return;
       try {
-        const res = await callApi("/api/cleanup/execute", "POST", { items: [{ path, module: "duplicate_finder", risk: "L2", action: "clean_file" }], dry_run: false }, "execute_cleanup_direct", { items: [{ path, module: "duplicate_finder", risk: "L2", action: "clean_file" }], dry_run: false });
+        const items = [{ path, module: "duplicate_finder", risk: "L2", action: "clean_file", group_files: (grp?.files || []) }];
+        const res = await callApi(
+          "/api/duplicates/cleanup",
+          "POST",
+          { paths: [path], groups: grp ? [grp] : currentDupGroups, dry_run: false },
+          "execute_cleanup_direct",
+          { items, dry_run: false }
+        );
         const first = (res.results || [])[0];
         if (first && first.status !== "ok" && (res.total_freed_bytes || 0) === 0) {
-          return showToast(`未能移入回收站：${first.reason || first.status || "文件可能被占用或受保护"}`, true);
+          return showToast(`未能移入回收站：${first.reason || first.status || "文件可能已变动或受保护"}`, true);
         }
         _sessionFreedBytes += Number(res.total_freed_bytes || 0);
         pruneRecycledDupPaths([path]);
-        showToast(`已移入回收站 (${fmtBytes(res.total_freed_bytes || 0)})`);
-          refreshAll();
+        showToast(`已核验并移入回收站 (${fmtBytes(res.total_freed_bytes || 0)})`);
+        refreshAll();
       } catch (e) {
         showToast(e.message, true);
       }
@@ -5652,26 +5788,42 @@
       onAiProviderPresetChange(document.getElementById("aiFormProvider")?.value || "deepseek", false);
     }
 
+    let _editingAiOrigProvider = "";
+    let _editingAiOrigUrl = "";
+
+    function _syncAiEndpointKeyHint() {
+      const keyInput = document.getElementById("aiFormKey");
+      if (!keyInput) return;
+      if (!editingAiProfileId) return;
+      const curProv = (document.getElementById("aiFormProvider")?.value || "").trim().toLowerCase();
+      const curUrl = (document.getElementById("aiFormUrl")?.value || "").trim().replace(/\/+$/, "").toLowerCase();
+      if (curProv !== _editingAiOrigProvider || curUrl !== _editingAiOrigUrl) {
+        keyInput.placeholder = "服务商/接口地址已修改，请重新输入新地址的 API Key（旧密钥已作废）";
+      }
+    }
+
     function onAiProviderPresetChange(provider, forceOverwrite = true) {
       const preset = currentAiPresets?.[provider] || {};
       const noteEl = document.getElementById("aiFormNote");
       if (noteEl) noteEl.textContent = preset.note || "";
-      if (!forceOverwrite) return;
-      if (!editingAiProfileId) {
-        const nameMap = {
-          deepseek: "DeepSeek",
-          qwen: "通义千问",
-          moonshot: "Kimi / Moonshot",
-          zhipu: "智谱 GLM",
-          openai_compat: "自定义 OpenAI 接口",
-          gemini: "Google Gemini",
-          anthropic: "Anthropic Claude",
-          ollama: "本机 Ollama",
-        };
-        document.getElementById("aiFormName").value = nameMap[provider] || provider;
+      if (forceOverwrite) {
+        if (!editingAiProfileId) {
+          const nameMap = {
+            deepseek: "DeepSeek",
+            qwen: "通义千问",
+            moonshot: "Kimi / Moonshot",
+            zhipu: "智谱 GLM",
+            openai_compat: "自定义 OpenAI 接口",
+            gemini: "Google Gemini",
+            anthropic: "Anthropic Claude",
+            ollama: "本机 Ollama",
+          };
+          document.getElementById("aiFormName").value = nameMap[provider] || provider;
+        }
+        document.getElementById("aiFormUrl").value = preset.base_url || "";
+        document.getElementById("aiFormModel").value = preset.model || "";
       }
-      document.getElementById("aiFormUrl").value = preset.base_url || "";
-      document.getElementById("aiFormModel").value = preset.model || "";
+      _syncAiEndpointKeyHint();
     }
 
     function editAiProfile(idx) {
@@ -5679,19 +5831,23 @@
       if (!p) return;
       if (p.provider === "offline") return showToast("内置离线模式无需额外配置参数");
       editingAiProfileId = p.id;
+      _editingAiOrigProvider = String(p.provider || "").trim().toLowerCase();
+      _editingAiOrigUrl = String(p.base_url || "").trim().replace(/\/+$/, "").toLowerCase();
       const sel = document.getElementById("aiFormProvider");
       if ([...sel.options].some(o => o.value === p.provider)) sel.value = p.provider;
       document.getElementById("aiFormName").value = p.name || "";
       document.getElementById("aiFormUrl").value = p.base_url || "";
       document.getElementById("aiFormModel").value = p.model || "";
       document.getElementById("aiFormKey").value = "";
-      document.getElementById("aiFormKey").placeholder = p.has_api_key ? `已存密钥 (${p.api_key_masked})，留空则保留原密钥` : "输入 API Key";
+      document.getElementById("aiFormKey").placeholder = p.has_api_key ? `已加密保存密钥 (${p.api_key_masked})，同地址留空可保留；改地址需重输` : "输入 API Key";
       onAiProviderPresetChange(sel.value, false);
       showToast(`已载入「${p.name}」到下方编辑栏`);
     }
 
     function resetAiForm() {
       editingAiProfileId = "";
+      _editingAiOrigProvider = "";
+      _editingAiOrigUrl = "";
       document.getElementById("aiFormKey").value = "";
       document.getElementById("aiFormKey").placeholder = "sk-...";
       onAiProviderPresetChange(document.getElementById("aiFormProvider").value, true);
@@ -5940,7 +6096,7 @@
     async function recyclePathFromAi(path) {
       const ok = await showAppleConfirm({
         title: "将 AI 建议目录移入回收站？",
-        message: "目录会移入 Windows 回收站，如发现有需要可去回收站还原：",
+        message: "后端会复核安全边界（L3 / 排除名单 / 回收站状态），确认合规后先移入 Windows 回收站：",
         detail: path,
         confirmText: "移入回收站",
         danger: true,
@@ -5948,9 +6104,13 @@
       if (!ok) return;
       try {
         const res = await callApi("/api/cleanup/execute", "POST", { items: [{ path, module: "system_app_cache", risk: "L2", action: "clean_file" }], dry_run: false });
-        showToast(`已移入回收站，释放 ${fmtBytes(res.total_freed_bytes || 0)}`);
+        const first = (res.results || [])[0];
+        if (first && (first.status === "blocked" || (first.status !== "ok" && !(res.total_freed_bytes > 0)))) {
+          return showToast(`操作被保护拦截或跳过：${first.reason || first.skipped?.[0]?.reason || first.status}`, true);
+        }
+        showToast(`已移入回收站，原目录缩减 ${fmtBytes(res.total_recycled_bytes ?? res.total_freed_bytes ?? 0)}`);
         closeAiSheet();
-          refreshAll();
+        refreshAll();
       } catch (e) {
         showToast(e.message, true);
       }
@@ -6185,23 +6345,30 @@
           btns.push(`<button class="btn btn-primary" style="padding:3px 9px;font-size:11.5px" data-src="${esc(lk.source_path)}" data-dst="${esc(lk.target_path)}" data-mode="merge_new_into_target" onclick="repairJunctionAction(this)">合并新版并重连</button>`);
           btns.push(`<button class="btn" style="padding:3px 9px;font-size:11.5px" data-src="${esc(lk.source_path)}" data-dst="${esc(lk.target_path)}" data-mode="relink_keep_target" onclick="repairJunctionAction(this)">仅连回旧数据</button>`);
         } else if (lk.status === "target_orphan_only") {
-          if (Number(lk.source_bytes || 0) > 0) {
-            btns.push(`<button class="btn btn-primary" style="padding:3px 9px;font-size:11.5px" data-src="${esc(lk.source_path)}" data-dst="${esc(lk.target_path)}" data-mode="merge_new_into_target" onclick="repairJunctionAction(this)">合并两边并重建</button>`);
+          const hasSrc = !!(lk.source_path && String(lk.source_path).trim());
+          if (hasSrc) {
+            if (Number(lk.source_bytes || 0) > 0) {
+              btns.push(`<button class="btn btn-primary" style="padding:3px 9px;font-size:11.5px" data-src="${esc(lk.source_path)}" data-dst="${esc(lk.target_path)}" data-mode="merge_new_into_target" onclick="repairJunctionAction(this)">合并两边并重建</button>`);
+            }
+            btns.push(`<button class="btn btn-ok" style="padding:3px 9px;font-size:11.5px" data-src="${esc(lk.source_path)}" data-dst="${esc(lk.target_path)}" data-mode="relink_keep_target" onclick="repairJunctionAction(this)">重建软连接</button>`);
+          } else {
+            btns.push(`<button class="btn btn-ok" style="padding:3px 9px;font-size:11.5px" data-dst="${esc(lk.target_path)}" onclick="promptRelinkOrphanTarget(this.dataset.dst)">指定 C 盘路径重连</button>`);
           }
-          btns.push(`<button class="btn btn-ok" style="padding:3px 9px;font-size:11.5px" data-src="${esc(lk.source_path)}" data-dst="${esc(lk.target_path)}" data-mode="relink_keep_target" onclick="repairJunctionAction(this)">重建软连接</button>`);
         } else if (lk.status === "dangling_target_missing") {
           btns.push(`<button class="btn" style="padding:3px 9px;font-size:11.5px;color:var(--red)" data-src="${esc(lk.source_path)}" data-dst="${esc(lk.target_path)}" data-mode="remove_dead_link" onclick="repairJunctionAction(this)">卸载失效死链</button>`);
         } else if (lk.status === "healthy" && lk.target_exists && lk.source_path && lk.target_path) {
           btns.push(`<button class="btn" style="padding:3px 9px;font-size:11.5px;color:var(--blue)" data-src="${esc(lk.source_path)}" data-dst="${esc(lk.target_path)}" data-mid="${esc(lk.migration_id || "")}" onclick="restoreJunctionToOriginAction(this)">↩️ 搬回原位</button>`);
         }
-        btns.push(`<button class="btn" style="padding:3px 9px;font-size:11.5px" data-path="${esc(lk.source_path)}" onclick="openExplorerPath(this.dataset.path, true, this)">看原位</button>`);
+        if (lk.source_path && String(lk.source_path).trim()) {
+          btns.push(`<button class="btn" style="padding:3px 9px;font-size:11.5px" data-path="${esc(lk.source_path)}" onclick="openExplorerPath(this.dataset.path, true, this)">看原位</button>`);
+        }
         if (lk.target_exists && lk.target_path) {
           btns.push(`<button class="btn" style="padding:3px 9px;font-size:11.5px" data-path="${esc(lk.target_path)}" onclick="openExplorerPath(this.dataset.path, false, this)">看目标</button>`);
         }
 
         return `
           <tr>
-            <td class="mono">${esc(lk.source_path)}<div class="muted">${esc(lk.origin === "ledger_migration" ? "搬家记录" : "磁盘自建扫描")} · ${esc(lk.kind || "junction")}</div></td>
+            <td class="mono">${esc(lk.source_path || "(尚未指定原 C 盘路径)")}<div class="muted">${esc(lk.origin === "ledger_migration" ? "搬家记录" : "磁盘自建扫描")} · ${esc(lk.kind || "junction")}</div></td>
             <td class="mono">${esc(lk.target_path || "(未知目标)")}</td>
             <td>
               <div>${statusPill}</div>
@@ -6214,18 +6381,58 @@
       }).join("");
     }
 
+    async function promptRelinkOrphanTarget(targetPath) {
+      const input = window.prompt(`请填写要重新接回的原 C 盘绝对路径（目标数据位于：${targetPath}）：`, "C:\\Users\\");
+      const src = (input || "").trim();
+      if (!src || src === "." || src === ".." || src.length < 4) {
+        return showToast("必须填写明确的原 C 盘绝对路径", true);
+      }
+      const fakeBtn = { dataset: { src, dst: targetPath, mode: "relink_keep_target" }, disabled: false };
+      await repairJunctionAction(fakeBtn);
+    }
+
     async function repairJunctionAction(btn) {
-      const sourcePath = btn.dataset.src || "";
-      const targetPath = btn.dataset.dst || "";
+      const sourcePath = (btn.dataset.src || "").trim();
+      const targetPath = (btn.dataset.dst || "").trim();
       const mode = btn.dataset.mode || "relink_keep_target";
+      if (!sourcePath || sourcePath === "." || sourcePath === "..") {
+        return showToast("缺少明确的原 C 盘绝对路径，禁止以空路径操作！", true);
+      }
+      let conflictPolicy = "abort";
+      if (mode === "merge_new_into_target") {
+        try {
+          const preview = await callApi("/api/migrate/links-repair", "POST", {
+            source_path: sourcePath,
+            target_path: targetPath,
+            mode,
+            conflict_policy: "abort",
+            dry_run: true,
+          });
+          if (preview.requires_conflict_choice && (preview.conflicts || []).length > 0) {
+            const cList = preview.conflicts.slice(0, 6).map(c => `${c.rel_path} (C盘:${fmtBytes(c.src_size)} vs 目标:${fmtBytes(c.dst_size)})`).join("\n");
+            const useKeepBoth = await showAppleConfirm({
+              title: `发现 ${preview.conflicts.length} 个同路径冲突文件！`,
+              message: "C 盘覆盖目录与目标盘存在同名但内容不同的文件！默认中止以防丢失更新。点确认将使用「保留双份副本」策略合并（把 C 盘版本重命名为 .conflict_from_c_* 并入目标盘）：",
+              detail: cList,
+              confirmText: "保留双份并合并重连",
+              cancelText: "中止合并（保持现状）",
+              danger: false,
+            });
+            if (!useKeepBoth) return;
+            conflictPolicy = "keep_both";
+          }
+        } catch (e) {
+          return showToast(e.message, true);
+        }
+      }
       const titles = {
         merge_new_into_target: "合并 C 盘新版并修复软连接？",
         relink_keep_target: "重建软连接指向目标目录？",
         remove_dead_link: "卸载这条失效的死链？",
       };
       const msgs = {
-        merge_new_into_target: "会先把原软件占着 C 盘的新增/新版文件增量合并到目标盘，再把 C 盘普通目录安全移入回收站，最后恢复 NTFS 联接！请先关闭对应软件。",
-        relink_keep_target: "会保留目标盘原有数据；若 C 盘当前还有冲突实体目录，会先将其移入 Windows 回收站以防误删，然后重新建立 NTFS Junction 联接。",
+        merge_new_into_target: "会先把原软件占着 C 盘的新增/解决冲突文件复制到目标盘并校验大小，再把 C 盘普通目录移入回收站，最后恢复 NTFS 联接！请先关闭对应软件。",
+        relink_keep_target: "会保留目标盘原有数据；若 C 盘当前还有冲突实体目录，会先将其移入 Windows 回收站，然后重新建立 NTFS Junction 联接。",
         remove_dead_link: "仅卸载这条已经找不到目标的空外壳联接，不会删掉你硬盘上的任何真实文件。",
       };
       const ok = await showAppleConfirm({
@@ -6242,12 +6449,13 @@
           source_path: sourcePath,
           target_path: targetPath,
           mode,
+          conflict_policy: conflictPolicy,
           dry_run: false,
         });
         showToast(res.detail || res.message || "软连接修复完成");
         await loadJunctionAudit();
         loadHistory();
-          refreshAll();
+        refreshAll();
       } catch (e) {
         showToast(e.message, true);
       } finally {
@@ -6262,7 +6470,7 @@
       if (!sourcePath || !targetPath) return showToast("缺少原路径或目标路径信息", true);
       const ok = await showAppleConfirm({
         title: "撤销软连接并把数据无损搬回原位？",
-        message: "如果不习惯软连接，软件会自动检查原盘空间、先把目标盘当前完整数据拷回原位并校验完整，再拆掉软连接，最后将目标盘旧副本移入回收站（请先关闭对应软件）。",
+        message: "软件会自动检查原盘空间、先把目标盘当前完整数据拷回原位并逐项校验完整，再拆掉软连接（若该目标仍被其它联接共享或非本软件创建，会默认保留目标盘副本以免误伤；请先关闭对应软件）。",
         detail: `拷回原位: ${sourcePath}\n来自目标: ${targetPath}`,
         confirmText: "确认搬回原位",
       });

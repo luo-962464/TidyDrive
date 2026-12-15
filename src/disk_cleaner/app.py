@@ -421,6 +421,14 @@ def make_handler(
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
+                if path == "/api/duplicates/cleanup":
+                    res = service.execute_duplicate_cleanup(
+                        list(body.get("paths", [])),
+                        groups=body.get("groups"),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
                 if path == "/api/browse-folder":
                     res = service.browse_folder(body.get("initial_dir"))
                     self._send_json(HTTPStatus.OK, res)
@@ -485,6 +493,7 @@ def make_handler(
                         str(body.get("source_path", "")),
                         str(body.get("target_path", "")),
                         mode=str(body.get("mode", "relink_keep_target")),
+                        conflict_policy=str(body.get("conflict_policy", "abort")),
                         dry_run=bool(body.get("dry_run", False)),
                     )
                     self._send_json(HTTPStatus.OK, res)
@@ -494,6 +503,7 @@ def make_handler(
                         str(body.get("source_path", "")),
                         str(body.get("target_path", "")),
                         migration_id=body.get("migration_id") or None,
+                        keep_target_copy=body.get("keep_target_copy") if "keep_target_copy" in body else None,
                         dry_run=bool(body.get("dry_run", False)),
                         job_id=body.get("job_id"),
                     )

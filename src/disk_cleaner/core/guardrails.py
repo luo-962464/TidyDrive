@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import ntpath
 import os
 import re
@@ -426,10 +427,86 @@ def create_ntfs_junction(src_path: str | Path, dst_path: str | Path) -> None:
         raise RuntimeError(mk.stderr.strip() or mk.stdout.strip() or "创建 NTFS Junction 失败")
 
 
+def _default_l3_rules_path() -> Path:
+    return Path(__file__).resolve().parents[3] / "config" / "rules_windows.json"
+
+
+_L3_RULES_CACHE: dict[str, tuple[float, list[tuple[str, str]]]] = {}
+
+
+def _load_l3_raw_patterns(rules_path: Path | None) -> list[tuple[str, str]]:
+    if rules_path is None or not rules_path.is_file():
+        return []
+    key = str(rules_path)
+    try:
+        mtime = float(rules_path.stat().st_mtime)
+    except OSError:
+        mtime = -1.0
+    cached = _L3_RULES_CACHE.get(key)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    out: list[tuple[str, str]] = []
+    try:
+        data = json.loads(rules_path.read_text(encoding="utf-8"))
+        for rule in data.get("rules", []):
+            if str(rule.get("risk", "")).upper() == "L3" and str(rule.get("path", "")).strip():
+                out.append((str(rule["path"]).strip(), str(rule.get("name") or rule.get("id") or "L3 规则")))
+    except Exception:
+        pass
+    _L3_RULES_CACHE[key] = (mtime, out)
+    return out
+
+
+def collect_protected_l3_roots(
+    *,
+    rules_path: Path | None = None,
+    extra_protected_roots: Iterable[str | Path] | None = None,
+    resolve_junctions: bool = True,
+) -> list[tuple[str, str]]:
+    """Return normalized (path, label) pairs for all L3 migration-only / never-auto-delete roots."""
+    raw_pairs: list[tuple[str, str]] = []
+    default_rp = _default_l3_rules_path()
+    raw_pairs.extend(_load_l3_raw_patterns(default_rp))
+    if rules_path is not None and Path(rules_path) != default_rp:
+        raw_pairs.extend(_load_l3_raw_patterns(Path(rules_path)))
+    for extra in (extra_protected_roots or []):
+        s = str(extra or "").strip()
+        if s:
+            raw_pairs.append((s, "L3 受保护目录"))
+
+    seen: set[str] = set()
+    resolved: list[tuple[str, str]] = []
+    for raw_p, label in raw_pairs:
+        exp = os.path.expandvars(raw_p)
+        if not exp.strip() or "%" in exp:
+            continue
+        norm = _normalize_win_path(exp)
+        if norm and norm not in seen:
+            seen.add(norm)
+            resolved.append((norm, label))
+        if resolve_junctions:
+            try:
+                p_obj = Path(exp)
+                if is_reparse_point(p_obj):
+                    info = resolve_reparse_target(p_obj)
+                    tgt = info.get("target_path")
+                    if tgt:
+                        norm_tgt = _normalize_win_path(tgt)
+                        if norm_tgt and norm_tgt not in seen:
+                            seen.add(norm_tgt)
+                            resolved.append((norm_tgt, label))
+            except Exception:
+                pass
+    return resolved
+
+
 def check_path_safety(
     raw_path: str | Path,
     operation: str = "delete",
     risk: RiskLevel = RiskLevel.L1,
+    *,
+    extra_protected_roots: Iterable[str | Path] | None = None,
+    rules_path: Path | None = None,
 ) -> SafetyVerdict:
     """Validate whether `raw_path` can participate in `operation` under `risk`."""
     if risk == RiskLevel.L3 and operation in {"delete", "recycle"}:
@@ -458,6 +535,24 @@ def check_path_safety(
     hit_segment = _PROTECTED_SEGMENT_NAMES & parts_lower
     if hit_segment:
         return SafetyVerdict(False, f"受保护敏感目录 ({', '.join(sorted(hit_segment))}) 禁止操作。", False)
+
+    # Enforce L3 protected roots (both exact root, descendants, and ancestors containing L3 data)
+    if operation in {"delete", "recycle"}:
+        path_probe = Path(os.path.expandvars(str(raw_path)))
+        l3_roots = collect_protected_l3_roots(rules_path=rules_path, extra_protected_roots=extra_protected_roots)
+        for l3_norm, l3_label in l3_roots:
+            if norm == l3_norm or norm.startswith(l3_norm + "\\"):
+                return SafetyVerdict(
+                    allowed=False,
+                    reason=f"命中 L3 高风险保护规则（{l3_label}）：该目录及其所有子项禁止清理或降级删除，仅支持只读诊断或安全迁移。",
+                    is_reparse_point=is_reparse_point(path_probe),
+                )
+            if l3_norm.startswith(norm + "\\"):
+                return SafetyVerdict(
+                    allowed=False,
+                    reason=f"目标目录内包含 L3 高风险受保护目录（{l3_label}），为防连带删除已阻止整目录清理。",
+                    is_reparse_point=is_reparse_point(path_probe),
+                )
 
     # Check Windows allowlist first before prefix block.
     in_windows_allowlist = any(
@@ -497,8 +592,17 @@ def enforce_path_safety(
     raw_path: str | Path,
     operation: str = "delete",
     risk: RiskLevel = RiskLevel.L1,
+    *,
+    extra_protected_roots: Iterable[str | Path] | None = None,
+    rules_path: Path | None = None,
 ) -> SafetyVerdict:
-    verdict = check_path_safety(raw_path, operation=operation, risk=risk)
+    verdict = check_path_safety(
+        raw_path,
+        operation=operation,
+        risk=risk,
+        extra_protected_roots=extra_protected_roots,
+        rules_path=rules_path,
+    )
     if not verdict.allowed:
         raise GuardrailViolation(verdict.reason)
     return verdict
@@ -661,14 +765,163 @@ def _shfileop_recycle(paths: list[str]) -> tuple[int, bool]:
     return ret, bool(op.fAnyOperationsAborted)
 
 
-def move_to_recycle_bin(paths: Iterable[str | Path], dry_run: bool = False) -> dict[str, object]:
-    """Send verified paths to Windows Recycle Bin using SHFileOperationW with per-item locked-file fallback."""
+def inspect_recycle_bin_policy(drives: Iterable[str] | None = None) -> dict[str, Any]:
+    """Query per-drive Windows Recycle Bin configuration (NukeOnDelete & MaxCapacity)."""
+    req_drives = sorted(
+        {
+            (d.strip().rstrip("\\/").upper() if d.strip().rstrip("\\/").endswith(":") else f"{d.strip().rstrip('\\\\/')}:")
+            for d in (drives or [])
+            if str(d).strip()
+        }
+    )
+    if os.name != "nt":
+        return {"supported": False, "all_enabled": True, "policy_disabled": False, "by_drive": {}}
+
+    policy_disabled = False
+    global_nuke = False
+    by_drive: dict[str, dict[str, Any]] = {}
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer") as k:
+                    val, _ = winreg.QueryValueEx(k, "NoRecycleFiles")
+                    if int(val or 0) != 0:
+                        policy_disabled = True
+            except OSError:
+                pass
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\BitBucket",
+            ) as bk:
+                val, _ = winreg.QueryValueEx(bk, "NukeOnDelete")
+                if int(val or 0) != 0:
+                    global_nuke = True
+        except OSError:
+            pass
+
+        k32 = ctypes.windll.kernel32
+        get_vol_guid = k32.GetVolumeNameForVolumeMountPointW
+        get_vol_guid.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_vol_guid.restype = wintypes.BOOL
+
+        for drv in req_drives:
+            nuke_on_delete = policy_disabled
+            max_cap_mb: int | None = None
+            guid = ""
+            buf = ctypes.create_unicode_buffer(128)
+            if get_vol_guid(f"{drv}\\", buf, len(buf)):
+                m = re.search(r"(\{[0-9a-fA-F\-]+\})", buf.value)
+                if m:
+                    guid = m.group(1)
+            found_vol_nuke = False
+            if guid:
+                for sub_guid in {guid, guid.lower(), guid.upper()}:
+                    try:
+                        with winreg.OpenKey(
+                            winreg.HKEY_CURRENT_USER,
+                            rf"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{sub_guid}",
+                        ) as vk:
+                            try:
+                                nv, _ = winreg.QueryValueEx(vk, "NukeOnDelete")
+                                nuke_on_delete = bool(int(nv or 0)) or policy_disabled
+                                found_vol_nuke = True
+                            except OSError:
+                                pass
+                            try:
+                                mv, _ = winreg.QueryValueEx(vk, "MaxCapacity")
+                                if int(mv or 0) > 0:
+                                    max_cap_mb = int(mv)
+                            except OSError:
+                                pass
+                            break
+                    except OSError:
+                        continue
+            if not found_vol_nuke:
+                nuke_on_delete = bool(policy_disabled or global_nuke)
+            by_drive[drv] = {
+                "drive": drv,
+                "enabled": not nuke_on_delete,
+                "nuke_on_delete": bool(nuke_on_delete),
+                "max_capacity_mb": max_cap_mb,
+                "max_capacity_bytes": (max_cap_mb * 1024 * 1024) if max_cap_mb else 0,
+                "reason": "该盘系统回收站已禁用或组策略禁用了回收站" if nuke_on_delete else "",
+            }
+    except Exception:
+        for drv in req_drives:
+            by_drive.setdefault(
+                drv,
+                {"drive": drv, "enabled": True, "nuke_on_delete": False, "max_capacity_mb": None, "max_capacity_bytes": 0, "reason": ""},
+            )
+
+    return {
+        "supported": True,
+        "all_enabled": all(v.get("enabled", True) for v in by_drive.values()) and not policy_disabled,
+        "policy_disabled": policy_disabled,
+        "by_drive": by_drive,
+    }
+
+
+def _quick_target_size_bytes(target: Path, *, max_entries: int = 10_000, time_budget_sec: float = 0.25) -> int:
+    try:
+        if not target.exists():
+            return 0
+        if target.is_file() or is_reparse_point(target):
+            return int(target.stat(follow_symlinks=False).st_size)
+    except OSError:
+        return 0
+    total = 0
+    visited = 0
+    started = time.monotonic()
+    stack = [str(target)]
+    while stack and visited < max_entries and (time.monotonic() - started) < time_budget_sec:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    visited += 1
+                    if is_reparse_point(entry.path):
+                        continue
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            total += int(entry.stat(follow_symlinks=False).st_size)
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        continue
+                    if visited >= max_entries:
+                        break
+        except OSError:
+            continue
+    return total
+
+
+def move_to_recycle_bin(
+    paths: Iterable[str | Path],
+    dry_run: bool = False,
+    *,
+    extra_protected_roots: Iterable[str | Path] | None = None,
+    rules_path: Path | None = None,
+    allow_unrecoverable: bool = False,
+) -> dict[str, object]:
+    """Send verified paths to Windows Recycle Bin with pre-flight policy check and post-verification."""
     validated: list[str] = []
     skipped: list[dict[str, str]] = []
+    policy_warnings: list[str] = []
+    blocked_unrecoverable = False
 
+    candidates: list[str] = []
     for raw in paths:
         target = Path(os.path.expandvars(str(raw)))
-        verdict = check_path_safety(target, operation="recycle", risk=RiskLevel.L1)
+        verdict = check_path_safety(
+            target,
+            operation="recycle",
+            risk=RiskLevel.L1,
+            extra_protected_roots=extra_protected_roots,
+            rules_path=rules_path,
+        )
         if not verdict.allowed:
             skipped.append({"path": str(target), "reason": verdict.reason})
             continue
@@ -678,10 +931,45 @@ def move_to_recycle_bin(paths: Iterable[str | Path], dry_run: bool = False) -> d
         prepared = _prepare_recycle_path(target)
         # Re-verify canonical path after any 8.3 shortening / \\?\ normalization + right before shell op
         if prepared != str(target):
-            prep_verdict = check_path_safety(prepared, operation="recycle", risk=RiskLevel.L1)
+            prep_verdict = check_path_safety(
+                prepared,
+                operation="recycle",
+                risk=RiskLevel.L1,
+                extra_protected_roots=extra_protected_roots,
+                rules_path=rules_path,
+            )
             if not prep_verdict.allowed:
                 skipped.append({"path": str(target), "reason": prep_verdict.reason})
                 continue
+        candidates.append(prepared)
+
+    drives_involved = sorted(
+        {
+            os.path.splitdrive(os.path.abspath(p))[0].upper()
+            for p in candidates
+            if os.path.splitdrive(os.path.abspath(p))[0]
+        }
+    )
+    policy = inspect_recycle_bin_policy(drives_involved) if os.name == "nt" else {"supported": False, "all_enabled": True, "by_drive": {}}
+
+    for prepared in candidates:
+        drv = os.path.splitdrive(os.path.abspath(prepared))[0].upper()
+        drv_pol = policy.get("by_drive", {}).get(drv, {})
+        item_bytes = _quick_target_size_bytes(Path(prepared))
+        max_cap = int(drv_pol.get("max_capacity_bytes") or 0)
+        too_big = max_cap > 0 and item_bytes > max_cap
+        nuked_drive = drv_pol and not drv_pol.get("enabled", True)
+        if (nuked_drive or too_big) and not allow_unrecoverable:
+            why = (
+                f"{drv} 盘回收站已禁用，直接删除将无法还原，已阻止静默直删"
+                if nuked_drive
+                else f"目标体积超出 {drv} 盘回收站容量上限（{round(max_cap / (1024 * 1024), 1)} MB），直接删除无法进回收站，已安全阻止"
+            )
+            blocked_unrecoverable = True
+            if why not in policy_warnings:
+                policy_warnings.append(why)
+            skipped.append({"path": prepared, "reason": why})
+            continue
         validated.append(prepared)
 
     if dry_run or not validated:
@@ -690,6 +978,11 @@ def move_to_recycle_bin(paths: Iterable[str | Path], dry_run: bool = False) -> d
             "moved": validated if not dry_run else [],
             "would_move": validated if dry_run else [],
             "skipped": skipped,
+            "blocked_unrecoverable": blocked_unrecoverable,
+            "policy_warnings": policy_warnings,
+            "recycle_bin_verified": False,
+            "recycle_bin_item_delta": 0,
+            "recycle_bin_byte_delta": 0,
         }
 
     if os.name != "nt":
@@ -698,22 +991,47 @@ def move_to_recycle_bin(paths: Iterable[str | Path], dry_run: bool = False) -> d
     # Re-verify no TOCTOU reparse swap occurred between check_path_safety and SHFileOperationW
     final_validated: list[str] = []
     for item in validated:
-        recheck = check_path_safety(item, operation="recycle", risk=RiskLevel.L1)
+        recheck = check_path_safety(
+            item,
+            operation="recycle",
+            risk=RiskLevel.L1,
+            extra_protected_roots=extra_protected_roots,
+            rules_path=rules_path,
+        )
         if not recheck.allowed or is_reparse_point(item):
             skipped.append({"path": item, "reason": recheck.reason if not recheck.allowed else "检测到符号链接替换，已安全跳过"})
             continue
         final_validated.append(item)
     validated = final_validated
     if not validated:
-        return {"dry_run": False, "moved": [], "skipped": skipped, "error_code": 0}
+        return {
+            "dry_run": False,
+            "moved": [],
+            "skipped": skipped,
+            "error_code": 0,
+            "blocked_unrecoverable": blocked_unrecoverable,
+            "policy_warnings": policy_warnings,
+            "recycle_bin_verified": False,
+            "recycle_bin_item_delta": 0,
+            "recycle_bin_byte_delta": 0,
+        }
 
+    before_rb = get_recycle_bin_stats(drives_involved)
     ret, aborted = _shfileop_recycle(validated)
     if ret == 0 and not aborted:
+        after_rb = get_recycle_bin_stats(drives_involved)
+        item_delta = max(0, int(after_rb.get("selected_items", 0)) - int(before_rb.get("selected_items", 0)))
+        byte_delta = max(0, int(after_rb.get("selected_bytes", 0)) - int(before_rb.get("selected_bytes", 0)))
         return {
             "dry_run": False,
             "moved": validated,
             "skipped": skipped,
             "error_code": 0,
+            "blocked_unrecoverable": blocked_unrecoverable,
+            "policy_warnings": policy_warnings,
+            "recycle_bin_verified": item_delta > 0,
+            "recycle_bin_item_delta": item_delta,
+            "recycle_bin_byte_delta": byte_delta,
         }
 
     # If batch failed (e.g. one file locked by a running browser/app), isolate failures per item.
@@ -730,12 +1048,20 @@ def move_to_recycle_bin(paths: Iterable[str | Path], dry_run: bool = False) -> d
             else:
                 failed_codes.append(r_one)
                 skipped.append({"path": item, "reason": f"文件被占用或无权限，已跳过 (code={r_one})"})
+        after_rb = get_recycle_bin_stats(drives_involved)
+        item_delta = max(0, int(after_rb.get("selected_items", 0)) - int(before_rb.get("selected_items", 0)))
+        byte_delta = max(0, int(after_rb.get("selected_bytes", 0)) - int(before_rb.get("selected_bytes", 0)))
         return {
             "dry_run": False,
             "moved": moved_items,
             "skipped": skipped,
             "error_code": 0 if not failed_codes else failed_codes[0],
             "aborted": bool(failed_codes),
+            "blocked_unrecoverable": blocked_unrecoverable,
+            "policy_warnings": policy_warnings,
+            "recycle_bin_verified": item_delta > 0,
+            "recycle_bin_item_delta": item_delta,
+            "recycle_bin_byte_delta": byte_delta,
         }
 
     return {
@@ -744,6 +1070,11 @@ def move_to_recycle_bin(paths: Iterable[str | Path], dry_run: bool = False) -> d
         "skipped": skipped + [{"path": p, "reason": f"回收站移入失败/被占用 (code={ret})"} for p in validated],
         "error_code": ret,
         "aborted": aborted,
+        "blocked_unrecoverable": blocked_unrecoverable,
+        "policy_warnings": policy_warnings,
+        "recycle_bin_verified": False,
+        "recycle_bin_item_delta": 0,
+        "recycle_bin_byte_delta": 0,
     }
 
 

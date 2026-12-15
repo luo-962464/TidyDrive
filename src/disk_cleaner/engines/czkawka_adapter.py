@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .tool_discovery import detect_czkawka_installation
+from .win32_fast_scanner import is_migration_artifact_path
 
 
 class CzkawkaAdapter:
@@ -56,6 +57,7 @@ class CzkawkaAdapter:
         reference_dirs: list[str] | None = None,
         min_size_mb: int = 10,
         excluded_dirs: list[str] | None = None,
+        protected_ref_dirs: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         min_bytes = max(1, int(min_size_mb)) * 1024 * 1024
         args = ["dup"]
@@ -67,7 +69,12 @@ class CzkawkaAdapter:
         for ex in (excluded_dirs or []):
             args.extend(["-e", ex])
         raw = self._run_json_command(args)
-        return _normalize_duplicates(raw, reference_dirs=reference_dirs or [])
+        return _normalize_duplicates(
+            raw,
+            reference_dirs=reference_dirs or [],
+            protected_ref_dirs=protected_ref_dirs or [],
+            excluded_dirs=excluded_dirs or [],
+        )
 
     def _run_json_command(self, subargs: list[str]) -> Any:
         if not self.exe_path.is_file():
@@ -142,12 +149,24 @@ def _normalize_big_files(raw: Any) -> list[dict[str, Any]]:
     return items
 
 
-def _normalize_duplicates(raw: Any, reference_dirs: list[str]) -> list[dict[str, Any]]:
-    ref_prefixes = tuple(os.path.abspath(r).rstrip("\\/").lower() for r in reference_dirs)
+def _normalize_duplicates(
+    raw: Any,
+    reference_dirs: list[str],
+    *,
+    protected_ref_dirs: list[str] | None = None,
+    excluded_dirs: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    ref_prefixes = tuple(
+        sorted(
+            {os.path.abspath(r).rstrip("\\/").lower() for r in reference_dirs}
+            | {os.path.abspath(r).rstrip("\\/").lower() for r in (protected_ref_dirs or []) if str(r).strip()}
+        )
+    )
+    ex_prefixes = tuple(os.path.abspath(r).rstrip("\\/").lower() for r in (excluded_dirs or []) if str(r).strip())
     groups: list[dict[str, Any]] = []
 
-    def _matches_ref(norm_p: str) -> bool:
-        for p in ref_prefixes:
+    def _matches_prefix(norm_p: str, prefixes: tuple[str, ...]) -> bool:
+        for p in prefixes:
             if norm_p == p or norm_p.startswith(p + os.sep) or norm_p.startswith(p + "\\") or norm_p.startswith(p + "/"):
                 return True
         return False
@@ -159,11 +178,15 @@ def _normalize_duplicates(raw: Any, reference_dirs: list[str]) -> list[dict[str,
             if not isinstance(entry, dict) or not entry.get("path"):
                 continue
             path_str = str(entry["path"])
+            if is_migration_artifact_path(path_str):
+                continue
             norm = os.path.abspath(path_str).lower()
+            if _matches_prefix(norm, ex_prefixes):
+                continue
             if norm in seen_norms:
                 continue
             seen_norms.add(norm)
-            is_ref = _matches_ref(norm)
+            is_ref = _matches_prefix(norm, ref_prefixes)
             files.append(
                 {
                     "path": path_str,

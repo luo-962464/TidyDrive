@@ -538,9 +538,9 @@ class McpServer:
         data: dict[str, Any]
         if name == "open_disk_cleaner":
             data = {
-                "settings": cfg,
-                "overview": self.service.get_drives_overview(caller="local")
-                if self.service.switchboard.is_module_allowed("drive_insight", caller="local")
+                "settings": self.service.switchboard.sanitize_for_mcp(cfg),
+                "overview": self.service.get_drives_overview(caller="mcp_read")
+                if self.service.switchboard.is_module_allowed("drive_insight", caller="mcp_read")
                 else None,
             }
         elif name == "get_drives_overview":

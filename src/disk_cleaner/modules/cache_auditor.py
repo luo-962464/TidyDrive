@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -16,6 +17,7 @@ from typing import Any, Callable
 from ..core.guardrails import (
     RiskLevel,
     check_path_safety,
+    collect_protected_l3_roots,
     get_recycle_bin_stats,
     is_reparse_point,
     move_to_recycle_bin,
@@ -83,6 +85,24 @@ _SAFE_APPDATA_ALLOW_NAMES = {
 }
 
 
+def _norm_prefix_list(paths: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    return tuple(
+        os.path.abspath(os.path.expandvars(str(p))).rstrip("\\/").lower()
+        for p in (paths or [])
+        if str(p).strip()
+    )
+
+
+def _matches_prefix(path_str: str | Path, norms: tuple[str, ...]) -> bool:
+    if not norms:
+        return False
+    norm = os.path.abspath(os.path.expandvars(str(path_str))).rstrip("\\/").lower()
+    return any(
+        norm == ex or norm.startswith(ex + "\\") or norm.startswith(ex + "/")
+        for ex in norms
+    )
+
+
 def _measure_path_size_bounded(
     target: Path,
     *,
@@ -92,13 +112,18 @@ def _measure_path_size_bounded(
     min_age_days: float = 0.0,
     ext_filter: set[str] | None = None,
     top_level_only: bool = False,
+    excluded_paths: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[int, int, bool]:
-    """Return (bytes, file_count, truncated) honoring optional age TTL & extension filter."""
+    """Return (bytes, file_count, truncated) honoring age TTL, extensions, and custom exclusions."""
     if cancel_event is not None and cancel_event.is_set():
         return 0, 0, True
     if not target.exists():
         return 0, 0, False
     if is_reparse_point(target):
+        return 0, 0, False
+
+    ex_norms = _norm_prefix_list(excluded_paths)
+    if _matches_prefix(target, ex_norms):
         return 0, 0, False
 
     cutoff_ts = (time.time() - min_age_days * 86400.0) if min_age_days > 0 else 0.0
@@ -144,9 +169,12 @@ def _measure_path_size_bounded(
                 break
             if is_rep:
                 continue
+            child_full = os.path.join(current, name)
+            if _matches_prefix(child_full, ex_norms):
+                continue
             if is_dir:
                 if not top_level_only:
-                    stack.append(os.path.join(current, name))
+                    stack.append(child_full)
             else:
                 if cutoff_ts > 0 and mtime > cutoff_ts:
                     continue
@@ -275,6 +303,8 @@ def scan_known_caches(
     if progress_cb is not None:
         progress_cb(0, total_tasks, "开始测算缓存项" if total_tasks else "当前盘无缓存规则")
 
+    exclusions = list(scope_cfg.get("custom_exclusions", []))
+
     def _evaluate_one(task: tuple[dict[str, Any], str, Path]) -> dict[str, Any] | None:
         rule, module_id, target = task
         if cancel_event is not None and cancel_event.is_set():
@@ -295,6 +325,7 @@ def scan_known_caches(
             min_age_days=eff_age,
             ext_filter=_INSTALLER_EXTS if is_old_inst else None,
             top_level_only=is_old_inst,
+            excluded_paths=exclusions if action.startswith("clean") else None,
         )
         if size_bytes == 0 and file_count == 0 and action != "inspect_only":
             return None
@@ -310,6 +341,7 @@ def scan_known_caches(
             target,
             operation="recycle" if action.startswith("clean") else "inspect",
             risk=RiskLevel(risk_str),
+            rules_path=rules_path,
         )
         cleanable = action.startswith("clean") and verdict.allowed and risk_str in ("L1", "L2")
         return {
@@ -393,6 +425,7 @@ def inspect_cache_children(
     top_n: int = 25,
     min_age_days: float = 0.0,
     only_installers: bool = False,
+    rules_path: Path | None = None,
 ) -> dict[str, Any]:
     """List top largest direct child files/folders inside an audited cache directory."""
     if not (
@@ -412,25 +445,33 @@ def inspect_cache_children(
         return {"path": str(target), "children": [], "total_children": 0}
     if is_reparse_point(target):
         return {"path": str(target), "children": [], "total_children": 0, "is_reparse_point": True}
+
+    parent_safety = check_path_safety(target, operation="recycle", risk=RiskLevel.L2, rules_path=rules_path)
+    exclusions = list(switchboard.load().get("scope", {}).get("custom_exclusions", []))
+
     if target.is_file():
         sz = int(target.stat().st_size)
         return {
             "path": str(target),
             "total_children": 1,
+            "parent_cleanable": parent_safety.allowed,
+            "parent_risk": "L2" if parent_safety.allowed else "L3",
+            "min_age_days": float(min_age_days or 0.0),
+            "only_installers": bool(only_installers),
             "children": [
                 {
                     "name": target.name,
                     "path": str(target),
                     "is_dir": False,
                     "size_bytes": sz,
-                    "cleanable": check_path_safety(target, operation="recycle", risk=RiskLevel.L2).allowed,
+                    "cleanable": parent_safety.allowed and check_path_safety(target, operation="recycle", risk=RiskLevel.L2, rules_path=rules_path).allowed,
+                    "risk": "L2" if parent_safety.allowed else "L3",
                 }
             ],
         }
 
     cutoff_ts = (time.time() - float(min_age_days) * 86400.0) if float(min_age_days or 0.0) > 0 else 0.0
     raw_entries = _iter_win32_entries(str(target))
-    parent_safety = check_path_safety(target, operation="recycle", risk=RiskLevel.L2)
     dir_tasks: list[tuple[str, str]] = []
     children: list[dict[str, Any]] = []
 
@@ -449,6 +490,7 @@ def inspect_cache_children(
                         "size_bytes": 0,
                         "mtime": mtime,
                         "cleanable": False,
+                        "risk": "L3",
                     }
                 )
         elif is_dir:
@@ -459,6 +501,7 @@ def inspect_cache_children(
                 continue
             if cutoff_ts > 0 and mtime > cutoff_ts:
                 continue
+            child_ok = parent_safety.allowed and check_path_safety(child_path, operation="recycle", risk=RiskLevel.L2, rules_path=rules_path).allowed
             children.append(
                 {
                     "name": name,
@@ -467,7 +510,8 @@ def inspect_cache_children(
                     "is_reparse": False,
                     "size_bytes": size_bytes,
                     "mtime": mtime,
-                    "cleanable": parent_safety.allowed and check_path_safety(child_path, operation="recycle", risk=RiskLevel.L2).allowed,
+                    "cleanable": child_ok,
+                    "risk": "L2" if child_ok else "L3",
                 }
             )
 
@@ -479,7 +523,11 @@ def inspect_cache_children(
                 max_entries=10_000,
                 time_budget_sec=0.35,
                 min_age_days=float(min_age_days or 0.0),
+                excluded_paths=exclusions,
             )
+            child_verdict = check_path_safety(cpath, operation="recycle", risk=RiskLevel.L2, rules_path=rules_path)
+            child_ok = parent_safety.allowed and child_verdict.allowed
+            has_ex_desc = bool(switchboard.contains_excluded_descendant(cpath))
             return {
                 "name": cname,
                 "path": cpath,
@@ -488,7 +536,10 @@ def inspect_cache_children(
                 "size_bytes": sz,
                 "file_count": files,
                 "truncated": trunc,
-                "cleanable": parent_safety.allowed and check_path_safety(cpath, operation="recycle", risk=RiskLevel.L2).allowed,
+                "has_excluded_descendant": has_ex_desc,
+                "cleanable": child_ok,
+                "risk": "L2" if child_ok else "L3",
+                "safety_reason": "" if child_ok else (child_verdict.reason if not child_verdict.allowed else parent_safety.reason),
             }
 
         with ThreadPoolExecutor(max_workers=min(4, len(dir_tasks))) as pool:
@@ -500,6 +551,11 @@ def inspect_cache_children(
     children.sort(key=lambda c: int(c.get("size_bytes", 0)), reverse=True)
     return {
         "path": str(target),
+        "parent_cleanable": parent_safety.allowed,
+        "parent_risk": "L2" if parent_safety.allowed else "L3",
+        "parent_safety_reason": "" if parent_safety.allowed else parent_safety.reason,
+        "min_age_days": float(min_age_days or 0.0),
+        "only_installers": bool(only_installers),
         "total_children": len(raw_entries),
         "children": children[:top_n],
     }
@@ -752,27 +808,83 @@ def open_in_explorer(
 
 def _collect_aged_targets(root: Path, cutoff_ts: float, *, max_collect: int = 4_000) -> list[Path]:
     """Collect aged files cleanly without deleting sibling directories containing recent files."""
+    targets, _skipped = _collect_cleanable_targets(root, cutoff_ts=cutoff_ts, max_collect=max_collect)
+    return targets
+
+
+def _collect_cleanable_targets(
+    root: Path,
+    *,
+    cutoff_ts: float = 0.0,
+    only_installers: bool = False,
+    top_level_only: bool = False,
+    switchboard: Switchboard | None = None,
+    rules_path: Path | None = None,
+    l3_norms: tuple[str, ...] = (),
+    max_collect: int = 8_000,
+) -> tuple[list[Path], list[dict[str, str]]]:
+    """Safely collect files/dirs inside `root` while strictly preserving excluded, L3, reparse, and newer files."""
     out: list[Path] = []
-    stack = [root]
+    pre_skipped: list[dict[str, str]] = []
+    use_leaf_filter = (cutoff_ts > 0) or only_installers
+
+    def _has_protected_descendant(dir_path: Path) -> bool:
+        if switchboard is not None and switchboard.contains_excluded_descendant(dir_path):
+            return True
+        if l3_norms:
+            dnorm = os.path.abspath(os.path.expandvars(str(dir_path))).rstrip("\\/").lower()
+            if any(l3.startswith(dnorm + "\\") or l3.startswith(dnorm + "/") for l3 in l3_norms):
+                return True
+        return False
+
+    stack: list[tuple[Path, int]] = [(root, 0)]
     while stack and len(out) < max_collect:
-        cur = stack.pop()
+        cur, depth = stack.pop()
         try:
-            for child in cur.iterdir():
-                if is_reparse_point(child):
-                    continue
-                if child.is_dir():
-                    stack.append(child)
-                else:
-                    try:
-                        if float(child.stat().st_mtime) <= cutoff_ts:
-                            out.append(child)
-                            if len(out) >= max_collect:
-                                break
-                    except OSError:
-                        continue
+            children = list(cur.iterdir())
         except OSError:
             continue
-    return out
+        for child in children:
+            if is_reparse_point(child):
+                pre_skipped.append({"path": str(child), "reason": "跳过符号链接/Junction，禁止穿透清理"})
+                continue
+            if switchboard is not None and switchboard.is_path_excluded(child):
+                pre_skipped.append({"path": str(child), "reason": "命中自定义排除保护名单，已保留"})
+                continue
+            if _matches_prefix(child, l3_norms):
+                pre_skipped.append({"path": str(child), "reason": "命中 L3 高风险保护规则，禁止清理"})
+                continue
+
+            child_verdict = check_path_safety(child, operation="recycle", risk=RiskLevel.L2, rules_path=rules_path)
+            if not child_verdict.allowed:
+                if child.is_dir() and _has_protected_descendant(child) and not top_level_only:
+                    stack.append((child, depth + 1))
+                else:
+                    pre_skipped.append({"path": str(child), "reason": child_verdict.reason})
+                continue
+
+            if child.is_dir():
+                if top_level_only:
+                    continue
+                if use_leaf_filter or _has_protected_descendant(child):
+                    stack.append((child, depth + 1))
+                else:
+                    out.append(child)
+                    if len(out) >= max_collect:
+                        break
+            else:
+                if only_installers and child.suffix.lower() not in _INSTALLER_EXTS:
+                    continue
+                if cutoff_ts > 0:
+                    try:
+                        if float(child.stat().st_mtime) > cutoff_ts:
+                            continue
+                    except OSError:
+                        continue
+                out.append(child)
+                if len(out) >= max_collect:
+                    break
+    return out, pre_skipped
 
 
 def execute_cleanup_items(
@@ -782,17 +894,48 @@ def execute_cleanup_items(
     *,
     dry_run: bool = False,
     default_min_age_days: float = 0.0,
+    rules_path: Path | None = None,
 ) -> dict[str, Any]:
     """Safely send selected cleanup targets to Windows Recycle Bin."""
     results: list[dict[str, Any]] = []
     total_freed = 0
+    l3_pairs = collect_protected_l3_roots(rules_path=rules_path)
+    l3_norms = tuple(p for p, _lbl in l3_pairs)
+
+    involved_drives = sorted(
+        {
+            os.path.splitdrive(os.path.abspath(os.path.expandvars(str(e.get("path", "")))))[0].upper()
+            for e in items
+            if str(e.get("path", "")).strip()
+            and os.path.splitdrive(os.path.abspath(os.path.expandvars(str(e.get("path", "")))))[0]
+        }
+    )
+    drive_free_before: dict[str, int] = {}
+    if not dry_run:
+        for drv in involved_drives:
+            try:
+                drive_free_before[drv] = int(shutil.disk_usage(f"{drv}\\" if os.name == "nt" else "/").free)
+            except OSError:
+                pass
+
+    def _safe_target_bytes(p: Path) -> int:
+        try:
+            if not p.exists() or is_reparse_point(p):
+                return 0
+            if p.is_file():
+                return int(p.stat().st_size)
+            return _measure_path_size_bounded(p, max_entries=10_000, time_budget_sec=0.5)[0]
+        except OSError:
+            return 0
 
     for entry in items:
         raw_path = str(entry.get("path", "")).strip()
         action = str(entry.get("action", "clean_children"))
         risk = RiskLevel(str(entry.get("risk", "L2")))
         module_id = str(entry.get("module", "system_app_cache"))
-        eff_age = max(float(default_min_age_days or 0.0), float(entry.get("min_age_days", 0.0)))
+        eff_age = max(float(default_min_age_days or 0.0), float(entry.get("min_age_days", 0.0) or 0.0))
+        only_installers = bool(entry.get("only_installers", False)) or action == "clean_old_installers"
+        expected_mtime = entry.get("expected_mtime")
 
         if not raw_path:
             continue
@@ -806,7 +949,7 @@ def execute_cleanup_items(
             results.append({"path": raw_path, "status": "blocked", "reason": "命中自定义排除保护名单"})
             continue
 
-        verdict = check_path_safety(raw_path, operation="recycle", risk=risk)
+        verdict = check_path_safety(raw_path, operation="recycle", risk=risk, rules_path=rules_path)
         if not verdict.allowed:
             results.append({"path": raw_path, "status": "blocked", "reason": verdict.reason})
             ledger.record_operation(
@@ -824,64 +967,70 @@ def execute_cleanup_items(
             results.append({"path": raw_path, "status": "skipped", "reason": "路径不存在"})
             continue
 
-        if action == "clean_old_installers" and target.is_dir():
-            cutoff_ts = time.time() - (eff_age or 30.0) * 86400.0
-            sub_targets = []
-            for p in target.iterdir():
-                if not p.is_file() or is_reparse_point(p):
-                    continue
-                if p.suffix.lower() not in _INSTALLER_EXTS:
-                    continue
-                try:
-                    if float(p.stat().st_mtime) <= cutoff_ts:
-                        sub_targets.append(p)
-                except OSError:
-                    continue
-            def _safe_sz(fp: Path) -> int:
-                try:
-                    return int(fp.stat().st_size) if fp.exists() else 0
-                except OSError:
-                    return 0
-
-            before_bytes = sum(_safe_sz(p) for p in sub_targets)
+        pre_skipped: list[dict[str, str]] = []
+        recycle_res: dict[str, Any]
+        if target.is_dir():
+            cutoff_ts = (
+                time.time() - (eff_age or (30.0 if action == "clean_old_installers" else 0.0)) * 86400.0
+                if (eff_age > 0 or action == "clean_old_installers")
+                else 0.0
+            )
+            sub_targets, pre_skipped = _collect_cleanable_targets(
+                target,
+                cutoff_ts=cutoff_ts,
+                only_installers=only_installers,
+                top_level_only=(action == "clean_old_installers"),
+                switchboard=switchboard,
+                rules_path=rules_path,
+                l3_norms=l3_norms,
+            )
+            before_bytes = sum(_safe_target_bytes(p) for p in sub_targets)
             recycle_res = move_to_recycle_bin(sub_targets, dry_run=dry_run)
             moved_count = len(recycle_res.get("would_move" if dry_run else "moved", []))
-            remaining = sum(_safe_sz(p) for p in sub_targets)
+            remaining = before_bytes if dry_run else sum(_safe_target_bytes(p) for p in sub_targets)
             freed = 0 if dry_run else max(0, before_bytes - remaining)
-        elif action == "clean_children" and target.is_dir():
-            if eff_age > 0:
-                cutoff_ts = time.time() - eff_age * 86400.0
-                sub_targets = _collect_aged_targets(target, cutoff_ts)
-
-                def _safe_sz2(fp: Path) -> int:
-                    try:
-                        return int(fp.stat().st_size) if fp.exists() else 0
-                    except OSError:
-                        return 0
-
-                before_bytes = sum(_safe_sz2(p) for p in sub_targets)
-                recycle_res = move_to_recycle_bin(sub_targets, dry_run=dry_run)
-                moved_count = len(recycle_res.get("would_move" if dry_run else "moved", []))
-                remaining = sum(_safe_sz2(p) for p in sub_targets)
-                freed = 0 if dry_run else max(0, before_bytes - remaining)
-            else:
-                sub_targets = [p for p in target.iterdir() if not is_reparse_point(p)]
-                before_bytes, _, _ = _measure_path_size_bounded(target, max_entries=10_000, time_budget_sec=0.8)
-                recycle_res = move_to_recycle_bin(sub_targets, dry_run=dry_run)
-                moved_count = len(recycle_res.get("would_move" if dry_run else "moved", []))
-                after_bytes = before_bytes if dry_run else _measure_path_size_bounded(target, max_entries=10_000, time_budget_sec=0.8)[0]
-                freed = 0 if dry_run else max(0, before_bytes - after_bytes)
         else:
-            sub_targets = [target]
-            before_bytes, _, _ = _measure_path_size_bounded(target, max_entries=10_000, time_budget_sec=0.8)
-            recycle_res = move_to_recycle_bin(sub_targets, dry_run=dry_run)
-            moved_count = len(recycle_res.get("would_move" if dry_run else "moved", []))
-            after_bytes = before_bytes if dry_run else _measure_path_size_bounded(target, max_entries=10_000, time_budget_sec=0.8)[0]
-            freed = 0 if dry_run else max(0, before_bytes - after_bytes)
+            file_blocked_reason = ""
+            if only_installers and target.suffix.lower() not in _INSTALLER_EXTS:
+                file_blocked_reason = "非安装包文件类型，按过滤条件已跳过"
+            elif eff_age > 0:
+                try:
+                    live_mt = float(target.stat().st_mtime)
+                    cutoff_ts = time.time() - eff_age * 86400.0
+                    if live_mt > cutoff_ts or (expected_mtime is not None and abs(live_mt - float(expected_mtime)) > 2.0 and live_mt > cutoff_ts):
+                        file_blocked_reason = f"文件修改时间未满 {eff_age:g} 天（或扫描后已被更新），已安全跳过"
+                except OSError:
+                    file_blocked_reason = "无法读取文件修改时间，已安全跳过"
+
+            if file_blocked_reason:
+                pre_skipped.append({"path": str(target), "reason": file_blocked_reason})
+                before_bytes = 0
+                recycle_res = {"dry_run": dry_run, "moved": [], "would_move": [], "skipped": []}
+                moved_count = 0
+                freed = 0
+            else:
+                before_bytes = _safe_target_bytes(target)
+                recycle_res = move_to_recycle_bin([target], dry_run=dry_run)
+                moved_count = len(recycle_res.get("would_move" if dry_run else "moved", []))
+                remaining = before_bytes if dry_run else _safe_target_bytes(target)
+                freed = 0 if dry_run else max(0, before_bytes - remaining)
 
         total_freed += freed
+        all_skipped = pre_skipped + list(recycle_res.get("skipped", []))
 
-        status = "dry_run" if dry_run else ("ok" if moved_count > 0 or not recycle_res.get("skipped") else "partial")
+        if dry_run:
+            status = "dry_run"
+        elif moved_count > 0 and not all_skipped:
+            status = "ok"
+        elif moved_count > 0 and all_skipped:
+            status = "partial"
+        elif recycle_res.get("blocked_unrecoverable"):
+            status = "blocked"
+        elif all_skipped:
+            status = "partial"
+        else:
+            status = "skipped"
+
         results.append(
             {
                 "path": raw_path,
@@ -889,7 +1038,10 @@ def execute_cleanup_items(
                 "moved_count": moved_count,
                 "freed_bytes": freed,
                 "would_free_bytes": before_bytes if dry_run else freed,
-                "skipped": recycle_res.get("skipped", []),
+                "skipped": all_skipped,
+                "blocked_unrecoverable": bool(recycle_res.get("blocked_unrecoverable")),
+                "policy_warnings": list(recycle_res.get("policy_warnings", [])),
+                "recycle_bin_verified": bool(recycle_res.get("recycle_bin_verified")),
             }
         )
         if not dry_run:
@@ -899,12 +1051,27 @@ def execute_cleanup_items(
                 bytes_affected=freed,
                 risk_level=risk.value,
                 status=status,
-                detail=f"moved_items={moved_count}",
+                detail=f"moved_items={moved_count};skipped={len(all_skipped)}",
             )
+
+    volume_free_deltas: dict[str, int] = {}
+    if not dry_run:
+        for drv, b_free in drive_free_before.items():
+            try:
+                a_free = int(shutil.disk_usage(f"{drv}\\" if os.name == "nt" else "/").free)
+                volume_free_deltas[drv] = a_free - b_free
+            except OSError:
+                pass
+    total_vol_delta = sum(volume_free_deltas.values()) if volume_free_deltas else 0
 
     return {
         "dry_run": dry_run,
         "total_freed_bytes": total_freed,
+        "total_recycled_bytes": total_freed,
         "total_freed_mb": round(total_freed / (1024 * 1024), 2),
+        "total_recycled_mb": round(total_freed / (1024 * 1024), 2),
+        "volume_free_deltas": volume_free_deltas,
+        "total_volume_freed_bytes": total_vol_delta,
+        "has_partial": any(r.get("status") in {"partial", "blocked"} for r in results),
         "results": results,
     }

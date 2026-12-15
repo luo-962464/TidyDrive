@@ -47,6 +47,41 @@ class DiskCleanerService:
         self._tree_cache: dict[tuple[str, str, int, int, int], tuple[float, dict[str, Any]]] = {}
         self._mig_discover_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._sw_audit_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+        self._last_dup_groups: list[dict[str, Any]] = []
+        self._last_dup_paths: set[str] = set()
+        self._migrate_legacy_ai_secrets()
+
+    def _migrate_legacy_ai_secrets(self) -> None:
+        """One-time migration sealing any plaintext keys left in settings.json into DPAPI SecretStore."""
+        try:
+            cfg = self.switchboard.load()
+            ai_cfg = cfg.get("ai", {})
+            profiles = ai_cfg.get("profiles", [])
+            if not isinstance(profiles, list):
+                return
+            store = self.switchboard.secret_store()
+            changed = False
+            new_profiles: list[dict[str, Any]] = []
+            for p in profiles:
+                if not isinstance(p, dict):
+                    continue
+                np = dict(p)
+                raw_key = str(np.get("api_key", "") or "").strip()
+                pid = str(np.get("id", "")).strip()
+                if raw_key and pid:
+                    store.set_secret(
+                        pid,
+                        raw_key,
+                        provider=str(np.get("provider", "")),
+                        base_url=str(np.get("base_url", "")),
+                    )
+                    np["api_key"] = ""
+                    changed = True
+                new_profiles.append(np)
+            if changed:
+                self.switchboard.update({"ai": {"profiles": new_profiles}})
+        except Exception:
+            pass
 
     def _invalidate_caches(self) -> None:
         with self._cache_lock:
@@ -57,7 +92,7 @@ class DiskCleanerService:
 
     def get_settings(self) -> dict[str, Any]:
         cfg = self.switchboard.load()
-        cfg["ai"] = ai_advisor.sanitize_ai_settings(cfg.get("ai", {}))
+        cfg["ai"] = ai_advisor.sanitize_ai_settings(cfg.get("ai", {}), secret_store=self.switchboard.secret_store())
         cfg["_paths"] = {
             "settings_file": str(self.switchboard.settings_path),
             "ledger_db": str(self.ledger.db_path),
@@ -297,6 +332,7 @@ class DiskCleanerService:
                 reference_dirs=reference_dirs,
                 min_size_mb=min_size_mb,
                 caller=caller,
+                ledger=self.ledger,
                 progress_cb=_on_progress if job else None,
                 cancel_event=job.cancel_event if job else None,
             )
@@ -304,7 +340,35 @@ class DiskCleanerService:
             self.jobs.finish(job, error=str(exc))
             raise
 
+        with self._cache_lock:
+            self._last_dup_groups = copy.deepcopy(res.get("groups", []))
+            self._last_dup_paths = {
+                duplicate_finder._norm_dup_key(f["path"])
+                for g in self._last_dup_groups
+                for f in (g.get("files") or [])
+                if isinstance(f, dict) and f.get("path")
+            }
         self.jobs.finish(job, cached=False, stage="去重比对完成")
+        return res
+
+    def execute_duplicate_cleanup(
+        self,
+        paths: list[str],
+        *,
+        groups: list[dict[str, Any]] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        with self._cache_lock:
+            eff_groups = groups if groups is not None else copy.deepcopy(self._last_dup_groups)
+        res = duplicate_finder.execute_duplicate_cleanup(
+            paths,
+            self.switchboard,
+            self.ledger,
+            groups=eff_groups,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            self._invalidate_caches()
         return res
 
     def inspect_migration_candidate(
@@ -359,7 +423,13 @@ class DiskCleanerService:
             selected_set = {p.lower() for p in selected_paths}
             items = [i for i in items if str(i.get("path", "")).lower() in selected_set]
 
-        res = cache_auditor.execute_cleanup_items(items, self.switchboard, self.ledger, dry_run=dry_run)
+        res = cache_auditor.execute_cleanup_items(
+            items,
+            self.switchboard,
+            self.ledger,
+            dry_run=dry_run,
+            rules_path=self.rules_path,
+        )
         if not dry_run:
             self.ledger.mark_plan_status(plan_id, "executed")
             self._invalidate_caches()
@@ -373,16 +443,74 @@ class DiskCleanerService:
         dry_run: bool = False,
         default_min_age_days: float = 0.0,
     ) -> dict[str, Any]:
-        res = cache_auditor.execute_cleanup_items(
-            items,
+        with self._cache_lock:
+            cached_dup_paths = set(self._last_dup_paths)
+            cached_groups = copy.deepcopy(self._last_dup_groups)
+
+        dup_paths: list[str] = []
+        extra_groups: list[dict[str, Any]] = []
+        normal_items: list[dict[str, Any]] = []
+        for entry in items:
+            raw_p = str(entry.get("path", "")).strip()
+            mod = str(entry.get("module", ""))
+            is_dup = (
+                mod == "duplicate_finder"
+                or bool(entry.get("group_files"))
+                or bool(entry.get("dup_hash"))
+                or (bool(raw_p) and duplicate_finder._norm_dup_key(raw_p) in cached_dup_paths)
+            )
+            if is_dup and raw_p:
+                dup_paths.append(raw_p)
+                if isinstance(entry.get("group_files"), list):
+                    extra_groups.append({"files": entry["group_files"]})
+            else:
+                normal_items.append(entry)
+
+        if not dup_paths:
+            res = cache_auditor.execute_cleanup_items(
+                normal_items,
+                self.switchboard,
+                self.ledger,
+                dry_run=dry_run,
+                default_min_age_days=default_min_age_days,
+                rules_path=self.rules_path,
+            )
+            if not dry_run:
+                self._invalidate_caches()
+            return res
+
+        dup_res = duplicate_finder.execute_duplicate_cleanup(
+            dup_paths,
             self.switchboard,
             self.ledger,
+            groups=(extra_groups + cached_groups) or None,
             dry_run=dry_run,
-            default_min_age_days=default_min_age_days,
         )
+        norm_res = (
+            cache_auditor.execute_cleanup_items(
+                normal_items,
+                self.switchboard,
+                self.ledger,
+                dry_run=dry_run,
+                default_min_age_days=default_min_age_days,
+                rules_path=self.rules_path,
+            )
+            if normal_items
+            else {"dry_run": dry_run, "total_freed_bytes": 0, "total_recycled_bytes": 0, "results": []}
+        )
+        combined_freed = int(dup_res.get("total_freed_bytes", 0)) + int(norm_res.get("total_freed_bytes", 0))
+        combined_results = list(dup_res.get("results", [])) + list(norm_res.get("results", []))
         if not dry_run:
             self._invalidate_caches()
-        return res
+        return {
+            "dry_run": dry_run,
+            "total_freed_bytes": combined_freed,
+            "total_recycled_bytes": combined_freed,
+            "total_freed_mb": round(combined_freed / (1024 * 1024), 2),
+            "total_recycled_mb": round(combined_freed / (1024 * 1024), 2),
+            "has_partial": any(r.get("status") in {"partial", "blocked"} for r in combined_results),
+            "results": combined_results,
+        }
 
     def execute_migration(self, source_path: str, target_path: str, *, job_id: str | None = None) -> dict[str, Any]:
         job = self.jobs.start(job_id, "migrate", f"准备迁移 {source_path} ...")
@@ -416,6 +544,7 @@ class DiskCleanerService:
         target_path: str,
         *,
         migration_id: str | None = None,
+        keep_target_copy: bool | None = None,
         dry_run: bool = False,
         job_id: str | None = None,
     ) -> dict[str, Any]:
@@ -431,6 +560,7 @@ class DiskCleanerService:
                 self.switchboard,
                 self.ledger,
                 migration_id=migration_id,
+                keep_target_copy=keep_target_copy,
                 dry_run=dry_run,
                 progress_cb=_on_prog if job else None,
             )
@@ -482,6 +612,7 @@ class DiskCleanerService:
         target_path: str,
         *,
         mode: str = "relink_keep_target",
+        conflict_policy: str = "abort",
         dry_run: bool = False,
     ) -> dict[str, Any]:
         res = migrator.repair_junction_link(
@@ -490,6 +621,7 @@ class DiskCleanerService:
             self.switchboard,
             self.ledger,
             mode=mode,
+            conflict_policy=conflict_policy,
             dry_run=dry_run,
         )
         if not dry_run:
@@ -512,6 +644,7 @@ class DiskCleanerService:
             top_n=top_n,
             min_age_days=min_age_days,
             only_installers=only_installers,
+            rules_path=self.rules_path,
         )
 
     def scan_orphan_leftovers(
@@ -763,7 +896,7 @@ class DiskCleanerService:
     def get_ai_config(self) -> dict[str, Any]:
         cfg = self.switchboard.load()
         return {
-            "ai": ai_advisor.sanitize_ai_settings(cfg.get("ai", {})),
+            "ai": ai_advisor.sanitize_ai_settings(cfg.get("ai", {}), secret_store=self.switchboard.secret_store()),
             "presets": ai_advisor.AI_PROVIDER_PRESETS,
         }
 
@@ -771,6 +904,7 @@ class DiskCleanerService:
         cfg = self.switchboard.load()
         ai_cfg = dict(cfg.get("ai", {}))
         profiles = [dict(p) for p in ai_cfg.get("profiles", []) if isinstance(p, dict)]
+        store = self.switchboard.secret_store()
 
         pid = str(profile_data.get("id") or "").strip() or f"ai_{uuid.uuid4().hex[:8]}"
         provider = str(profile_data.get("provider", "openai_compat")).strip().lower()
@@ -781,18 +915,39 @@ class DiskCleanerService:
         clear_key = bool(profile_data.get("clear_api_key", False))
 
         existing_idx = next((i for i, p in enumerate(profiles) if str(p.get("id")) == pid), None)
+        endpoint_changed = False
         if existing_idx is not None:
-            prev_key = str(profiles[existing_idx].get("api_key", "") or "")
-            final_key = "" if clear_key else (incoming_key or prev_key)
+            prev = profiles[existing_idx]
+            prev_prov = str(prev.get("provider", "")).strip().lower()
+            prev_url = str(prev.get("base_url", "")).strip().rstrip("/").lower()
+            cur_url = base_url.rstrip("/").lower()
+            endpoint_changed = (provider != prev_prov) or (cur_url != prev_url)
+            legacy_prev_key = str(prev.get("api_key", "") or "").strip()
+            existing_secret = store.get_secret(pid, provider=prev_prov, base_url=prev_url) or legacy_prev_key
+            if clear_key:
+                final_key = ""
+                store.delete_secret(pid)
+            elif incoming_key:
+                final_key = incoming_key
+            elif endpoint_changed:
+                # Clear stale key whenever provider or base_url changes and caller didn't provide a new one!
+                final_key = ""
+                store.delete_secret(pid)
+            else:
+                final_key = existing_secret
+            if final_key:
+                store.set_secret(pid, final_key, provider=provider, base_url=base_url)
             profiles[existing_idx] = {
                 "id": pid,
                 "name": name,
                 "provider": provider,
                 "base_url": base_url,
                 "model": model,
-                "api_key": final_key,
+                "api_key": "",  # NEVER persist plaintext key in settings.json
             }
         else:
+            if not clear_key and incoming_key:
+                store.set_secret(pid, incoming_key, provider=provider, base_url=base_url)
             profiles.append(
                 {
                     "id": pid,
@@ -800,7 +955,7 @@ class DiskCleanerService:
                     "provider": provider,
                     "base_url": base_url,
                     "model": model,
-                    "api_key": "" if clear_key else incoming_key,
+                    "api_key": "",
                 }
             )
 
@@ -808,7 +963,9 @@ class DiskCleanerService:
         if activate:
             patch_ai["active_profile_id"] = pid
         self.switchboard.update({"ai": patch_ai})
-        return self.get_ai_config()
+        out = self.get_ai_config()
+        out["endpoint_changed_cleared_key"] = bool(endpoint_changed and not incoming_key)
+        return out
 
     def delete_ai_profile(self, profile_id: str) -> dict[str, Any]:
         pid = str(profile_id).strip()
@@ -821,6 +978,7 @@ class DiskCleanerService:
         if str(ai_cfg.get("active_profile_id")) == pid:
             patch_ai["active_profile_id"] = "builtin_offline"
         self.switchboard.update({"ai": patch_ai})
+        self.switchboard.secret_store().delete_secret(pid)
         return self.get_ai_config()
 
     def set_active_ai_profile(self, profile_id: str) -> dict[str, Any]:
@@ -845,11 +1003,16 @@ class DiskCleanerService:
 
     def test_ai_profile(self, profile_data: dict[str, Any]) -> dict[str, Any]:
         cfg = self.switchboard.load().get("ai", {})
+        store = self.switchboard.secret_store()
         pid = str(profile_data.get("id") or "").strip()
         merged = dict(profile_data)
         if pid and not str(merged.get("api_key", "") or "").strip():
-            saved = ai_advisor.resolve_active_profile(cfg, profile_id=pid)
-            merged["api_key"] = saved.get("api_key", "")
+            # Only reuse stored key if provider AND base_url strictly match the original bound endpoint
+            saved = ai_advisor.resolve_active_profile(cfg, profile_id=pid, secret_store=store)
+            same_provider = str(merged.get("provider", "")).strip().lower() == str(saved.get("provider", "")).strip().lower()
+            same_url = str(merged.get("base_url", "")).strip().rstrip("/").lower() == str(saved.get("base_url", "")).strip().rstrip("/").lower()
+            if same_provider and same_url:
+                merged["api_key"] = saved.get("api_key", "")
         return ai_advisor.test_ai_connection(merged, timeout_sec=min(15.0, float(cfg.get("timeout_sec", 25))))
 
     def ai_analyze_path(
@@ -866,6 +1029,7 @@ class DiskCleanerService:
             ai_cfg,
             question=question,
             profile_id=profile_id,
+            secret_store=self.switchboard.secret_store(),
         )
         self.ledger.record_operation(
             action="ai_analyze_path",
@@ -882,11 +1046,14 @@ class DiskCleanerService:
         ai_cfg = cfg.get("ai", {})
         ov = self.get_drives_overview(caller="local")
         rb = self.get_recycle_bin_stats()
-        hist = self.get_history(limit=10)
+        hist = self.get_history(limit=20)
+        migs = hist.get("migrations", [])
+        active_migs = [m for m in migs if m.get("status") in ("active_with_backup", "completed_backup_cleaned")]
         cached_breakdown = {}
         with self._cache_lock:
             for (_caller, drv), (_ts, bd) in self._breakdown_cache.items():
                 cached_breakdown[drv] = round(float(bd.get("reclaimable_bytes", 0)) / (1024**3), 2)
+        # Never leak raw migration source/target paths into outbound LLM question context!
         ctx = {
             "drives": [
                 {"drive": d["drive"], "free_gb": d["free_gb"], "total_gb": d["total_gb"], "low_space_warning": d["low_space_warning"]}
@@ -896,12 +1063,20 @@ class DiskCleanerService:
             "cached_reclaimable_by_drive_gb": cached_breakdown,
             "recycle_bin_bytes": rb.get("total_bytes", 0),
             "recycle_bin_items": rb.get("total_items", 0),
-            "active_migrations": [
-                {"source": m["source_path"], "target": m["target_path"], "status": m["status"], "bytes": m["bytes_copied"]}
-                for m in hist.get("migrations", [])
-            ],
+            "migration_summary": {
+                "total_records": len(migs),
+                "active_count": len(active_migs),
+                "rolled_back_count": sum(1 for m in migs if m.get("status") == "rolled_back"),
+                "total_migrated_gb": round(sum(int(m.get("bytes_copied") or 0) for m in active_migs) / (1024**3), 2),
+            },
         }
-        return ai_advisor.ask_disk_advisor(question, ctx, ai_cfg, profile_id=profile_id)
+        return ai_advisor.ask_disk_advisor(
+            question,
+            ctx,
+            ai_cfg,
+            profile_id=profile_id,
+            secret_store=self.switchboard.secret_store(),
+        )
 
     def get_history(self, limit: int = 50) -> dict[str, Any]:
         return {

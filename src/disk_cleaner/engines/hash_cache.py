@@ -101,11 +101,12 @@ def find_duplicates_native(
     min_size_mb: int = 10,
     max_files: int = 80_000,
     excluded_paths: list[str] | None = None,
+    protected_ref_dirs: list[str] | None = None,
     cache_db_path: Path | None = None,
     progress_cb: Callable[[str, int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
-    """Find exact duplicates using Win32 enumeration + SQLite hash cache + threaded SHA-256."""
+    """Find exact duplicates using Win32 enumeration + SQLite hash cache + live candidate SHA-256 verification."""
     min_bytes = 1 if int(min_size_mb) <= 0 else int(min_size_mb) * 1024 * 1024
     ref_list: list[Path] = []
     for raw_r in (reference_dirs or []):
@@ -127,6 +128,7 @@ def find_duplicates_native(
         min_bytes=min_bytes,
         max_files=max_files,
         excluded_paths=excluded_paths,
+        protected_ref_dirs=protected_ref_dirs,
         cancel_event=cancel_event,
         progress_cb=_enum_cb if progress_cb else None,
     )
@@ -230,22 +232,46 @@ def find_duplicates_native(
         for (size_bytes, _ph), matches in by_partial.items():
             if len(matches) < 2:
                 continue
-            by_full: dict[str, list[tuple[Path, bool]]] = defaultdict(list)
-            for p, is_ref, _mt, _full in matches:
-                digest = full_results.get(str(p).lower())
+            by_full: dict[str, list[tuple[Path, bool, float, str | None, bool]]] = defaultdict(list)
+            for p, is_ref, mt, cached_full in matches:
+                norm = str(p).lower()
+                digest = full_results.get(norm)
+                came_from_cache = cached_full is not None and digest == cached_full
                 if digest:
-                    by_full[digest].append((p, is_ref))
+                    by_full[digest].append((p, is_ref, mt, _ph, came_from_cache))
 
-            for digest, exact_matches in by_full.items():
-                grp = build_duplicate_group(
-                    digest=digest,
-                    size_bytes=size_bytes,
-                    matches=exact_matches,
-                    has_references=bool(ref_list),
-                    engine="win32_native",
-                )
-                if grp is not None:
-                    groups.append(grp)
+            for _digest, exact_matches in by_full.items():
+                if len(exact_matches) < 2:
+                    continue
+                # Live-verify disk SHA-256 whenever any candidate came from HashCache (guards against same-size/mtime mutations)
+                verified_by_live: dict[str, list[tuple[Path, bool]]] = defaultdict(list)
+                for p, is_ref, mt, ph_val, came_from_cache in exact_matches:
+                    if not came_from_cache:
+                        verified_by_live[_digest].append((p, is_ref))
+                        continue
+                    try:
+                        live_st = p.stat(follow_symlinks=False)
+                        live_sz = int(live_st.st_size)
+                        if live_sz != size_bytes:
+                            continue
+                        live_sha = _compute_sha256(p)
+                        live_ph = _compute_partial_hash(p, live_sz)
+                        norm_p = str(p).lower()
+                        cache_updates_map[norm_p] = (norm_p, live_sz, float(live_st.st_mtime), live_ph, live_sha)
+                        verified_by_live[live_sha].append((p, is_ref))
+                    except OSError:
+                        continue
+
+                for live_digest, live_matches in verified_by_live.items():
+                    grp = build_duplicate_group(
+                        digest=live_digest,
+                        size_bytes=size_bytes,
+                        matches=live_matches,
+                        has_references=bool(ref_list or protected_ref_dirs),
+                        engine="win32_native",
+                    )
+                    if grp is not None:
+                        groups.append(grp)
     finally:
         if cache_updates_map:
             try:

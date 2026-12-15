@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import ctypes
+import hashlib
 import io
 import os
 import shutil
@@ -26,7 +27,6 @@ from ..core.guardrails import (
 from ..core.ledger import Ledger
 from ..core.switchboard import Switchboard, detect_fixed_drives, get_volume_disk_number, suggest_preferred_migration_drives
 from ..engines.win32_fast_scanner import _iter_win32_entries
-from .drive_insight import get_volume_info
 from .cache_auditor import _measure_path_size_bounded, _tokenize_app_name, list_installed_programs
 from .drive_insight import get_volume_info
 
@@ -389,6 +389,63 @@ def inspect_migration_candidate(
     }
 
 
+def _require_explicit_abs_path(raw: str | Path | None, label: str = "路径") -> Path:
+    """Reject empty strings, '.', '..', or relative paths BEFORE constructing a Path object."""
+    txt = os.path.expandvars(str(raw or "").strip())
+    if not txt or txt in {".", ".."} or not os.path.isabs(txt):
+        raise ValueError(f"{label}不能为空且必须为明确的绝对路径，拒绝相对路径: {raw!r}")
+    return Path(txt)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_copied_tree_exact(src_root: Path, dst_root: Path) -> tuple[int, int]:
+    """Verify full untruncated relative-path file inventory & sizes from `src_root` exist in `dst_root`."""
+    total_files = 0
+    total_bytes = 0
+    errors: list[str] = []
+    src_base = str(src_root)
+    stack = [src_base]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if is_reparse_point(entry.path):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            st_src = entry.stat(follow_symlinks=False)
+                            src_sz = int(st_src.st_size)
+                            rel = os.path.relpath(entry.path, src_base)
+                            dst_candidate = dst_root / rel
+                            if not dst_candidate.exists() or not dst_candidate.is_file() or is_reparse_point(dst_candidate):
+                                errors.append(f"目标缺失文件: {rel}")
+                                continue
+                            dst_sz = int(dst_candidate.stat(follow_symlinks=False).st_size)
+                            if dst_sz != src_sz:
+                                errors.append(f"文件体积不一致: {rel} ({dst_sz}B != {src_sz}B)")
+                                continue
+                            total_files += 1
+                            total_bytes += src_sz
+                    except OSError as exc:
+                        errors.append(f"无法读取文件 {entry.path}: {exc}")
+        except OSError as exc:
+            errors.append(f"无法遍历目录 {cur}: {exc}")
+    if errors:
+        sample = "; ".join(errors[:5])
+        raise RuntimeError(f"复制完整性逐项校验未通过（共 {len(errors)} 处异常）: {sample}")
+    return total_files, total_bytes
+
+
 def execute_migration_transaction(
     source_path: str,
     target_path: str,
@@ -434,13 +491,13 @@ def execute_migration_transaction(
         raise RuntimeError(f"robocopy 复制失败 (code={rc.returncode}): {rc.stdout[-500:]}")
 
     if progress_cb:
-        progress_cb("3/5 正在校验复制后文件数量与体积完整性...", 75, 100)
-    src_bytes, src_files, src_trunc = _measure_path_size_bounded(src, max_entries=200_000, time_budget_sec=15.0)
-    dst_bytes, dst_files, dst_trunc = _measure_path_size_bounded(dst, max_entries=200_000, time_budget_sec=15.0)
-    if not src_trunc and not dst_trunc and (dst_files < src_files or dst_bytes < src_bytes):
+        progress_cb("3/5 正在逐文件校验完整度（无截断清点）...", 75, 100)
+    try:
+        dst_files, dst_bytes = _verify_copied_tree_exact(src, dst)
+    except Exception:
         if created_fresh_dst:
             shutil.rmtree(dst, ignore_errors=True)
-        raise RuntimeError(f"拷贝校验不一致: 源({src_files}文件/{src_bytes}B) vs 目标({dst_files}文件/{dst_bytes}B)")
+        raise
 
     if progress_cb:
         progress_cb("4/5 正在保留原目录为 .bak_migrate 备份...", 88, 100)
@@ -515,7 +572,7 @@ def rollback_migration(migration_id: str, ledger: Ledger, switchboard: Switchboa
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     # Sync newer files created in target_path after migration into backup before restoring!
     if dst.exists() and dst.is_dir():
-        subprocess.run(
+        rc_back = subprocess.run(
             ["robocopy", str(dst), str(bak), "/E", "/XO", "/COPY:DAT", "/XJ", "/R:1", "/W:1", "/NFL", "/NDL", "/NP"],
             capture_output=True,
             text=True,
@@ -523,6 +580,31 @@ def rollback_migration(migration_id: str, ledger: Ledger, switchboard: Switchboa
             errors="replace",
             creationflags=creationflags,
         )
+        if rc_back.returncode >= 8:
+            raise RuntimeError(
+                f"从目标盘同步新增文件回备份目录失败 (robocopy={rc_back.returncode})，已中止回滚并完整保留原联接及目标数据: "
+                f"{(rc_back.stderr or rc_back.stdout or '')[-400:]}"
+            )
+        # Verify every missing or newer file from target actually landed in backup
+        for dirpath, _dirnames, filenames in os.walk(dst):
+            if is_reparse_point(dirpath):
+                continue
+            rel_dir = os.path.relpath(dirpath, str(dst))
+            for fname in filenames:
+                df = Path(dirpath) / fname
+                if is_reparse_point(df):
+                    continue
+                bf = bak / rel_dir / fname if rel_dir != "." else (bak / fname)
+                if not bf.exists():
+                    raise RuntimeError(f"新增文件未能同步回备份目录（{df}），已中止回滚以防数据丢失！")
+                try:
+                    d_st = df.stat()
+                    b_st = bf.stat()
+                    if float(d_st.st_mtime) > float(b_st.st_mtime) + 2.0 or int(d_st.st_size) != int(b_st.st_size):
+                        if float(d_st.st_mtime) >= float(b_st.st_mtime) - 2.0 and int(d_st.st_size) != int(b_st.st_size):
+                            raise RuntimeError(f"新增/更新文件同步校验不一致（{df}），已中止回滚以防数据丢失！")
+                except OSError as exc:
+                    raise RuntimeError(f"回滚前核对同步文件失败 ({df}): {exc}") from exc
 
     if src.exists() or is_reparse_point(src):
         if not is_reparse_point(src):
@@ -546,7 +628,56 @@ def rollback_migration(migration_id: str, ledger: Ledger, switchboard: Switchboa
         status="ok",
         detail=f"restored_from={bak}",
     )
-    return {"migration_id": migration_id, "restored_source": str(src), "status": "rolled_back", "detail": f"已搬回原位：{src}"}
+    return {"migration_id": migration_id, "restored_source": str(src), "status": "rolled_back", "detail": f"已无损搬回原位：{src}"}
+
+
+def _target_has_other_references(
+    src: Path,
+    dst: Path,
+    switchboard: Switchboard,
+    ledger: Ledger,
+    *,
+    migration_id: str | None = None,
+) -> tuple[bool, bool, str | None]:
+    """Return (is_managed_single_owner, shared_with_other_links, resolved_migration_id)."""
+    src_norm = _normalize_dir_key(src)
+    dst_norm = _normalize_dir_key(dst)
+    active_for_dst: list[dict[str, Any]] = []
+    matched_mig_id: str | None = migration_id
+    for r in ledger.get_migrations(limit=200):
+        if str(r.get("status") or "") not in ("active_with_backup", "completed_backup_cleaned"):
+            continue
+        r_src = _normalize_dir_key(str(r.get("source_path") or ""))
+        r_dst = _normalize_dir_key(str(r.get("target_path") or ""))
+        if r_dst == dst_norm:
+            active_for_dst.append(r)
+        if not matched_mig_id and r_src == src_norm and r_dst == dst_norm:
+            matched_mig_id = str(r["migration_id"])
+
+    other_mig_refs = [
+        r
+        for r in active_for_dst
+        if _normalize_dir_key(str(r.get("source_path") or "")) != src_norm
+        and str(r.get("migration_id") or "") != str(matched_mig_id or "")
+    ]
+    is_managed = bool(matched_mig_id) or any(
+        _normalize_dir_key(str(r.get("source_path") or "")) == src_norm for r in active_for_dst
+    )
+    shared = bool(other_mig_refs)
+    if not shared:
+        try:
+            audit_res = audit_junction_links(switchboard, ledger, scan_data_migrated_roots=False)
+            for lk in audit_res.get("links", []):
+                if lk.get("status") != "healthy":
+                    continue
+                l_src = _normalize_dir_key(str(lk.get("source_path") or ""))
+                l_tgt = _normalize_dir_key(str(lk.get("target_path") or ""))
+                if l_tgt == dst_norm and l_src and l_src != src_norm:
+                    shared = True
+                    break
+        except Exception:
+            pass
+    return is_managed, shared, matched_mig_id
 
 
 def restore_junction_to_origin(
@@ -556,17 +687,15 @@ def restore_junction_to_origin(
     ledger: Ledger,
     *,
     migration_id: str | None = None,
-    keep_target_copy: bool = False,
+    keep_target_copy: bool | None = None,
     dry_run: bool = False,
     progress_cb: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Copy migrated target_path data safely back to source_path, remove junction, and reclaim target space."""
+    """Copy migrated target_path data safely back to source_path, remove junction, and protect shared/unmanaged targets."""
     switchboard.require_module("c_drive_migrator", caller="local")
-    src = Path(os.path.expandvars(str(source_path).strip()))
-    dst = Path(os.path.expandvars(str(target_path).strip()))
+    src = _require_explicit_abs_path(source_path, "原 C 盘路径")
+    dst = _require_explicit_abs_path(target_path, "目标盘数据路径")
 
-    if not str(src).strip() or not str(dst).strip():
-        raise ValueError("原路径与目标路径不能为空")
     safety_src = check_path_safety(src, operation="migrate", risk=RiskLevel.L2)
     if not safety_src.allowed and not safety_src.is_reparse_point:
         raise PermissionError(safety_src.reason)
@@ -620,12 +749,27 @@ def restore_junction_to_origin(
         shutil.rmtree(tmp_restore, ignore_errors=True)
         raise RuntimeError(f"从目标盘拷回数据失败 (robocopy={rc.returncode}): {rc.stdout[-400:]}")
 
+    is_managed, is_shared_target, resolved_mig_id = _target_has_other_references(
+        src,
+        dst,
+        switchboard,
+        ledger,
+        migration_id=migration_id,
+    )
+    # Default to keeping target copy if unmanaged or shared by any other junction/record;
+    # never allow deleting/renaming a target still referenced by another junction.
+    if keep_target_copy is None:
+        effective_keep_target = (not is_managed) or is_shared_target
+    else:
+        effective_keep_target = bool(keep_target_copy) or is_shared_target
+
     if progress_cb:
-        progress_cb("2/3 正在校验文件完整度并切回物理目录...", 80, 100)
-    tmp_bytes, tmp_files, tmp_trunc = _measure_path_size_bounded(tmp_restore, max_entries=200_000, time_budget_sec=12.0)
-    if not dst_trunc and not tmp_trunc and (tmp_files < dst_files or tmp_bytes < dst_bytes):
+        progress_cb("2/3 正在逐文件校验完整度并切回物理目录...", 80, 100)
+    try:
+        dst_files, dst_bytes = _verify_copied_tree_exact(dst, tmp_restore)
+    except Exception:
         shutil.rmtree(tmp_restore, ignore_errors=True)
-        raise RuntimeError(f"搬回校验不一致: 原目标({dst_files}文件/{dst_bytes}B) vs 已拷回({tmp_files}文件/{tmp_bytes}B)")
+        raise
 
     if is_reparse_point(src):
         _remove_reparse_point(src)
@@ -642,29 +786,24 @@ def restore_junction_to_origin(
 
     if progress_cb:
         progress_cb("3/3 正在安全释放旧目标盘副本...", 95, 100)
-    target_note = "保留了目标盘旧目录"
-    if not keep_target_copy:
+    if is_shared_target:
+        target_note = "检测到仍有其它联接指向同一目标目录，已自动保留目标盘副本以免连带断链"
+    elif not is_managed and effective_keep_target:
+        target_note = "该联接无工具托管迁移记录，已默认保留目标盘原目录副本以确保安全"
+    else:
+        target_note = "已保留目标盘旧目录"
+
+    if not effective_keep_target:
         rb = move_to_recycle_bin([dst], dry_run=False)
-        if dst.exists() or rb.get("error_code", 0) != 0:
-            old_bak = dst.parent / f"{dst.name}.restored_old_{ts}"
-            try:
-                rename_path_with_retry(dst, old_bak)
-                target_note = f"目标盘原目录已重命名为 {old_bak.name}（确认无误可随时删除）"
-            except OSError:
-                target_note = f"原目标盘副本 {dst} 仍保留，可手动检查后删除"
+        rb_err = rb.get("error_code", 0) if isinstance(rb, dict) else 0
+        if dst.exists() or rb_err != 0:
+            # Never rename dst to .restored_old_* on failed/skipped Recycle Bin move!
+            target_note = f"目标盘原目录未能移入回收站（已被占用或策略拦截），已原样保留在 {dst}，不作改名破坏引用"
         else:
             target_note = "原目标盘副本已安全移入 Windows 回收站"
 
     # Update ledger migration record if present
-    target_mig_id = migration_id
-    if not target_mig_id:
-        for r in ledger.get_migrations(limit=50):
-            if _normalize_dir_key(r["source_path"]) == _normalize_dir_key(src) and r.get("status") in (
-                "active_with_backup",
-                "completed_backup_cleaned",
-            ):
-                target_mig_id = str(r["migration_id"])
-                break
+    target_mig_id = resolved_mig_id
     if target_mig_id:
         rec_old = ledger.get_migration(target_mig_id)
         if rec_old:
@@ -708,6 +847,12 @@ def cleanup_migration_backup(migration_id: str, ledger: Ledger, *, dry_run: bool
 
     if not is_reparse_point(src) or not dst.exists():
         raise RuntimeError("原路径联接点或目标目录异常，为防数据丢失拒绝清理备份！")
+    rep_info = resolve_reparse_target(src)
+    if rep_info.get("is_reparse"):
+        rep_tgt = str(rep_info.get("target_path") or "")
+        if not rep_tgt or _normalize_dir_key(rep_tgt) != _normalize_dir_key(dst):
+            raise RuntimeError(f"原路径联接点指向 ({rep_tgt}) 与记录的目标目录 ({dst}) 不一致，拒绝清理备份！")
+
     if not bak.exists():
         ledger.save_migration(
             migration_id,
@@ -719,7 +864,17 @@ def cleanup_migration_backup(migration_id: str, ledger: Ledger, *, dry_run: bool
         )
         return {"migration_id": migration_id, "freed_bytes": 0, "status": "completed_backup_cleaned"}
 
-    bak_bytes, _, _ = _measure_path_size_bounded(bak, max_entries=100_000, time_budget_sec=5.0)
+    bak_bytes, bak_files, _bak_trunc = _measure_path_size_bounded(bak, max_entries=100_000, time_budget_sec=5.0)
+    dst_bytes, dst_files, dst_trunc = _measure_path_size_bounded(dst, max_entries=100_000, time_budget_sec=5.0)
+    if bak_files > 0 and (dst_files == 0 or (not dst_trunc and dst_files < max(1, int(bak_files * 0.9)))):
+        raise RuntimeError(
+            f"目标目录在用文件数异常（目标 {dst_files} vs 备份 {bak_files}），疑似部分工作文件已丢失或被去重误删，已阻止销毁备份！"
+        )
+    if bak_bytes > 0 and (dst_bytes == 0 or (not dst_trunc and dst_bytes < int(bak_bytes * 0.9))):
+        raise RuntimeError(
+            f"目标目录在用体积异常低于备份（目标 {dst_bytes}B vs 备份 {bak_bytes}B），已阻止销毁备份，请先核验目标数据！"
+        )
+
     res = move_to_recycle_bin([bak], dry_run=dry_run)
     if dry_run:
         return {"migration_id": migration_id, "dry_run": True, "would_free_bytes": bak_bytes}
@@ -1620,8 +1775,10 @@ def audit_junction_links(
                         "origin": "data_drive",
                         "migration_id": None,
                         "target_exists": True,
+                        "can_relink_directly": False,
+                        "requires_source_path": True,
                         "target_bytes": sz,
-                        "advice": f"数据盘存在独立搬家数据文件夹 ({ename})，当前未关联本机活跃 C 盘联接。如需重连可指定原 C 盘路径修复。",
+                        "advice": f"数据盘存在独立搬家数据文件夹 ({ename})，当前未关联本机活跃 C 盘联接。如需重连必须先指定原 C 盘绝对路径。",
                     }
             except OSError:
                 continue
@@ -1647,15 +1804,14 @@ def repair_junction_link(
     ledger: Ledger,
     *,
     mode: str = "relink_keep_target",
+    conflict_policy: str = "abort",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Repair a dangling, missing, or updater-overwritten NTFS Junction safely."""
     switchboard.require_module("c_drive_migrator", caller="local")
-    src = Path(os.path.expandvars(str(source_path).strip()))
-    dst = Path(os.path.expandvars(str(target_path).strip())) if target_path else None
+    src = _require_explicit_abs_path(source_path, "原 C 盘路径")
+    dst = _require_explicit_abs_path(target_path, "修复目标路径") if str(target_path or "").strip() else None
 
-    if not str(src).strip():
-        raise ValueError("原 C 盘路径不能为空")
     safety_src = check_path_safety(src, operation="migrate", risk=RiskLevel.L2)
     if not safety_src.allowed and not safety_src.is_reparse_point:
         raise PermissionError(safety_src.reason)
@@ -1667,7 +1823,7 @@ def repair_junction_link(
         if rep.get("target_exists"):
             raise RuntimeError("该联接指向的目标仍正常存在，为防误断请不要按无效断链移除！")
         if not dry_run:
-            src.rmdir()
+            _remove_reparse_point(src)
             ledger.record_operation(
                 action="remove_dead_junction",
                 target_path=str(src),
@@ -1696,24 +1852,114 @@ def repair_junction_link(
     if blocking:
         raise RuntimeError(f"检测到相关软件仍在运行 ({', '.join(blocking)})，请先退出软件再修复联接")
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    allowed_policies = {"abort", "keep_newer", "keep_both", "overwrite_target", "keep_target"}
+    if conflict_policy not in allowed_policies:
+        raise ValueError(f"不支持的冲突策略: {conflict_policy}")
+
+    new_files: list[tuple[Path, Path, str]] = []
+    identical_count = 0
+    conflicts: list[dict[str, Any]] = []
+    if src.exists() and src.is_dir() and not is_reparse_point(src) and mode == "merge_new_into_target":
+        src_base = str(src)
+        for dirpath, _dirnames, filenames in os.walk(src_base):
+            if is_reparse_point(dirpath):
+                continue
+            rel_dir = os.path.relpath(dirpath, src_base)
+            for fname in filenames:
+                sf = Path(dirpath) / fname
+                if is_reparse_point(sf):
+                    continue
+                rel = fname if rel_dir == "." else os.path.join(rel_dir, fname)
+                df = dst / rel
+                if not df.exists():
+                    new_files.append((sf, df, rel))
+                    continue
+                try:
+                    s_st = sf.stat()
+                    d_st = df.stat()
+                    if int(s_st.st_size) == int(d_st.st_size) and _sha256_file(sf) == _sha256_file(df):
+                        identical_count += 1
+                    else:
+                        conflicts.append(
+                            {
+                                "rel_path": rel,
+                                "source_file": str(sf),
+                                "target_file": str(df),
+                                "src_size": int(s_st.st_size),
+                                "dst_size": int(d_st.st_size),
+                                "src_mtime": float(s_st.st_mtime),
+                                "dst_mtime": float(d_st.st_mtime),
+                            }
+                        )
+                except OSError as exc:
+                    conflicts.append(
+                        {
+                            "rel_path": rel,
+                            "source_file": str(sf),
+                            "target_file": str(df),
+                            "error": str(exc),
+                        }
+                    )
+
     if dry_run:
-        return {"status": "dry_run", "source_path": str(src), "target_path": str(dst), "mode": mode}
+        return {
+            "status": "dry_run",
+            "source_path": str(src),
+            "target_path": str(dst),
+            "mode": mode,
+            "conflict_policy": conflict_policy,
+            "new_files_count": len(new_files),
+            "identical_count": identical_count,
+            "conflicts": conflicts,
+            "requires_conflict_choice": bool(conflicts),
+        }
 
     if is_reparse_point(src):
         _remove_reparse_point(src)
     elif src.exists() and src.is_dir():
         if mode == "merge_new_into_target":
-            rc = subprocess.run(
-                ["robocopy", str(src), str(dst), "/E", "/XC", "/XN", "/XO", "/COPY:DAT", "/XJ", "/R:1", "/W:1", "/NFL", "/NDL", "/NP"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-            )
-            if rc.returncode >= 8:
-                raise RuntimeError(f"合并增量文件失败 (robocopy={rc.returncode})")
+            if conflicts and conflict_policy == "abort":
+                conflict_names = ", ".join(c["rel_path"] for c in conflicts[:5])
+                raise RuntimeError(
+                    f"合并检测到 {len(conflicts)} 个同路径但内容不同的冲突文件（如 {conflict_names}）；"
+                    "为防静默覆盖丢失较新写入，已中止合并并完整保留双方文件。请选择「保留双份副本」或「保留较新版本」后再执行。"
+                )
+
+            copied_verify: list[tuple[Path, Path]] = []
+            for sf, df, _rel in new_files:
+                df.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, df)
+                copied_verify.append((sf, df))
+
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            for c in conflicts:
+                sf = Path(c["source_file"])
+                df = Path(c["target_file"])
+                if conflict_policy == "keep_both":
+                    alt_name = f"{df.stem}.conflict_from_c_{ts}{df.suffix}"
+                    alt_dst = df.parent / alt_name
+                    counter = 1
+                    while alt_dst.exists():
+                        alt_dst = df.parent / f"{df.stem}.conflict_from_c_{ts}_{counter}{df.suffix}"
+                        counter += 1
+                    alt_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sf, alt_dst)
+                    copied_verify.append((sf, alt_dst))
+                elif conflict_policy == "overwrite_target":
+                    df.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sf, df)
+                    copied_verify.append((sf, df))
+                elif conflict_policy == "keep_newer":
+                    if float(c.get("src_mtime", 0.0)) > float(c.get("dst_mtime", 0.0)):
+                        df.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(sf, df)
+                        copied_verify.append((sf, df))
+                # keep_target explicitly leaves df untouched
+
+            for sf, df in copied_verify:
+                if not df.exists() or int(df.stat().st_size) != int(sf.stat().st_size):
+                    raise RuntimeError(f"合并复制校验失败，已中止删除原目录以保护数据: {df}")
+
         recycle_res = move_to_recycle_bin([src], dry_run=False)
         if src.exists():
             raise RuntimeError(f"无法将已覆盖的旧目录安全移入回收站: {recycle_res}")
@@ -1727,7 +1973,7 @@ def repair_junction_link(
         bytes_affected=0,
         risk_level="L2",
         status="ok",
-        detail=f"mode={mode}; target={dst}",
+        detail=f"mode={mode};policy={conflict_policy};conflicts={len(conflicts)};target={dst}",
     )
     return {
         "status": "repaired",
@@ -1735,5 +1981,8 @@ def repair_junction_link(
         "source_path": str(src),
         "target_path": str(dst),
         "mode": mode,
+        "conflict_policy": conflict_policy,
+        "conflicts_resolved": len(conflicts),
+        "new_files_merged": len(new_files),
         "detail": f"已重建软连接：{src} -> {dst}",
     }

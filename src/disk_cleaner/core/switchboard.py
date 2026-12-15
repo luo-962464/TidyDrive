@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_io import file_lock, write_json_atomic
+from .secret_store import SecretStore
 
 
 def detect_fixed_drives() -> list[str]:
@@ -249,12 +250,17 @@ class Switchboard:
             write_json_atomic(self.settings_path, merged)
             return merged
 
+    def secret_store(self) -> SecretStore:
+        """Return isolated credential vault associated with this settings.json."""
+        return SecretStore.for_settings(self.settings_path)
+
     def reset_to_defaults(self) -> dict[str, Any]:
-        """Restore settings.json back to defaults atomically."""
+        """Restore settings.json back to defaults atomically and wipe stored secrets."""
         with file_lock(self.settings_path):
             fresh = self._resolve_dynamic_defaults()
             write_json_atomic(self.settings_path, fresh)
-            return fresh
+        self.secret_store().clear_all()
+        return fresh
 
     def is_path_excluded(self, path: str | Path) -> bool:
         """Return True if `path` falls under user-defined custom_exclusions."""
@@ -264,9 +270,57 @@ class Switchboard:
         norm = os.path.abspath(os.path.expandvars(str(path))).rstrip("\\/").lower()
         for raw_ex in exclusions:
             ex = os.path.abspath(os.path.expandvars(str(raw_ex))).rstrip("\\/").lower()
-            if norm == ex or norm.startswith(ex + "\\"):
+            if norm == ex or norm.startswith(ex + "\\") or norm.startswith(ex + "/"):
                 return True
         return False
+
+    def contains_excluded_descendant(self, path: str | Path) -> list[str]:
+        """Return all configured custom_exclusions strictly contained inside directory `path`."""
+        exclusions = self.load().get("scope", {}).get("custom_exclusions", [])
+        if not exclusions:
+            return []
+        norm = os.path.abspath(os.path.expandvars(str(path))).rstrip("\\/").lower()
+        hits: list[str] = []
+        for raw_ex in exclusions:
+            ex_expanded = os.path.abspath(os.path.expandvars(str(raw_ex)))
+            ex = ex_expanded.rstrip("\\/").lower()
+            if ex.startswith(norm + "\\") or ex.startswith(norm + "/"):
+                hits.append(ex_expanded)
+        return hits
+
+    def sanitize_for_mcp(self, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return a trimmed settings view for external MCP clients without host-private paths or secrets."""
+        raw = copy.deepcopy(cfg if cfg is not None else self.load())
+        scope = raw.get("scope", {})
+        if isinstance(scope, dict):
+            scope["custom_exclusions_count"] = len(scope.get("custom_exclusions") or [])
+            scope["custom_exclusions"] = []
+            scope["custom_migration_presets_count"] = len(scope.get("custom_migration_presets") or [])
+            scope["custom_migration_presets"] = []
+        if isinstance(raw.get("custom_rules"), list):
+            raw["custom_rules"] = [
+                {
+                    "id": r.get("id", ""),
+                    "name": r.get("name", ""),
+                    "risk": r.get("risk", "L2"),
+                    "module": r.get("module", "system_app_cache"),
+                }
+                for r in raw["custom_rules"]
+                if isinstance(r, dict)
+            ]
+        engines = raw.get("engines", {})
+        if isinstance(engines, dict):
+            for e in engines.values():
+                if isinstance(e, dict) and "exe_path" in e:
+                    e["exe_path"] = ""
+        ai_cfg = raw.get("ai", {})
+        if isinstance(ai_cfg, dict):
+            for prof in ai_cfg.get("profiles", []):
+                if isinstance(prof, dict):
+                    prof["api_key"] = ""
+                    prof["api_key_masked"] = ""
+        raw.pop("_paths", None)
+        return raw
 
     def set_module_state(
         self,

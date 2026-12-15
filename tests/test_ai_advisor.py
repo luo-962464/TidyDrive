@@ -53,8 +53,15 @@ class AiAdvisorTests(unittest.TestCase):
             )
             raw_ai = svc.switchboard.load()["ai"]
             raw_ds = next(p for p in raw_ai["profiles"] if p["id"] == ds["id"])
-            self.assertEqual(raw_ds["api_key"], "sk-secret1234567890")
+            # settings.json MUST never persist plaintext api_key; encrypted SecretStore holds it bound to endpoint
+            self.assertEqual(raw_ds["api_key"], "")
             self.assertEqual(raw_ds["model"], "deepseek-reasoner")
+            resolved = ai_advisor.resolve_active_profile(
+                raw_ai,
+                profile_id=ds["id"],
+                secret_store=svc.switchboard.secret_store(),
+            )
+            self.assertEqual(resolved["api_key"], "sk-secret1234567890")
 
             # Deleting switches active back cleanly to builtin_offline
             after_del = svc.delete_ai_profile(ds["id"])

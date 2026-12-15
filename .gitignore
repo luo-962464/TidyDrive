@@ -5,6 +5,8 @@ logs/
 *.db
 *.db-wal
 *.db-shm
+*.vault
+*.vault.json
 
 # Embedded portable Python runtime & build artifacts
 runtime/

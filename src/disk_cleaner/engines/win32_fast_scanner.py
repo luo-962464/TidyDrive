@@ -437,6 +437,15 @@ def filter_unique_physical_matches(
     return kept
 
 
+def is_migration_artifact_path(path: str | Path) -> bool:
+    """Return True if any segment belongs to an internal migration backup or staging directory."""
+    parts = str(path).replace("/", "\\").lower().split("\\")
+    for seg in parts:
+        if ".bak_migrate_" in seg or seg.startswith(".restoring_") or ".restored_old_" in seg:
+            return True
+    return False
+
+
 def build_duplicate_group(
     *,
     digest: str,
@@ -474,6 +483,7 @@ def list_files_for_dedup_win32(
     min_bytes: int,
     max_files: int = 80_000,
     excluded_paths: list[str] | None = None,
+    protected_ref_dirs: list[str] | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[int, list[tuple[Path, bool, float]]]:
@@ -484,12 +494,23 @@ def list_files_for_dedup_win32(
         if str(p).strip()
     )
     ref_prefixes = tuple(
-        os.path.abspath(str(r)).rstrip("\\/").lower()
-        for r, is_ref in roots
-        if is_ref
+        sorted(
+            {
+                os.path.abspath(str(r)).rstrip("\\/").lower()
+                for r, is_ref in roots
+                if is_ref
+            }
+            | {
+                os.path.abspath(os.path.expandvars(p)).rstrip("\\/").lower()
+                for p in (protected_ref_dirs or [])
+                if str(p).strip()
+            }
+        )
     )
 
     def _is_excluded(p: str) -> bool:
+        if is_migration_artifact_path(p):
+            return True
         norm = os.path.abspath(p).rstrip("\\/").lower()
         return any(
             norm == ex or norm.startswith(ex + os.sep) or norm.startswith(ex + "\\") or norm.startswith(ex + "/")
@@ -515,7 +536,7 @@ def list_files_for_dedup_win32(
             break
         if scanned >= max_files:
             break
-        if is_reparse_point(root):
+        if is_reparse_point(root) or _is_excluded(str(root)):
             continue
         stack = [str(root)]
         while stack and scanned < max_files:
@@ -567,7 +588,7 @@ def list_files_for_dedup_win32(
                 if is_rep or is_cloud:
                     continue
                 if is_dir:
-                    if name.lower() in {".git", "$recycle.bin", "system volume information"}:
+                    if name.lower() in {".git", "$recycle.bin", "system volume information"} or is_migration_artifact_path(name):
                         continue
                     full = os.path.join(cur, name)
                     if not _is_excluded(full):

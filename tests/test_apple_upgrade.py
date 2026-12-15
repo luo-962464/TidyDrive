@@ -110,6 +110,7 @@ class AppleUpgradeTests(unittest.TestCase):
             src.mkdir()
             dst.mkdir()
             bak.mkdir()
+            (dst / "payload.bin").write_bytes(b"Z" * 4096)
             (bak / "payload.bin").write_bytes(b"Z" * 4096)
 
             ledger = Ledger(db_path=root / "ledger.db")
