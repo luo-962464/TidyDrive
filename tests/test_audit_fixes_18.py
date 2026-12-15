@@ -426,7 +426,11 @@ class AuditFixesAll18Tests(unittest.TestCase):
 
             # Unmanaged link (no migration_id in ledger): keep_target_copy defaults to True -> dst survives!
             proc_ok = subprocess.CompletedProcess(args=["robocopy"], returncode=1, stdout="", stderr="")
+            proc_tasklist = subprocess.CompletedProcess(args=["tasklist"], returncode=0, stdout="", stderr="")
+
             def _fake_robocopy(cmd, **_kw):
+                if cmd and cmd[0] == "tasklist":
+                    return proc_tasklist
                 Path(cmd[2]).mkdir(parents=True, exist_ok=True)
                 (Path(cmd[2]) / "file.dat").write_bytes(b"V" * 512)
                 return proc_ok
