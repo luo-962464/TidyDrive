@@ -640,6 +640,69 @@ class AuditFixesAll18Tests(unittest.TestCase):
             hist = svc.get_history(limit=5)["operations"]
             self.assertEqual(hist[0]["status"], "partial")
 
+    def test_19_self_test_hardening_actions_perf_and_readonly_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = self._make_service(root)
+            sample = root / "SampleDir"
+            sample.mkdir()
+            (sample / "data.bin").write_bytes(b"Z" * 128)
+
+            # Non-cleanup actions MUST be blocked when passed to execute_cleanup_direct
+            for bad_action in ("inspect_only", "migrate_candidate", "already_redirected"):
+                blk = svc.execute_cleanup_direct(
+                    [{"path": str(sample), "module": "system_app_cache", "risk": "L2", "action": bad_action}],
+                    dry_run=True,
+                )
+                self.assertEqual(blk["results"][0]["status"], "blocked", bad_action)
+
+            # action="clean_file" on an orphan directory without exclusions removes directory itself (no empty shell left)
+            orphan = root / "OrphanLeftover"
+            orphan.mkdir()
+            (orphan / "cfg.ini").write_text("x=1", encoding="utf-8")
+            with mock.patch("disk_cleaner.modules.cache_auditor.move_to_recycle_bin", side_effect=_fake_recycle_remove):
+                orph_res = svc.execute_cleanup_direct(
+                    [{"path": str(orphan), "module": "system_app_cache", "risk": "L2", "action": "clean_file"}],
+                    dry_run=False,
+                )
+            self.assertEqual(orph_res["results"][0]["status"], "ok")
+            self.assertFalse(orphan.exists())
+
+            # Merging conflict with overwrite_target succeeds even when target file has READONLY bit on Windows
+            src_m = root / "MergeRoSrc"
+            dst_m = root / "MergeRoDst"
+            src_m.mkdir()
+            dst_m.mkdir()
+            (src_m / "ro.dat").write_bytes(b"UPDATED")
+            ro_dst = dst_m / "ro.dat"
+            ro_dst.write_bytes(b"LOCKED")
+            os.chmod(ro_dst, 0o444)
+            try:
+                with mock.patch("disk_cleaner.modules.migrator.move_to_recycle_bin", side_effect=_fake_recycle_remove), mock.patch(
+                    "disk_cleaner.modules.migrator.create_ntfs_junction"
+                ):
+                    m_res = migrator.repair_junction_link(
+                        str(src_m),
+                        str(dst_m),
+                        svc.switchboard,
+                        svc.ledger,
+                        mode="merge_new_into_target",
+                        conflict_policy="overwrite_target",
+                    )
+                self.assertTrue(m_res["repaired"])
+                self.assertEqual(ro_dst.read_bytes(), b"UPDATED")
+            finally:
+                try:
+                    os.chmod(ro_dst, 0o666)
+                except OSError:
+                    pass
+
+            # Guardrails performance sanity: 1,000 safety checks complete well under 1000ms (vs ~6900ms before caching)
+            t0 = time.perf_counter()
+            for _ in range(1000):
+                self.assertTrue(guardrails.check_path_safety(sample / "data.bin", operation="recycle", risk=guardrails.RiskLevel.L1).allowed)
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 1000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

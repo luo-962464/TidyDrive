@@ -124,7 +124,7 @@ _DEVICE_UNC_RE = re.compile(r"^\\\\\?\\UNC\\(.*)$", re.I)
 
 def _get_long_win_path(raw: str) -> str:
     """Resolve 8.3 short paths (e.g. PROGRA~1) via Windows GetLongPathNameW, walking up to existing ancestors."""
-    if os.name != "nt" or not raw:
+    if os.name != "nt" or not raw or "~" not in raw:
         return raw
     try:
         k32 = ctypes.windll.kernel32
@@ -432,6 +432,9 @@ def _default_l3_rules_path() -> Path:
 
 
 _L3_RULES_CACHE: dict[str, tuple[float, list[tuple[str, str]]]] = {}
+_L3_RESOLVED_CACHE: dict[tuple[Any, ...], tuple[float, list[tuple[str, str]]]] = {}
+_L3_RESOLVED_TTL_SEC = 1.0
+_DEFAULT_L3_FAST: tuple[float, str, tuple[str, ...], list[tuple[str, str]]] | None = None
 
 
 def _load_l3_raw_patterns(rules_path: Path | None) -> list[tuple[str, str]]:
@@ -464,15 +467,48 @@ def collect_protected_l3_roots(
     resolve_junctions: bool = True,
 ) -> list[tuple[str, str]]:
     """Return normalized (path, label) pairs for all L3 migration-only / never-auto-delete roots."""
-    raw_pairs: list[tuple[str, str]] = []
+    global _DEFAULT_L3_FAST
+    now = time.monotonic()
+    env_sig = (
+        os.environ.get("APPDATA", ""),
+        os.environ.get("USERPROFILE", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+    )
+    if rules_path is None and extra_protected_roots is None and resolve_junctions:
+        fast = _DEFAULT_L3_FAST
+        if fast and (now - fast[0]) <= _L3_RESOLVED_TTL_SEC and fast[2] == env_sig:
+            return fast[3]
+
     default_rp = _default_l3_rules_path()
+    try:
+        def_mtime = float(default_rp.stat().st_mtime) if default_rp.is_file() else -1.0
+    except OSError:
+        def_mtime = -1.0
+    try:
+        cust_mtime = float(Path(rules_path).stat().st_mtime) if (rules_path and Path(rules_path).is_file()) else -1.0
+    except OSError:
+        cust_mtime = -1.0
+    extra_sig = tuple(str(x or "").strip() for x in (extra_protected_roots or []))
+    cache_key = (
+        str(default_rp),
+        def_mtime,
+        str(rules_path) if rules_path else "",
+        cust_mtime,
+        extra_sig,
+        bool(resolve_junctions),
+        *env_sig,
+    )
+    hit = _L3_RESOLVED_CACHE.get(cache_key)
+    if hit and (now - hit[0]) <= _L3_RESOLVED_TTL_SEC:
+        return hit[1]
+
+    raw_pairs: list[tuple[str, str]] = []
     raw_pairs.extend(_load_l3_raw_patterns(default_rp))
     if rules_path is not None and Path(rules_path) != default_rp:
         raw_pairs.extend(_load_l3_raw_patterns(Path(rules_path)))
-    for extra in (extra_protected_roots or []):
-        s = str(extra or "").strip()
-        if s:
-            raw_pairs.append((s, "L3 受保护目录"))
+    for extra in extra_sig:
+        if extra:
+            raw_pairs.append((extra, "L3 受保护目录"))
 
     seen: set[str] = set()
     resolved: list[tuple[str, str]] = []
@@ -497,6 +533,11 @@ def collect_protected_l3_roots(
                             resolved.append((norm_tgt, label))
             except Exception:
                 pass
+    if len(_L3_RESOLVED_CACHE) > 64:
+        _L3_RESOLVED_CACHE.clear()
+    _L3_RESOLVED_CACHE[cache_key] = (now, resolved)
+    if rules_path is None and extra_protected_roots is None and resolve_junctions:
+        _DEFAULT_L3_FAST = (now, str(default_rp), env_sig, resolved)
     return resolved
 
 
@@ -531,27 +572,26 @@ def check_path_safety(
             return SafetyVerdict(False, f"受保护的用户系统目录禁止整目录操作: {raw_path}", False)
 
     # Reject protected dot-directories anywhere in path parts.
-    parts_lower = {p.lower() for p in Path(norm).parts}
+    parts_lower = {seg for seg in norm.split("\\") if seg}
     hit_segment = _PROTECTED_SEGMENT_NAMES & parts_lower
     if hit_segment:
         return SafetyVerdict(False, f"受保护敏感目录 ({', '.join(sorted(hit_segment))}) 禁止操作。", False)
 
     # Enforce L3 protected roots (both exact root, descendants, and ancestors containing L3 data)
     if operation in {"delete", "recycle"}:
-        path_probe = Path(os.path.expandvars(str(raw_path)))
         l3_roots = collect_protected_l3_roots(rules_path=rules_path, extra_protected_roots=extra_protected_roots)
         for l3_norm, l3_label in l3_roots:
             if norm == l3_norm or norm.startswith(l3_norm + "\\"):
                 return SafetyVerdict(
                     allowed=False,
                     reason=f"命中 L3 高风险保护规则（{l3_label}）：该目录及其所有子项禁止清理或降级删除，仅支持只读诊断或安全迁移。",
-                    is_reparse_point=is_reparse_point(path_probe),
+                    is_reparse_point=is_reparse_point(Path(os.path.expandvars(str(raw_path)))),
                 )
             if l3_norm.startswith(norm + "\\"):
                 return SafetyVerdict(
                     allowed=False,
                     reason=f"目标目录内包含 L3 高风险受保护目录（{l3_label}），为防连带删除已阻止整目录清理。",
-                    is_reparse_point=is_reparse_point(path_probe),
+                    is_reparse_point=is_reparse_point(Path(os.path.expandvars(str(raw_path)))),
                 )
 
     # Check Windows allowlist first before prefix block.

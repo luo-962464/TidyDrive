@@ -939,6 +939,17 @@ def execute_cleanup_items(
 
         if not raw_path:
             continue
+        if action not in {"clean_file", "clean_children", "clean_old_installers"}:
+            results.append({"path": raw_path, "status": "blocked", "reason": f"动作类型 '{action}' 仅用于只读诊断或搬家，禁止自动删除"})
+            ledger.record_operation(
+                action="recycle_blocked",
+                target_path=raw_path,
+                bytes_affected=0,
+                risk_level=risk.value,
+                status="blocked",
+                detail=f"disallowed_action={action}",
+            )
+            continue
         if not switchboard.is_module_allowed(module_id, caller="local"):
             results.append({"path": raw_path, "status": "blocked", "reason": f"模块 {module_id} 未开启"})
             continue
@@ -969,7 +980,19 @@ def execute_cleanup_items(
 
         pre_skipped: list[dict[str, str]] = []
         recycle_res: dict[str, Any]
-        if target.is_dir():
+        has_ex_desc = target.is_dir() and bool(switchboard.contains_excluded_descendant(target))
+        target_norm_d = os.path.abspath(os.path.expandvars(str(target))).rstrip("\\/").lower()
+        has_l3_desc = target.is_dir() and any(
+            l3.startswith(target_norm_d + "\\") or l3.startswith(target_norm_d + "/") for l3 in l3_norms
+        )
+        if target.is_dir() and action == "clean_file" and eff_age <= 0 and not only_installers and not has_ex_desc and not has_l3_desc:
+            # Whole-directory cleanup (e.g. orphan app leftover folder): recycle directory itself cleanly
+            before_bytes = _safe_target_bytes(target)
+            recycle_res = move_to_recycle_bin([target], dry_run=dry_run)
+            moved_count = len(recycle_res.get("would_move" if dry_run else "moved", []))
+            remaining = before_bytes if dry_run else _safe_target_bytes(target)
+            freed = 0 if dry_run else max(0, before_bytes - remaining)
+        elif target.is_dir():
             cutoff_ts = (
                 time.time() - (eff_age or (30.0 if action == "clean_old_installers" else 0.0)) * 86400.0
                 if (eff_age > 0 or action == "clean_old_installers")

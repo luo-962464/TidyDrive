@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 import shutil
+import stat
 import subprocess
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -389,6 +390,28 @@ def inspect_migration_candidate(
     }
 
 
+def _copy2_writable(sf: Path, df: Path) -> None:
+    df.parent.mkdir(parents=True, exist_ok=True)
+    if df.exists():
+        try:
+            os.chmod(df, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+    shutil.copy2(sf, df)
+
+
+def _rmtree_force(root_dir: Path) -> None:
+    def _onexc(_func, path, _exc_info):
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            _func(path)
+        except OSError:
+            pass
+
+    if sys_rmtree := getattr(shutil, "rmtree", None):
+        sys_rmtree(root_dir, onexc=_onexc)
+
+
 def _require_explicit_abs_path(raw: str | Path | None, label: str = "路径") -> Path:
     """Reject empty strings, '.', '..', or relative paths BEFORE constructing a Path object."""
     txt = os.path.expandvars(str(raw or "").strip())
@@ -487,7 +510,7 @@ def execute_migration_transaction(
     # Robocopy exit codes 0-7 indicate success/copy completed; >= 8 indicates failure.
     if rc.returncode >= 8:
         if created_fresh_dst:
-            shutil.rmtree(dst, ignore_errors=True)
+            _rmtree_force(dst)
         raise RuntimeError(f"robocopy 复制失败 (code={rc.returncode}): {rc.stdout[-500:]}")
 
     if progress_cb:
@@ -496,7 +519,7 @@ def execute_migration_transaction(
         dst_files, dst_bytes = _verify_copied_tree_exact(src, dst)
     except Exception:
         if created_fresh_dst:
-            shutil.rmtree(dst, ignore_errors=True)
+            _rmtree_force(dst)
         raise
 
     if progress_cb:
@@ -1927,8 +1950,7 @@ def repair_junction_link(
 
             copied_verify: list[tuple[Path, Path]] = []
             for sf, df, _rel in new_files:
-                df.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(sf, df)
+                _copy2_writable(sf, df)
                 copied_verify.append((sf, df))
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1942,17 +1964,14 @@ def repair_junction_link(
                     while alt_dst.exists():
                         alt_dst = df.parent / f"{df.stem}.conflict_from_c_{ts}_{counter}{df.suffix}"
                         counter += 1
-                    alt_dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(sf, alt_dst)
+                    _copy2_writable(sf, alt_dst)
                     copied_verify.append((sf, alt_dst))
                 elif conflict_policy == "overwrite_target":
-                    df.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(sf, df)
+                    _copy2_writable(sf, df)
                     copied_verify.append((sf, df))
                 elif conflict_policy == "keep_newer":
                     if float(c.get("src_mtime", 0.0)) > float(c.get("dst_mtime", 0.0)):
-                        df.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(sf, df)
+                        _copy2_writable(sf, df)
                         copied_verify.append((sf, df))
                 # keep_target explicitly leaves df untouched
 

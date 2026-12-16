@@ -431,12 +431,12 @@ def execute_duplicate_cleanup(
             )
 
     ok_cnt = sum(1 for r in results if r.get("status") == "ok")
+    dry_cnt = sum(1 for r in results if r.get("status") == "dry_run")
     blk_cnt = sum(1 for r in results if r.get("status") in {"blocked", "skipped", "partial"})
-    overall_status = (
-        "dry_run"
-        if dry_run
-        else ("ok" if ok_cnt > 0 and blk_cnt == 0 else ("partial" if ok_cnt > 0 else ("blocked" if blk_cnt > 0 else "skipped")))
-    )
+    if dry_run:
+        overall_status = "blocked" if (dry_cnt == 0 and blk_cnt > 0) else "dry_run"
+    else:
+        overall_status = "ok" if ok_cnt > 0 and blk_cnt == 0 else ("partial" if ok_cnt > 0 else ("blocked" if blk_cnt > 0 else "skipped"))
     return {
         "dry_run": dry_run,
         "status": overall_status,
