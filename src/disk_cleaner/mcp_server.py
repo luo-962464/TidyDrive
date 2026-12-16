@@ -60,6 +60,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
             "title": "打开多盘清理与空间开关面板",
             "description": "Open the interactive TidyDrive & Switchboard panel.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "annotations": {
+                "title": "Open TidyDrive Panel",
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "_meta": UI_META_PANE,
         }
     ]
@@ -71,6 +78,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     "name": "get_drives_overview",
                     "description": "Get free/used capacity, health alerts, snapshot deltas, and scan engine status across fixed drives.",
                     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                    "annotations": {
+                        "title": "Get Drives Overview",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                 },
                 {
                     "name": "get_storage_breakdown",
@@ -79,6 +93,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                         "type": "object",
                         "properties": {"drive": {"type": "string", "default": "C:"}},
                         "additionalProperties": False,
+                    },
+                    "annotations": {
+                        "title": "Get Storage Breakdown",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
                     },
                 },
                 {
@@ -91,6 +112,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                             "compare_snapshot_id": {"type": "integer"},
                         },
                         "additionalProperties": False,
+                    },
+                    "annotations": {
+                        "title": "Get Space Timeline",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
                     },
                 },
                 {
@@ -106,6 +134,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                         },
                         "required": ["path"],
                         "additionalProperties": False,
+                    },
+                    "annotations": {
+                        "title": "Scan Directory Tree",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
                     },
                 },
             ]
@@ -140,6 +175,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                         },
                         "additionalProperties": False,
                     },
+                    "annotations": {
+                        "title": "Scan Known Caches",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                 },
                 {
                     "name": "inspect_cache_children",
@@ -154,6 +196,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                         },
                         "required": ["path"],
                         "additionalProperties": False,
+                    },
+                    "annotations": {
+                        "title": "Inspect Cache Children",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
                     },
                 },
             ]
@@ -175,6 +224,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     },
                     "additionalProperties": False,
                 },
+                "annotations": {
+                    "title": "Search Local Files",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
             }
         )
 
@@ -189,6 +245,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                         "min_size_mb": {"type": "integer", "default": 20},
                     },
                     "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Scan Orphan App Leftovers",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
                 },
             }
         )
@@ -208,6 +271,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     "required": ["target_dirs"],
                     "additionalProperties": False,
                 },
+                "annotations": {
+                    "title": "Find Duplicate Files",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
             }
         )
 
@@ -218,6 +288,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     "name": "discover_migration_candidates",
                     "description": "Discover builtin, user-preset, and large C-drive AppData folders suitable for migration.",
                     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                    "annotations": {
+                        "title": "Discover Migration Candidates",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                 },
                 {
                     "name": "scan_software_migration_targets",
@@ -228,6 +305,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                             "min_part_mb": {"type": "integer", "default": 50},
                         },
                         "additionalProperties": False,
+                    },
+                    "annotations": {
+                        "title": "Scan Software Migration Targets",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
                     },
                 },
                 {
@@ -242,11 +326,25 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                         "required": ["source_path"],
                         "additionalProperties": False,
                     },
+                    "annotations": {
+                        "title": "Inspect Migration Candidate",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                 },
                 {
                     "name": "audit_junction_links",
                     "description": "Inspect existing Windows NTFS junctions and symlinks for broken targets or updater-overwritten folders.",
                     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                    "annotations": {
+                        "title": "Audit NTFS Junction Links",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                 },
             ]
         )
@@ -284,6 +382,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     "required": ["items"],
                     "additionalProperties": False,
                 },
+                "annotations": {
+                    "title": "Propose Cleanup Plan",
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                },
                 "_meta": UI_META_INLINE,
             }
         )
@@ -303,6 +408,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     },
                     "required": ["plan_id"],
                 },
+                "annotations": {
+                    "title": "Execute Cleanup Plan",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
@@ -315,6 +427,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                         "dry_run": {"type": "boolean", "default": False},
                     },
                     "required": ["items"],
+                },
+                "annotations": {
+                    "title": "Execute Direct Cleanup",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
                 },
                 "_meta": APP_ONLY_META,
             },
@@ -329,6 +448,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     },
                     "required": ["source_path", "target_path"],
                 },
+                "annotations": {
+                    "title": "Execute Junction Migration",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
@@ -338,6 +464,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     "type": "object",
                     "properties": {"migration_id": {"type": "string"}},
                     "required": ["migration_id"],
+                },
+                "annotations": {
+                    "title": "Rollback Junction Migration",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
                 },
                 "_meta": APP_ONLY_META,
             },
@@ -352,6 +485,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     },
                     "required": ["migration_id"],
                 },
+                "annotations": {
+                    "title": "Cleanup Migration Backup",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
@@ -365,6 +505,13 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     },
                     "required": ["env_var", "target_dir"],
                 },
+                "annotations": {
+                    "title": "Apply Environment Redirect",
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
@@ -377,24 +524,52 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                         "dry_run": {"type": "boolean", "default": False},
                     },
                 },
+                "annotations": {
+                    "title": "Empty Recycle Bin",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
                 "name": "get_settings",
                 "description": "App-only: read current switchboard settings.",
                 "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {
+                    "title": "Get Settings",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
                 "name": "update_settings",
                 "description": "App-only: update module/engine/MCP/UI toggles.",
                 "inputSchema": {"type": "object", "properties": {"patch": {"type": "object"}}},
+                "annotations": {
+                    "title": "Update Settings",
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
                 "name": "reset_settings",
                 "description": "App-only: reset settings back to defaults.",
                 "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {
+                    "title": "Reset Settings",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
@@ -408,12 +583,26 @@ def _tool_catalog(service: DiskCleanerService) -> list[dict[str, Any]]:
                     },
                     "required": ["engine_id"],
                 },
+                "annotations": {
+                    "title": "Test Engine Health",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
             {
                 "name": "get_history",
                 "description": "App-only: list operation & migration audit logs.",
                 "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 50}}},
+                "annotations": {
+                    "title": "Get Operation History",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "_meta": APP_ONLY_META,
             },
         ]

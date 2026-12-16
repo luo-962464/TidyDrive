@@ -1,5 +1,7 @@
 # TidyDrive · 磁盘轻收纳
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/luo-962464/tidydrive)](https://m8ven.ai/mcp/luo-962464/tidydrive?s=readme)
+
 > Zero-dependency Apple Liquid Glass Windows storage organizer: instant `$MFT` & Win32 disk insight, Recycle-Bin-first safe cleanup, lossless `mklink /J` folder migration & rollback, hardlink-aware deduplication, built-in offline/API AI inspector, and gated MCP Server.
 >
 > 零外部依赖的苹果液态玻璃风格 Windows 磁盘轻收纳工具：内置 `$MFT` 与 Win32 多线程透视、默认先进回收站的安全瘦身、支持搬回原位的无损搬家、硬链接感知跨盘去重、内置 AI 文件夹识别，以及权限可控的 MCP AI 联动接口。
