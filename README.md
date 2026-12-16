@@ -73,7 +73,6 @@ python -m disk_cleaner --diagnose
 
 - Because unsigned scripts modifying files in `C:\Users` or environment variables may trigger heuristic alerts in third-party AV monitors until code-signed, all actions are strictly previewed first, logged locally, and routed to the Recycle Bin.
 - **Disclaimer**: Provided under the [MIT License](LICENSE) on an "AS-IS" basis. Always close active apps before migration, keep `.bak_migrate` backups until you verify apps work cleanly, and double-check AI folder suggestions before deleting personal data.
-- See [`docs/ROADMAP_AND_GROWTH.md`](docs/ROADMAP_AND_GROWTH.md) for product roadmap and upcoming milestones.
 
 ---
 

@@ -29,3 +29,6 @@ venv/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Internal planning & growth notes (keep local only, never push)
+docs/ROADMAP_AND_GROWTH.md
