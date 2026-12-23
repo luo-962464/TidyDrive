@@ -488,20 +488,27 @@ def list_files_for_dedup_win32(
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[int, list[tuple[Path, bool, float]]]:
     """Collect candidate files >= `min_bytes` grouped by size via Win32 FindFirstFileExW."""
+    def _canon_norm(raw_p: str | Path) -> str:
+        exp = os.path.expandvars(str(raw_p))
+        try:
+            return str(Path(exp).resolve()).rstrip("\\/").lower()
+        except OSError:
+            return os.path.abspath(exp).rstrip("\\/").lower()
+
     excluded_norms = tuple(
-        os.path.abspath(os.path.expandvars(p)).rstrip("\\/").lower()
+        _canon_norm(p)
         for p in (excluded_paths or [])
         if str(p).strip()
     )
     ref_prefixes = tuple(
         sorted(
             {
-                os.path.abspath(str(r)).rstrip("\\/").lower()
+                _canon_norm(r)
                 for r, is_ref in roots
                 if is_ref
             }
             | {
-                os.path.abspath(os.path.expandvars(p)).rstrip("\\/").lower()
+                _canon_norm(p)
                 for p in (protected_ref_dirs or [])
                 if str(p).strip()
             }
@@ -511,7 +518,7 @@ def list_files_for_dedup_win32(
     def _is_excluded(p: str) -> bool:
         if is_migration_artifact_path(p):
             return True
-        norm = os.path.abspath(p).rstrip("\\/").lower()
+        norm = _canon_norm(p)
         return any(
             norm == ex or norm.startswith(ex + os.sep) or norm.startswith(ex + "\\") or norm.startswith(ex + "/")
             for ex in excluded_norms
@@ -596,7 +603,7 @@ def list_files_for_dedup_win32(
                 else:
                     if size >= min_bytes:
                         full = os.path.join(cur, name)
-                        norm = os.path.abspath(full).lower()
+                        norm = _canon_norm(full)
                         if norm not in seen and not _is_excluded(full):
                             seen.add(norm)
                             effective_ref = bool(is_ref or _is_in_ref(norm))

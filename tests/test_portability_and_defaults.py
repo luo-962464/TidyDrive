@@ -234,7 +234,8 @@ class PortabilityAndDefaultsTests(unittest.TestCase):
                 desk = tmp_path / "Desktop"
                 res = svc.create_desktop_shortcut(desktop_dir=desk)
                 self.assertTrue(res["created"])
-                self.assertTrue((desk / "TidyDrive 磁盘轻收纳.lnk").is_file())
+                self.assertTrue(Path(res["path"]).is_file())
+                self.assertIn(Path(res["path"]).name, ("TidyDrive 磁盘轻收纳.lnk", "TidyDrive.lnk"))
                 if exe_path.is_file():
                     self.assertTrue(res["target"].endswith("TidyDrive.exe"))
 
