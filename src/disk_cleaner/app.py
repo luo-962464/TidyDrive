@@ -21,19 +21,25 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .core.switchboard import ModuleDisabledError, default_project_root
+from .core.switchboard import ModuleDisabledError, default_project_root, is_running_from_archive_temp
 from .service import DiskCleanerService
 
 
 class _ReusableHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
 
 
 def _find_free_port(preferred: int = 18765) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        if s.connect_ex(("127.0.0.1", preferred)) != 0:
-            return preferred
+    if preferred > 0:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                s.bind(("127.0.0.1", preferred))
+                return preferred
+            except OSError:
+                pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
@@ -212,6 +218,17 @@ def make_handler(
                 if path == "/api/ping":
                     self._send_json(HTTPStatus.OK, {"ok": True})
                     return
+                if path == "/api/bootstrap":
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(urlparse(self.path).query)
+                    drv = qs.get("drive", ["C:"])[0]
+                    prewarm = qs.get("prewarm", ["1"])[0].lower() not in ("0", "false", "no")
+                    payload = service.get_bootstrap_payload(drive=drv, caller="local")
+                    if prewarm:
+                        service.start_background_prewarm(primary_drive=drv)
+                    self._send_json(HTTPStatus.OK, payload)
+                    return
                 if path == "/api/settings":
                     self._send_json(HTTPStatus.OK, service.get_settings())
                     return
@@ -224,10 +241,17 @@ def make_handler(
                     qs = parse_qs(urlparse(self.path).query)
                     drv = qs.get("drive", ["C:"])[0]
                     refresh = qs.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
+                    allow_snapshot = qs.get("allow_snapshot", ["0"])[0].lower() in ("1", "true", "yes")
                     job_id = qs.get("job_id", [None])[0]
                     self._send_json(
                         HTTPStatus.OK,
-                        service.get_storage_breakdown(drv, caller="local", force_refresh=refresh, job_id=job_id),
+                        service.get_storage_breakdown(
+                            drv,
+                            caller="local",
+                            force_refresh=refresh,
+                            allow_snapshot=allow_snapshot,
+                            job_id=job_id,
+                        ),
                     )
                     return
                 if path == "/api/progress":
@@ -290,6 +314,64 @@ def make_handler(
                     raw_cid = qs.get("compare_id", [""])[0]
                     cid = int(raw_cid) if raw_cid.isdigit() else None
                     self._send_json(HTTPStatus.OK, service.get_space_timeline(drv, compare_snapshot_id=cid, caller="local"))
+                    return
+                if path == "/api/timeline/thief":
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(urlparse(self.path).query)
+                    drv = qs.get("drive", ["C:"])[0] or "C:"
+                    raw_cid = qs.get("compare_id", [""])[0]
+                    cid = int(raw_cid) if raw_cid.isdigit() else None
+                    self._send_json(HTTPStatus.OK, service.diagnose_space_thief(drv, compare_snapshot_id=cid, caller="local"))
+                    return
+                if path == "/api/cleanup/eod-scan":
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(urlparse(self.path).query)
+                    try:
+                        age = max(0.0, float(qs.get("age_days", ["7"])[0] or 7))
+                    except ValueError:
+                        age = 7.0
+                    self._send_json(HTTPStatus.OK, service.scan_end_of_day_cleanup(installer_age_days=age, caller="local"))
+                    return
+                if path == "/api/report/export":
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(urlparse(self.path).query)
+                    drv = qs.get("drive", ["C:"])[0] or "C:"
+                    self._send_json(HTTPStatus.OK, service.export_diagnostic_report(drive=drv))
+                    return
+                if path == "/api/migrate/antibloat-plan":
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(urlparse(self.path).query)
+                    drv = qs.get("target_drive", [""])[0] or None
+                    self._send_json(HTTPStatus.OK, service.get_antibloat_preset_plan(target_drive=drv, caller="local"))
+                    return
+                if path == "/api/migrate/hot-cold-presets":
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(urlparse(self.path).query)
+                    drv = qs.get("target_drive", [""])[0] or None
+                    self._send_json(HTTPStatus.OK, service.get_hot_cold_presets(target_drive=drv, caller="local"))
+                    return
+                if path == "/api/index/freshness":
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(urlparse(self.path).query)
+                    drv = qs.get("drive", ["C:"])[0] or "C:"
+                    self._send_json(HTTPStatus.OK, service.check_index_freshness(drv))
+                    return
+                if path == "/api/storage/recommend-drive":
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(urlparse(self.path).query)
+                    try:
+                        req_gb = max(0.0, float(qs.get("required_gb", ["10"])[0] or 10))
+                    except ValueError:
+                        req_gb = 10.0
+                    purpose = qs.get("purpose", ["general"])[0] or "general"
+                    self._send_json(HTTPStatus.OK, service.recommend_storage_drive(required_gb=req_gb, purpose=purpose))
                     return
                 if path == "/api/migrate/links-audit":
                     self._send_json(HTTPStatus.OK, service.audit_junction_links(caller="local"))
@@ -429,6 +511,29 @@ def make_handler(
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
+                if path == "/api/duplicates/hardlink":
+                    res = service.merge_duplicates_hardlink(
+                        groups=body.get("groups"),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/api/archive/preview":
+                    res = service.preview_smart_archive(
+                        body.get("target_dir") or None,
+                        min_age_days=float(body.get("min_age_days", 0) or 0),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/api/archive/execute":
+                    res = service.execute_smart_archive(
+                        body.get("target_dir") or None,
+                        categories=body.get("categories"),
+                        min_age_days=float(body.get("min_age_days", 0) or 0),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
                 if path == "/api/browse-folder":
                     res = service.browse_folder(body.get("initial_dir"))
                     self._send_json(HTTPStatus.OK, res)
@@ -481,6 +586,15 @@ def make_handler(
                     res = service.apply_env_redirect(
                         str(body.get("env_var", "")),
                         str(body.get("target_dir", "")),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/api/migrate/antibloat-apply":
+                    res = service.apply_antibloat_preset(
+                        target_drive=body.get("target_drive") or None,
+                        env_vars=body.get("env_vars"),
+                        premount_ids=body.get("premount_ids"),
+                        dry_run=bool(body.get("dry_run", False)),
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
@@ -591,18 +705,32 @@ def launch_desktop_app(*, port: int | None = None, app_window: bool = True, open
     """Start local UI server and launch standalone desktop app window (or browser)."""
     boot_log = Path(tempfile.gettempdir()) / "disk_cleaner_boot.log"
     try:
-        # Reuse existing healthy server on default port instead of spawning duplicate locked background servers
-        if port is None and _probe_running_server(18765):
-            if open_browser:
-                _open_browser_window("http://127.0.0.1:18765/", app_window=app_window)
+        if open_browser and is_running_from_archive_temp(default_project_root()):
+            _show_startup_message(
+                "TidyDrive · 请先解压后再运行",
+                "检测到您可能正在压缩包预览窗口中直接运行 TidyDrive。\n\n"
+                "请先把整个压缩包完整解压到一个普通文件夹（例如桌面或 D:\\TidyDrive），"
+                "然后再双击 TidyDrive.exe 启动。",
+                error=False,
+            )
             return
-
         service = DiskCleanerService()
-        chosen_port = port or _find_free_port(18765)
         shutdown_event = threading.Event()
         started_at = time.monotonic()
         heartbeat_state: dict[str, float] = {"last_seen": started_at, "ever_connected": 0.0}
-        server = _ReusableHTTPServer(("127.0.0.1", chosen_port), make_handler(service, shutdown_event, heartbeat_state))
+        handler = make_handler(service, shutdown_event, heartbeat_state)
+
+        target_port = 18765 if port is None else int(port)
+        try:
+            server = _ReusableHTTPServer(("127.0.0.1", target_port), handler)
+        except OSError:
+            if port is None and _probe_running_server(18765):
+                if open_browser:
+                    _open_browser_window("http://127.0.0.1:18765/", app_window=app_window)
+                return
+            server = _ReusableHTTPServer(("127.0.0.1", 0), handler)
+
+        chosen_port = int(server.server_address[1])
         url = f"http://127.0.0.1:{chosen_port}/"
 
         t = threading.Thread(target=server.serve_forever, daemon=True)

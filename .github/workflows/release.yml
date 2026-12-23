@@ -1,0 +1,83 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full unit test suite
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONPATH = "$PWD\src"
+          python -m unittest discover -s tests -v
+
+      - name: Compile TidyDrive.exe launcher
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
+          & $csc /target:winexe /optimize+ /win32icon:src\disk_cleaner\ui\app_icon.ico /out:TidyDrive.exe launcher_src\TidyDriveLauncher.cs
+
+      - name: Prepare clean release bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\TidyDrive | Out-Null
+          Copy-Item -Recurse src,config,launcher_src dist\TidyDrive\
+          Copy-Item TidyDrive.exe,README.md,LICENSE,SECURITY.md,pyproject.toml dist\TidyDrive\
+          if (Test-Path launch.cmd) { Copy-Item launch.cmd dist\TidyDrive\ }
+          if (Test-Path launch.pyw) { Copy-Item launch.pyw dist\TidyDrive\ }
+          Get-ChildItem -Path dist\TidyDrive -Include __pycache__ -Recurse -Directory -Force | Remove-Item -Recurse -Force
+          Compress-Archive -Path dist\TidyDrive\* -DestinationPath dist\TidyDrive-win64-source.zip -CompressionLevel Optimal
+          Copy-Item TidyDrive.exe dist\TidyDrive.exe -Force
+          $hash = (Get-FileHash dist\TidyDrive-win64-source.zip -Algorithm SHA256).Hash
+          "$hash  TidyDrive-win64-source.zip" | Out-File -Encoding ascii dist\SHA256SUMS.txt
+
+      - name: Upload build artifact
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: tidydrive-windows
+          path: |
+            dist\TidyDrive.exe
+            dist\TidyDrive-win64-source.zip
+            dist\SHA256SUMS.txt
+
+      # Optional SignPath Foundation step (enabled automatically once SIGNPATH_API_TOKEN is configured)
+      - name: Submit signing request to SignPath Foundation
+        if: ${{ env.SIGNPATH_API_TOKEN != '' && startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: tidydrive
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist\signed
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist\TidyDrive-win64-source.zip
+            dist\SHA256SUMS.txt

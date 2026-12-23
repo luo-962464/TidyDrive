@@ -166,6 +166,57 @@ class ProgressAndCachingTests(unittest.TestCase):
             self.assertTrue(tree_2["cached"])
             self.assertFalse(tree_3["cached"])
 
+    def test_sqlite_ui_snapshot_bootstrap_and_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drv = os.path.splitdrive(str(root))[0] or "C:"
+            sb = Switchboard(settings_path=root / "settings.json")
+            sb.set_allowed_drives([drv])
+            db_path = root / "ledger.db"
+            svc1 = DiskCleanerService(switchboard=sb, ledger=Ledger(db_path=db_path))
+
+            fake_bd = {
+                "volume": {"drive": drv, "total_bytes": 100, "used_bytes": 40, "free_bytes": 60, "used_pct": 40.0, "free_gb": 0.1, "total_gb": 0.2},
+                "segments": [],
+                "reclaimable_bytes": 1234,
+                "usn_journal": {},
+            }
+            with mock.patch("disk_cleaner.modules.drive_insight.get_storage_breakdown", return_value=fake_bd):
+                svc1.get_storage_breakdown(drv)
+
+            # Simulate cold restart with a brand-new DiskCleanerService instance
+            svc2 = DiskCleanerService(switchboard=sb, ledger=Ledger(db_path=db_path))
+            boot = svc2.get_bootstrap_payload(drive=drv)
+            self.assertIsNotNone(boot["breakdown"])
+            self.assertTrue(boot["breakdown"]["cached"])
+            self.assertTrue(boot["breakdown"]["from_snapshot"])
+            self.assertEqual(boot["breakdown"]["reclaimable_bytes"], 1234)
+
+            snap_res = svc2.get_storage_breakdown(drv, allow_snapshot=True)
+            self.assertTrue(snap_res["from_snapshot"])
+
+            svc2._invalidate_caches()
+            boot_after = svc2.get_bootstrap_payload(drive=drv)
+            self.assertIsNone(boot_after["breakdown"])
+
+    def test_fast_bind_port_selection(self) -> None:
+        import socket
+        import time
+        from disk_cleaner.app import _find_free_port
+
+        t0 = time.perf_counter()
+        chosen = _find_free_port(59996)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        self.assertLess(elapsed_ms, 500.0)
+        self.assertGreater(chosen, 0)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen(1)
+            busy_port = int(occupied.getsockname()[1])
+            fallback = _find_free_port(busy_port)
+            self.assertNotEqual(fallback, busy_port)
+
 
 if __name__ == "__main__":
     unittest.main()

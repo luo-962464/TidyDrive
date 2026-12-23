@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from .switchboard import default_project_root
+from .switchboard import default_data_dir
 
 
 def _utc_iso() -> str:
@@ -23,7 +23,7 @@ class Ledger:
     """Thread-safe SQLite store for snapshots, plans, audit logs, and migrations."""
 
     def __init__(self, db_path: Path | None = None) -> None:
-        self.db_path = db_path or (default_project_root() / "data" / "ledger.db")
+        self.db_path = db_path or (default_data_dir() / "ledger.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._init_schema()
@@ -80,6 +80,12 @@ class Ledger:
                     backup_path TEXT NOT NULL,
                     bytes_copied INTEGER NOT NULL,
                     status TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ui_snapshots (
+                    cache_key TEXT PRIMARY KEY,
+                    updated_at REAL NOT NULL,
+                    updated_iso TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
                 );
                 """
             )
@@ -269,3 +275,54 @@ class Ledger:
                 (migration_id,),
             ).fetchone()
         return dict(row) if row else None
+
+    def save_ui_snapshot(self, cache_key: str, payload: dict[str, Any]) -> None:
+        """Persist a JSON-serializable UI response snapshot for instant cold-start rendering."""
+        now_ts = time.time()
+        now_iso = _utc_iso()
+        raw = json.dumps(payload, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO ui_snapshots (cache_key, updated_at, updated_iso, payload_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (cache_key, now_ts, now_iso, raw),
+            )
+
+    def get_ui_snapshot(
+        self,
+        cache_key: str,
+        *,
+        max_age_sec: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Load a previously persisted UI snapshot if present and within optional max_age_sec."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT updated_at, updated_iso, payload_json FROM ui_snapshots WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if not row:
+            return None
+        updated_at = float(row["updated_at"])
+        if max_age_sec is not None and (time.time() - updated_at) > max_age_sec:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return {
+            "updated_at": updated_at,
+            "updated_iso": str(row["updated_iso"]),
+            "payload": payload,
+        }
+
+    def invalidate_ui_snapshots(self, prefix: str | None = None) -> None:
+        """Clear persisted UI snapshots (all or matching key prefix) after mutations."""
+        with self._connect() as conn:
+            if prefix:
+                conn.execute("DELETE FROM ui_snapshots WHERE cache_key LIKE ?", (f"{prefix}%",))
+            else:
+                conn.execute("DELETE FROM ui_snapshots")

@@ -635,11 +635,36 @@ def classify_file_category(full_path: str, file_name: str = "") -> str:
 
     if ext in _TEMP_EXTS or "\\.bak_migrate_" in plow:
         return "cache_temp"
-    if ext in _MEDIA_EXTS:
+    if any(tok in plow for tok in ("\\docker\\", "\\ollama\\", "\\huggingface\\", "\\comfyui\\", "\\stable-diffusion", "\\lmstudio\\")):
+        return "dev_ai"
+    if any(tok in plow for tok in ("\\steam", "\\epic games\\", "\\wegame", "\\riot games\\", "\\genshin", "\\mihoyo", "\\games\\")):
+        return "apps_archives"
+    if ext in _MEDIA_EXTS or any(
+        tok in plow
+        for tok in ("\\jianyingpro\\", "\\capcut\\", "\\premiere\\", "\\after effects\\", "\\davinci\\")
+    ):
         return "media_video"
     if ext in _DEV_AI_EXTS or any(
         tok in plow
-        for tok in ("\\node_modules\\", "\\.venv\\", "\\venv\\", "\\.git\\", "\\ollama\\", "\\huggingface\\", "\\projects\\", "\\workspace\\", "\\repos\\")
+        for tok in (
+            "\\node_modules\\",
+            "\\.venv\\",
+            "\\venv\\",
+            "\\.git\\",
+            "\\ollama\\",
+            "\\huggingface\\",
+            "\\comfyui\\",
+            "\\stable-diffusion",
+            "\\lmstudio\\",
+            "\\docker\\",
+            "\\miniconda",
+            "\\anaconda",
+            "\\.cargo\\",
+            "\\.gradle\\",
+            "\\projects\\",
+            "\\workspace\\",
+            "\\repos\\",
+        )
     ):
         return "dev_ai"
     if ext in _APP_ARCHIVE_EXTS:
@@ -648,7 +673,22 @@ def classify_file_category(full_path: str, file_name: str = "") -> str:
         return "docs_office"
     if any(tok in plow for tok in ("\\cache\\", "\\code cache\\", "\\crashdumps\\", "\\tempfiles\\")):
         return "cache_temp"
-    if any(tok in plow for tok in ("\\installers\\", "\\program files", "\\steam", "\\games\\")):
+    if any(
+        tok in plow
+        for tok in (
+            "\\installers\\",
+            "\\program files",
+            "\\steam",
+            "\\epic games\\",
+            "\\wegame",
+            "\\riot games\\",
+            "\\genshin",
+            "\\mihoyo",
+            "\\games\\",
+            "\\unity\\",
+            "\\unreal",
+        )
+    ):
         return "apps_archives"
     if any(tok in plow for tok in ("\\documents\\", "\\obsidian", "\\notes\\")):
         return "docs_office"

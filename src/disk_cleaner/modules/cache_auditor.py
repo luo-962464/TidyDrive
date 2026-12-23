@@ -1098,3 +1098,131 @@ def execute_cleanup_items(
         "has_partial": any(r.get("status") in {"partial", "blocked"} for r in results),
         "results": results,
     }
+
+
+_EOD_TARGETS: list[dict[str, str]] = [
+    {"id": "eod_user_temp", "bucket": "temp_render", "name": "用户临时目录 (Temp)", "path": r"%LOCALAPPDATA%\Temp", "risk": "L1", "reason": "当日解压与运行临时文件"},
+    {"id": "eod_d3d", "bucket": "temp_render", "name": "DirectX 着色器缓存", "path": r"%LOCALAPPDATA%\D3DSCache", "risk": "L1", "reason": "图形着色器缓存"},
+    {"id": "eod_nv_dx", "bucket": "temp_render", "name": "NVIDIA DX 缓存", "path": r"%LOCALAPPDATA%\NVIDIA\DXCache", "risk": "L1", "reason": "显卡着色器缓存"},
+    {"id": "eod_crash", "bucket": "temp_render", "name": "崩溃转储 (CrashDumps)", "path": r"%LOCALAPPDATA%\CrashDumps", "risk": "L1", "reason": "软件闪退 .dmp 文件"},
+    {"id": "eod_jianying_cache", "bucket": "temp_render", "name": "剪映解码与代理缓存", "path": r"%LOCALAPPDATA%\JianyingPro\User Data\Cache", "risk": "L1", "reason": "剪辑渲染代理缓存，可再生"},
+    {"id": "eod_adobe_media", "bucket": "temp_render", "name": "Adobe 媒体缓存", "path": r"%APPDATA%\Adobe\Common\Media Cache Files", "risk": "L1", "reason": "PR/AE 媒体缓存"},
+    {"id": "eod_pip", "bucket": "dev_build", "name": "pip 构建与下载缓存", "path": r"%LOCALAPPDATA%\pip\cache", "risk": "L1", "reason": "Python 包安装缓存"},
+    {"id": "eod_uv", "bucket": "dev_build", "name": "uv 包管理器缓存", "path": r"%LOCALAPPDATA%\uv\cache", "risk": "L1", "reason": "uv 依赖缓存（若需保留离线复用可跳过）"},
+    {"id": "eod_npm", "bucket": "dev_build", "name": "npm 依赖缓存", "path": r"%APPDATA%\npm-cache", "risk": "L1", "reason": "Node.js 包缓存"},
+]
+
+
+def scan_end_of_day_cleanup(
+    switchboard: Switchboard,
+    *,
+    caller: str = "local",
+    installer_age_days: float = 7.0,
+    downloads_dir: Path | None = None,
+    rules_path: Path | None = None,
+) -> dict[str, Any]:
+    """Fast (< 3s) end-of-day sweep: build/render caches, 7d+ old installers, and recycle bin."""
+    started = time.perf_counter()
+    switchboard.require_module("system_app_cache", caller=caller)
+    cfg = switchboard.load()
+    allowed_drives = cfg.get("scope", {}).get("allowed_drives") or []
+
+    items: list[dict[str, Any]] = []
+
+    def _check_target(spec: dict[str, str]) -> dict[str, Any] | None:
+        raw_p = os.path.expandvars(spec["path"])
+        p = Path(raw_p)
+        if not p.exists() or not p.is_dir():
+            return None
+        if os.name == "nt" and not switchboard.is_drive_allowed(p):
+            return None
+        if switchboard.is_path_excluded(p):
+            return None
+        verdict = check_path_safety(p, operation="recycle", risk=RiskLevel(spec["risk"]), rules_path=rules_path)
+        if not verdict.allowed:
+            return None
+        size_b, file_cnt, truncated = _measure_path_size_bounded(p, max_entries=3000, time_budget_sec=0.35)
+        if size_b <= 0:
+            return None
+        return {
+            "rule_id": spec["id"],
+            "bucket": spec["bucket"],
+            "module": "system_app_cache",
+            "name": spec["name"],
+            "path": str(p),
+            "risk": spec["risk"],
+            "action": "clean_children",
+            "size_bytes": size_b,
+            "size_mb": round(size_b / (1024 * 1024), 2),
+            "file_count": file_cnt,
+            "truncated": truncated,
+            "cleanable": True,
+            "reason": spec["reason"],
+        }
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for res in pool.map(_check_target, _EOD_TARGETS):
+            if res is not None:
+                items.append(res)
+
+    # 7-day-old installers in Downloads (top-level only for < 0.2s speed)
+    dl_root = downloads_dir or Path(os.path.expandvars(r"%USERPROFILE%\Downloads"))
+    cutoff_ts = time.time() - max(0.0, float(installer_age_days)) * 86400.0
+    installer_exts = {".exe", ".msi", ".msix", ".msixbundle"}
+    if dl_root.exists() and dl_root.is_dir() and (os.name != "nt" or switchboard.is_drive_allowed(dl_root)) and not switchboard.is_path_excluded(dl_root):
+        try:
+            with os.scandir(dl_root) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        ext = os.path.splitext(entry.name)[1].lower()
+                        if ext not in installer_exts:
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_mtime > cutoff_ts or st.st_size <= 0:
+                            continue
+                        ep = Path(entry.path)
+                        if switchboard.is_path_excluded(ep):
+                            continue
+                        verdict = check_path_safety(ep, operation="recycle", risk=RiskLevel.L2, rules_path=rules_path)
+                        if not verdict.allowed:
+                            continue
+                        items.append(
+                            {
+                                "rule_id": "eod_old_installer",
+                                "bucket": "old_installers",
+                                "module": "system_app_cache",
+                                "name": f"过期安装包: {entry.name}",
+                                "path": str(ep),
+                                "risk": "L2",
+                                "action": "clean_file",
+                                "size_bytes": int(st.st_size),
+                                "size_mb": round(st.st_size / (1024 * 1024), 2),
+                                "file_count": 1,
+                                "truncated": False,
+                                "cleanable": True,
+                                "reason": f"下载超过 {int(installer_age_days)} 天的安装程序，移入回收站",
+                            }
+                        )
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    items.sort(key=lambda x: x["size_bytes"], reverse=True)
+    reclaimable = sum(i["size_bytes"] for i in items)
+    try:
+        rb_stats = get_recycle_bin_stats(allowed_drives)
+    except Exception:
+        rb_stats = None
+
+    return {
+        "items": items,
+        "total_found": len(items),
+        "reclaimable_bytes": reclaimable,
+        "reclaimable_mb": round(reclaimable / (1024 * 1024), 2),
+        "recycle_bin": rb_stats,
+        "installer_age_days": installer_age_days,
+        "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+    }

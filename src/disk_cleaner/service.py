@@ -21,7 +21,7 @@ from .engines.everything_adapter import EverythingAdapter, detect_everything_ins
 from .engines.local_index import LocalFileIndex, build_drive_index
 from .engines.ntfs_journal import is_user_admin
 from .engines.tool_discovery import detect_wiztree_installation, get_optional_tools_catalog
-from .modules import cache_auditor, drive_insight, duplicate_finder, migrator
+from .modules import cache_auditor, drive_insight, duplicate_finder, migrator, smart_archive
 
 _CACHE_TTL_SEC = 300.0
 _SCAN_AFFECTING_SETTINGS_KEYS = frozenset({"scope", "engines", "modules", "custom_rules"})
@@ -43,6 +43,8 @@ class DiskCleanerService:
         self.local_index = LocalFileIndex(db_path=self.ledger.db_path.parent / "file_index.db")
         self.jobs = JobTracker()
         self._cache_lock = threading.Lock()
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_started = False
         self._breakdown_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._tree_cache: dict[tuple[str, str, int, int, int], tuple[float, dict[str, Any]]] = {}
         self._mig_discover_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -89,6 +91,10 @@ class DiskCleanerService:
             self._tree_cache.clear()
             self._mig_discover_cache.clear()
             self._sw_audit_cache.clear()
+        try:
+            self.ledger.invalidate_ui_snapshots()
+        except Exception:
+            pass
 
     def get_settings(self) -> dict[str, Any]:
         cfg = self.switchboard.load()
@@ -153,17 +159,87 @@ class DiskCleanerService:
     def get_drives_overview(self, *, caller: str = "local") -> dict[str, Any]:
         return drive_insight.get_drives_overview(self.switchboard, self.ledger, caller=caller)
 
+    @staticmethod
+    def _normalize_drive(drive: str) -> str:
+        drv_norm = drive.strip().rstrip("\\/").upper()
+        if os.name == "nt" and not drv_norm.endswith(":"):
+            drv_norm += ":"
+        return drv_norm
+
+    def get_bootstrap_payload(self, *, drive: str = "C:", caller: str = "local") -> dict[str, Any]:
+        """Single-roundtrip startup payload: overview + settings + instant breakdown snapshot if available."""
+        drv_norm = self._normalize_drive(drive)
+        overview = self.get_drives_overview(caller=caller)
+        settings = self.get_settings()
+
+        breakdown: dict[str, Any] | None = None
+        cache_key = (caller, drv_norm)
+        with self._cache_lock:
+            entry = self._breakdown_cache.get(cache_key)
+            if entry and (time.monotonic() - entry[0]) <= _CACHE_TTL_SEC:
+                breakdown = copy.deepcopy(entry[1])
+                breakdown["cached"] = True
+                breakdown["from_snapshot"] = False
+
+        if breakdown is None:
+            try:
+                snap = self.ledger.get_ui_snapshot(f"breakdown:{caller}:{drv_norm}")
+                if snap:
+                    breakdown = copy.deepcopy(snap["payload"])
+                    breakdown["cached"] = True
+                    breakdown["from_snapshot"] = True
+                    breakdown["snapshot_at"] = snap["updated_iso"]
+            except Exception:
+                breakdown = None
+
+        return {
+            "drive": drv_norm,
+            "overview": overview,
+            "settings": settings,
+            "breakdown": breakdown,
+        }
+
+    def start_background_prewarm(self, *, primary_drive: str = "C:") -> bool:
+        """Silently warm secondary drives and migration discovery in a daemon thread."""
+        with self._prewarm_lock:
+            if self._prewarm_started:
+                return False
+            self._prewarm_started = True
+
+        primary_norm = self._normalize_drive(primary_drive)
+
+        def _worker() -> None:
+            try:
+                cfg = self.switchboard.load()
+                allowed = [self._normalize_drive(str(d)) for d in cfg.get("scope", {}).get("allowed_drives", []) if str(d).strip()]
+                for drv in allowed:
+                    if drv == primary_norm:
+                        continue
+                    try:
+                        self.get_storage_breakdown(drv, caller="local", force_refresh=False)
+                    except Exception:
+                        continue
+                if self.switchboard.is_module_enabled("c_drive_migrator"):
+                    try:
+                        self.discover_migration_candidates(caller="local", force_refresh=False)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="tidydrive-prewarm", daemon=True).start()
+        return True
+
     def get_storage_breakdown(
         self,
         drive: str = "C:",
         *,
         caller: str = "local",
         force_refresh: bool = False,
+        allow_snapshot: bool = False,
         job_id: str | None = None,
     ) -> dict[str, Any]:
-        drv_norm = drive.strip().rstrip("\\/").upper()
-        if os.name == "nt" and not drv_norm.endswith(":"):
-            drv_norm += ":"
+        drv_norm = self._normalize_drive(drive)
         cache_key = (caller, drv_norm)
         job = self.jobs.start(job_id, "breakdown", f"正在分析 {drv_norm} 空间分布...")
 
@@ -174,7 +250,21 @@ class DiskCleanerService:
                     self.switchboard.require_module("drive_insight", caller=caller)
                     payload = copy.deepcopy(entry[1])
                     payload["cached"] = True
+                    payload["from_snapshot"] = False
                     self.jobs.finish(job, cached=True, stage=f"{drv_norm} 已从缓存秒开")
+                    return payload
+            if allow_snapshot:
+                try:
+                    snap = self.ledger.get_ui_snapshot(f"breakdown:{caller}:{drv_norm}")
+                except Exception:
+                    snap = None
+                if snap:
+                    self.switchboard.require_module("drive_insight", caller=caller)
+                    payload = copy.deepcopy(snap["payload"])
+                    payload["cached"] = True
+                    payload["from_snapshot"] = True
+                    payload["snapshot_at"] = snap["updated_iso"]
+                    self.jobs.finish(job, cached=True, stage=f"{drv_norm} 已从历史快照秒开")
                     return payload
 
         def _on_progress(done: int, total: int, label: str) -> None:
@@ -205,11 +295,16 @@ class DiskCleanerService:
             with self._cache_lock:
                 self._breakdown_cache[cache_key] = (time.monotonic(), copy.deepcopy(res))
             try:
+                self.ledger.save_ui_snapshot(f"breakdown:{caller}:{drv_norm}", res)
+            except Exception:
+                pass
+            try:
                 drive_insight.record_breakdown_snapshot_if_stale(res, self.ledger)
             except Exception:
                 pass
         self.jobs.finish(job, cached=False, stage=f"{drv_norm} 分析完成" if not cancelled else "已切换盘符")
         res["cached"] = False
+        res["from_snapshot"] = False
         res["cancelled"] = cancelled
         return res
 
@@ -365,6 +460,24 @@ class DiskCleanerService:
             self.switchboard,
             self.ledger,
             groups=eff_groups,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            self._invalidate_caches()
+        return res
+
+    def merge_duplicates_hardlink(
+        self,
+        *,
+        groups: list[dict[str, Any]] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        with self._cache_lock:
+            eff_groups = groups if groups is not None else copy.deepcopy(self._last_dup_groups)
+        res = duplicate_finder.merge_duplicates_hardlink(
+            eff_groups,
+            self.switchboard,
+            self.ledger,
             dry_run=dry_run,
         )
         if not dry_run:
@@ -582,6 +695,164 @@ class DiskCleanerService:
         res = migrator.apply_env_redirect(env_var, target_dir, self.ledger)
         self._invalidate_caches()
         return res
+
+    def get_antibloat_preset_plan(
+        self,
+        *,
+        target_drive: str | None = None,
+        caller: str = "local",
+    ) -> dict[str, Any]:
+        return migrator.get_antibloat_preset_plan(
+            self.switchboard,
+            target_drive=target_drive,
+            caller=caller,
+        )
+
+    def apply_antibloat_preset(
+        self,
+        *,
+        target_drive: str | None = None,
+        env_vars: list[str] | None = None,
+        premount_ids: list[str] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        res = migrator.apply_antibloat_preset(
+            self.switchboard,
+            self.ledger,
+            target_drive=target_drive,
+            env_vars=env_vars,
+            premount_ids=premount_ids,
+            dry_run=dry_run,
+            caller="local",
+        )
+        if not dry_run:
+            self._invalidate_caches()
+        return res
+
+    def get_hot_cold_presets(
+        self,
+        *,
+        target_drive: str | None = None,
+        caller: str = "local",
+    ) -> dict[str, Any]:
+        return migrator.get_hot_cold_presets(
+            self.switchboard,
+            self.ledger,
+            target_drive=target_drive,
+            caller=caller,
+        )
+
+    def check_index_freshness(self, drive: str = "C:") -> dict[str, Any]:
+        return self.local_index.check_index_freshness(drive)
+
+    def recommend_storage_drive(
+        self,
+        *,
+        required_gb: float = 10.0,
+        purpose: str = "general",
+        caller: str = "local",
+    ) -> dict[str, Any]:
+        """Recommend the best allowed drive for new large downloads, models, or projects."""
+        ov = self.get_drives_overview(caller=caller)
+        req = max(0.0, float(required_gb))
+        candidates = [
+            d for d in (ov.get("drives") or [])
+            if d.get("allowed") and float(d.get("free_gb", 0)) >= req
+        ]
+        # Prefer non-system data drives with the most free space
+        candidates.sort(
+            key=lambda d: (0 if str(d.get("drive", "")).upper() != "C:" else 1, -float(d.get("free_gb", 0)))
+        )
+        chosen = candidates[0] if candidates else None
+        return {
+            "purpose": purpose,
+            "required_gb": req,
+            "recommended_drive": chosen["drive"] if chosen else None,
+            "free_gb": chosen["free_gb"] if chosen else 0.0,
+            "enough_space": chosen is not None,
+            "reason": (
+                f"推荐使用 {chosen['drive']} 盘（剩余 {chosen['free_gb']} GB，满足 {req} GB 需求）"
+                if chosen
+                else f"未找到剩余空间 ≥ {req} GB 的允许盘符，请先清理或释放空间"
+            ),
+        }
+
+    def diagnose_space_thief(
+        self,
+        drive: str = "C:",
+        *,
+        compare_snapshot_id: int | None = None,
+        caller: str = "local",
+    ) -> dict[str, Any]:
+        return drive_insight.diagnose_space_thief(
+            drive,
+            self.switchboard,
+            self.ledger,
+            compare_snapshot_id=compare_snapshot_id,
+            caller=caller,
+        )
+
+    def scan_end_of_day_cleanup(
+        self,
+        *,
+        installer_age_days: float = 7.0,
+        caller: str = "local",
+    ) -> dict[str, Any]:
+        return cache_auditor.scan_end_of_day_cleanup(
+            self.switchboard,
+            caller=caller,
+            installer_age_days=installer_age_days,
+            rules_path=self.rules_path,
+        )
+
+    def preview_smart_archive(
+        self,
+        target_dir: str | None = None,
+        *,
+        min_age_days: float = 0.0,
+    ) -> dict[str, Any]:
+        resolved = target_dir or os.path.expandvars(r"%USERPROFILE%\Downloads")
+        return smart_archive.preview_smart_archive(
+            resolved,
+            self.switchboard,
+            min_age_days=min_age_days,
+        )
+
+    def execute_smart_archive(
+        self,
+        target_dir: str | None = None,
+        *,
+        categories: list[str] | None = None,
+        min_age_days: float = 0.0,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        resolved = target_dir or os.path.expandvars(r"%USERPROFILE%\Downloads")
+        res = smart_archive.execute_smart_archive(
+            resolved,
+            self.switchboard,
+            self.ledger,
+            categories=categories,
+            min_age_days=min_age_days,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            self._invalidate_caches()
+        return res
+
+    def export_diagnostic_report(self, *, drive: str = "C:") -> dict[str, Any]:
+        ov = self.get_drives_overview(caller="local")
+        bd = None
+        try:
+            bd = self.get_storage_breakdown(drive, caller="local", allow_snapshot=True)
+        except Exception:
+            bd = None
+        links = None
+        try:
+            if self.switchboard.is_module_enabled("c_drive_migrator"):
+                links = self.audit_junction_links(caller="local")
+        except Exception:
+            links = None
+        return smart_archive.build_redacted_diagnostic_report(ov, breakdown=bd, links_audit=links)
 
     def get_space_timeline(
         self,

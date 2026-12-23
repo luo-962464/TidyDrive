@@ -7,13 +7,13 @@ import os
 import sqlite3
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from ..core.switchboard import Switchboard, default_project_root
+from ..core.switchboard import Switchboard, default_data_dir
 from .ntfs_journal import is_user_admin
 from .ntfs_mft_scanner import scan_drive_mft_direct
 from .win32_fast_scanner import _iter_win32_entries, classify_file_category
@@ -27,7 +27,7 @@ class LocalFileIndex:
     """Thread-safe local file search index & per-directory mtime cache (zero external deps)."""
 
     def __init__(self, db_path: Path | None = None) -> None:
-        self.db_path = db_path or (default_project_root() / "data" / "file_index.db")
+        self.db_path = db_path or (default_data_dir() / "file_index.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._init_schema()
@@ -81,6 +81,12 @@ class LocalFileIndex:
                     file_count INTEGER NOT NULL,
                     cat_bytes_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS index_journal_state (
+                    drive TEXT PRIMARY KEY,
+                    journal_id TEXT NOT NULL,
+                    next_usn INTEGER NOT NULL,
+                    recorded_at TEXT NOT NULL
                 );
                 """
             )
@@ -148,6 +154,78 @@ class LocalFileIndex:
             "drives": drives,
             "is_admin": is_user_admin(),
             "total_entries": sum(int(d["file_count"]) + int(d["dir_count"]) for d in drives),
+        }
+
+    def save_journal_state(self, drive: str, journal_id: str, next_usn: int) -> None:
+        drv = drive.strip().rstrip("\\/").upper()
+        if os.name == "nt" and not drv.endswith(":"):
+            drv += ":"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO index_journal_state (drive, journal_id, next_usn, recorded_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (drv, str(journal_id), int(next_usn), _iso_now()),
+            )
+
+    def get_journal_state(self, drive: str) -> dict[str, Any] | None:
+        drv = drive.strip().rstrip("\\/").upper()
+        if os.name == "nt" and not drv.endswith(":"):
+            drv += ":"
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT drive, journal_id, next_usn, recorded_at FROM index_journal_state WHERE drive = ?",
+                (drv,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def check_index_freshness(self, drive: str) -> dict[str, Any]:
+        """Compare saved USN Journal cursor against live NTFS USN state (read-only)."""
+        from .ntfs_journal import query_usn_journal_info
+
+        drv = drive.strip().rstrip("\\/").upper()
+        if os.name == "nt" and not drv.endswith(":"):
+            drv += ":"
+        status = self.get_status(drv)
+        if not status["indexed"]:
+            return {"drive": drv, "freshness": "unindexed", "needs_rebuild": True, "reason": "尚未建立该盘索引"}
+        saved = self.get_journal_state(drv)
+        live = query_usn_journal_info(drv)
+        if not live.get("accessible"):
+            return {
+                "drive": drv,
+                "freshness": "no_admin_probe",
+                "needs_rebuild": False,
+                "reason": "当前为普通权限，无法直读 USN 游标（索引可用）",
+                "saved_journal": saved,
+            }
+        live_jid = str(live.get("usn_journal_id", ""))
+        live_usn = int(live.get("next_usn", 0) or 0)
+        if saved is None or saved["journal_id"] != live_jid:
+            return {
+                "drive": drv,
+                "freshness": "stale_journal_reset",
+                "needs_rebuild": True,
+                "reason": "USN 日志尚未记录或已重置，建议增量重建索引",
+                "live_journal_id": live_jid,
+                "live_next_usn": live_usn,
+            }
+        delta_usn = live_usn - int(saved["next_usn"])
+        if delta_usn <= 0:
+            return {
+                "drive": drv,
+                "freshness": "fresh",
+                "needs_rebuild": False,
+                "delta_usn": 0,
+                "reason": "索引与 NTFS 卷状态一致，无需重扫",
+            }
+        return {
+            "drive": drv,
+            "freshness": "stale",
+            "needs_rebuild": delta_usn > 0,
+            "delta_usn": delta_usn,
+            "reason": f"检测到 USN 推进 ({delta_usn})，建议更新索引",
         }
 
     def search_files(
@@ -263,7 +341,7 @@ def build_drive_index(
     index: LocalFileIndex,
     *,
     max_entries: int = 250_000,
-    time_budget_sec: float = 8.0,
+    time_budget_sec: float = 12.0,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -323,17 +401,18 @@ def build_drive_index(
 
     entries: list[tuple[str, str, str, int, int, float, str]] = []
     skip_sys = {"$recycle.bin", "system volume information", "$windows.~bt", "winsxs"}
+    low_priority_roots = {"windows", "program files", "program files (x86)", "programdata", "recovery", "perflogs"}
     deadline = time.monotonic() + max(0.5, float(time_budget_sec))
-    stack: list[tuple[str, int]] = [(root, 0)]
+    queue: deque[tuple[str, int]] = deque([(root, 0)])
     dir_stats_to_save: list[tuple[str, float, int, int, dict[str, int]]] = []
 
     if progress_cb:
-        progress_cb(10, 100, f"正在使用内置 Win32 引擎为 {drv} 建立本地文件索引...")
+        progress_cb(10, 100, f"正在使用内置 Win32 引擎为 {drv} 建立本地文件索引（优先用户目录）...")
 
-    while stack and len(entries) < max_entries and time.monotonic() < deadline:
+    while queue and len(entries) < max_entries and time.monotonic() < deadline:
         if cancel_event is not None and cancel_event.is_set():
             break
-        cur, depth = stack.pop()
+        cur, depth = queue.popleft()
         try:
             children = _iter_win32_entries(cur)
         except OSError:
@@ -342,6 +421,8 @@ def build_drive_index(
         cur_cat_totals: dict[str, int] = defaultdict(int)
         cur_file_cnt = 0
         cur_bytes = 0
+        sub_dirs_high: list[tuple[str, int]] = []
+        sub_dirs_low: list[tuple[str, int]] = []
         for name, is_dir, is_rep, size_b, mtime in children:
             if len(entries) >= max_entries:
                 break
@@ -349,11 +430,15 @@ def build_drive_index(
                 continue
             full = os.path.join(cur, name)
             if is_dir:
-                if name.lower() in skip_sys or _is_excluded(full):
+                nl = name.lower()
+                if nl in skip_sys or _is_excluded(full):
                     continue
                 entries.append((full, name, cur, 1, 0, float(mtime), "other_used"))
                 if depth < 8:
-                    stack.append((full, depth + 1))
+                    if depth == 0 and nl in low_priority_roots:
+                        sub_dirs_low.append((full, depth + 1))
+                    else:
+                        sub_dirs_high.append((full, depth + 1))
             else:
                 if _is_excluded(full):
                     continue
@@ -362,6 +447,17 @@ def build_drive_index(
                 cur_file_cnt += 1
                 cur_bytes += size_b
                 entries.append((full, name, cur, 0, int(size_b), float(mtime), cat))
+
+        if depth == 0 and (sub_dirs_high or sub_dirs_low):
+            # Prioritise Users and user data directories ahead of Windows/Program Files
+            sub_dirs_high.sort(key=lambda x: (0 if os.path.basename(x[0]).lower() == "users" else 1, x[0].lower()))
+            for sd in sub_dirs_high:
+                queue.append(sd)
+            for sd in sub_dirs_low:
+                queue.append(sd)
+        else:
+            for sd in sub_dirs_high:
+                queue.append(sd)
 
         if depth <= 2 and cur_bytes > 0:
             try:

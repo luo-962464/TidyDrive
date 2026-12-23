@@ -116,6 +116,33 @@ def default_project_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def is_running_from_archive_temp(path: str | Path | None = None) -> bool:
+    """Detect whether the app was launched directly inside a zip/rar viewer temp folder."""
+    raw = str(path or default_project_root()).lower().replace("/", "\\")
+    markers = ("\\rar$", "\\7zo", "\\wz", "\\inetcache\\", "\\appdata\\local\\temp\\temp")
+    if any(m in raw for m in markers):
+        return True
+    if ".zip\\" in raw:
+        return True
+    return False
+
+
+def default_data_dir(project_root: Path | None = None) -> Path:
+    """Return project-local data/ dir if writable, else fall back to %LOCALAPPDATA%\\TidyDrive\\data."""
+    base = (project_root or default_project_root()) / "data"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        probe = base / ".td_write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return base
+    except OSError:
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        fallback = (Path(local_app) / "TidyDrive" / "data") if local_app else (Path.home() / ".tidydrive" / "data")
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(base)
     for key, val in override.items():

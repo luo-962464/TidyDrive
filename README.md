@@ -83,3 +83,12 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONPATH = "<path-to-repo>\src"
 python -m unittest discover -s tests -v
 ```
+
+---
+
+## 🔐 Code Signing Policy
+
+- Official Windows release builds of **TidyDrive** are compiled reproducibly via GitHub Actions (`.github/workflows/release.yml`) directly from public source code.
+- Only repository maintainers can trigger signed release tags after review and passing tests.
+- Free open-source code signing is planned via [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+- Security issues and privacy guarantees are documented in [SECURITY.md](SECURITY.md).

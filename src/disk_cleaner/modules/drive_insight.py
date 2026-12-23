@@ -896,3 +896,124 @@ def get_space_timeline(
         "points": points,
         "diff": diff_summary,
     }
+
+
+def _classify_bloat_culprit(path_str: str) -> tuple[str, str]:
+    low = path_str.lower()
+    if "crashdump" in low or "minidump" in low or low.endswith(".dmp"):
+        return ("疑似软件或系统崩溃转储 (.dmp) 暴涨", "cleanup")
+    if "docker" in low or "vhdx" in low:
+        return ("Docker / WSL 虚拟磁盘镜像膨胀", "migrate")
+    if any(k in low for k in ("temp", "d3dscache", "dxcache", "glcache", "cache")):
+        return ("临时文件或渲染/编译缓存堆积", "cleanup")
+    if any(k in low for k in (".ollama", "huggingface", "uv", "pip", "npm")):
+        return ("AI 模型权重或开发包缓存增长", "migrate")
+    if any(k in low for k in ("wechat", "xwechat", "tencent", "jianying", "larkshell")):
+        return ("聊天媒体或剪辑工程目录增长", "migrate")
+    if "hiberfil.sys" in low or "pagefile.sys" in low:
+        return ("Windows 休眠或虚拟内存系统文件", "inspect")
+    return ("目录体积显著增长，建议下钻核验", "inspect")
+
+
+def diagnose_space_thief(
+    drive: str,
+    switchboard: Switchboard,
+    ledger: Ledger,
+    *,
+    compare_snapshot_id: int | None = None,
+    caller: str = "local",
+) -> dict[str, Any]:
+    """Identify what stole disk space compared to previous snapshots plus fast suspect checks."""
+    timeline = get_space_timeline(
+        drive,
+        switchboard,
+        ledger,
+        compare_snapshot_id=compare_snapshot_id,
+        caller=caller,
+    )
+    drv = timeline["drive"]
+    diff = timeline.get("diff") or {}
+    free_delta = int(diff.get("free_delta_bytes", 0) or 0)
+    used_delta = int(diff.get("used_delta_bytes", 0) or 0)
+
+    if free_delta <= -5 * 1024**3:
+        alert_level = "critical"
+        headline = f"{drv} 可用空间骤减 {round(abs(free_delta) / (1024**3), 2)} GB，已定位暴涨大户"
+    elif free_delta <= -1 * 1024**3:
+        alert_level = "warning"
+        headline = f"{drv} 可用空间减少 {round(abs(free_delta) / (1024**3), 2)} GB"
+    elif diff:
+        alert_level = "normal"
+        if free_delta > 0:
+            headline = f"{drv} 相比对比快照净释放了 {round(free_delta / (1024**3), 2)} GB"
+        else:
+            headline = f"{drv} 空间变化平稳（未见 1 GB 以上突减）"
+    else:
+        alert_level = "no_baseline"
+        headline = f"{drv} 暂无历史对比快照，已为您完成突发大户快速巡检"
+
+    culprits: list[dict[str, Any]] = []
+    for fd in diff.get("folder_deltas") or []:
+        delta_b = int(fd.get("delta_bytes", 0))
+        if delta_b <= 0:
+            continue
+        diag, action_hint = _classify_bloat_culprit(str(fd.get("path", "")))
+        culprits.append(
+            {
+                "path": fd["path"],
+                "name": fd["name"],
+                "old_bytes": int(fd.get("old_bytes", 0)),
+                "new_bytes": int(fd.get("new_bytes", 0)),
+                "delta_bytes": delta_b,
+                "delta_mb": round(delta_b / (1024 * 1024), 1),
+                "diagnosis": diag,
+                "action_hint": action_hint,
+                "source": "snapshot_diff",
+            }
+        )
+
+    # Fast suspect check (instant bounded check on common sudden-bloat locations on C:)
+    suspect_specs = [
+        ("CrashDumps 崩溃转储", os.path.expandvars(r"%LOCALAPPDATA%\CrashDumps")),
+        ("Windows Minidump", r"C:\Windows\Minidump"),
+        ("用户 Temp 临时目录", os.path.expandvars(r"%LOCALAPPDATA%\Temp")),
+        ("Docker WSL 镜像", os.path.expandvars(r"%LOCALAPPDATA%\Docker\wsl")),
+        ("Windows 更新下载缓存", r"C:\Windows\SoftwareDistribution\Download"),
+    ]
+    suspects: list[dict[str, Any]] = []
+    if drv == "C:":
+        for label, raw_p in suspect_specs:
+            p = Path(raw_p)
+            if not p.exists():
+                continue
+            try:
+                mt = measure_tree_bounded(p, max_depth=2, top_n=1, node_budget=2500, time_budget_sec=0.35)
+                sz = int(mt.get("total_bytes", 0))
+            except Exception:
+                sz = 0
+            if sz >= 50 * 1024 * 1024:
+                diag, action_hint = _classify_bloat_culprit(raw_p)
+                suspects.append(
+                    {
+                        "name": label,
+                        "path": raw_p,
+                        "size_bytes": sz,
+                        "size_mb": round(sz / (1024 * 1024), 1),
+                        "diagnosis": diag,
+                        "action_hint": action_hint,
+                    }
+                )
+        suspects.sort(key=lambda x: x["size_bytes"], reverse=True)
+
+    return {
+        "drive": drv,
+        "alert_level": alert_level,
+        "headline": headline,
+        "free_delta_bytes": free_delta,
+        "used_delta_bytes": used_delta,
+        "from_at": diff.get("from_at"),
+        "to_at": diff.get("to_at"),
+        "culprits": culprits[:12],
+        "suspects": suspects,
+        "snapshot_count": len(timeline.get("snapshots") or []),
+    }

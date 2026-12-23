@@ -930,7 +930,15 @@ def cleanup_migration_backup(migration_id: str, ledger: Ledger, *, dry_run: bool
 
 def apply_env_redirect(env_var: str, target_dir: str, ledger: Ledger) -> dict[str, Any]:
     """Set a user-level Windows environment variable safely and create target folder."""
-    allowed_vars = {"UV_CACHE_DIR", "PIP_CACHE_DIR", "HF_HOME", "OLLAMA_MODELS"}
+    allowed_vars = {
+        "UV_CACHE_DIR",
+        "PIP_CACHE_DIR",
+        "HF_HOME",
+        "OLLAMA_MODELS",
+        "NPM_CONFIG_CACHE",
+        "CARGO_HOME",
+        "GRADLE_USER_HOME",
+    }
     var_clean = env_var.strip().upper()
     if var_clean not in allowed_vars:
         raise ValueError(f"仅允许设置受支持的安全重定向环境变量: {', '.join(sorted(allowed_vars))}")
@@ -2004,4 +2012,241 @@ def repair_junction_link(
         "conflicts_resolved": len(conflicts),
         "new_files_merged": len(new_files),
         "detail": f"已重建软连接：{src} -> {dst}",
+    }
+
+
+_ANTIBLOAT_ENV_SPECS: list[dict[str, str]] = [
+    {"key": "uv", "env_var": "UV_CACHE_DIR", "label": "uv Python 包缓存", "example": r"{DATA_DRIVE}\DevCache\uv-cache", "note": "官方环境变量，拦截几十 GB Python 轮子缓存"},
+    {"key": "pip", "env_var": "PIP_CACHE_DIR", "label": "pip 安装缓存", "example": r"{DATA_DRIVE}\DevCache\pip-cache", "note": "官方环境变量，避免 C 盘 AppData 膨胀"},
+    {"key": "npm", "env_var": "NPM_CONFIG_CACHE", "label": "npm 前端依赖缓存", "example": r"{DATA_DRIVE}\DevCache\npm-cache", "note": "官方环境变量，前端开发装机必备"},
+    {"key": "huggingface", "env_var": "HF_HOME", "label": "HuggingFace 模型仓库", "example": r"{DATA_DRIVE}\AI_Models\huggingface", "note": "官方环境变量，防止大模型权重塞爆 C 盘"},
+    {"key": "ollama", "env_var": "OLLAMA_MODELS", "label": "Ollama 本地模型库", "example": r"{DATA_DRIVE}\AI_Models\ollama", "note": "官方环境变量，本地大模型动辄 10~50 GB"},
+    {"key": "cargo", "env_var": "CARGO_HOME", "label": "Rust Cargo 工具链与缓存", "example": r"{DATA_DRIVE}\DevCache\cargo", "note": "Rust 开发者装机防爆"},
+    {"key": "gradle", "env_var": "GRADLE_USER_HOME", "label": "Gradle 构建缓存", "example": r"{DATA_DRIVE}\DevCache\gradle", "note": "Android / Java 开发者装机防爆"},
+]
+
+_PREMOUNT_JUNCTION_SPECS: list[dict[str, str]] = [
+    {"id": "premount_wechat", "name": "微信默认文件 (WeChat Files)", "source": r"%USERPROFILE%\Documents\WeChat Files", "target_rel": r"TidyDrive_Data\WeChat Files", "hint": "聊天图片/视频/文档，装机预挂载后零迁移成本"},
+    {"id": "premount_xwechat", "name": "新版微信 (xwechat_files)", "source": r"%USERPROFILE%\Documents\xwechat_files", "target_rel": r"TidyDrive_Data\xwechat_files", "hint": "微信 4.x 数据目录"},
+    {"id": "premount_tencent", "name": "腾讯系 Roaming (微信/QQ)", "source": r"%APPDATA%\Tencent", "target_rel": r"TidyDrive_Data\Tencent", "hint": "微信/QQ 接收文件与配置"},
+    {"id": "premount_jianying", "name": "剪映工程与缓存 (JianyingPro)", "source": r"%LOCALAPPDATA%\JianyingPro", "target_rel": r"TidyDrive_Data\JianyingPro", "hint": "剪映草稿、解码代理与素材缓存"},
+    {"id": "premount_lark", "name": "飞书离线缓存 (LarkShell\\aha)", "source": r"%APPDATA%\LarkShell\aha", "target_rel": r"TidyDrive_Data\LarkShell_aha", "hint": "飞书图片与富文本离线缓存"},
+]
+
+
+def _resolve_best_target_drive(switchboard: Switchboard, target_drive: str | None = None) -> str:
+    best = (target_drive or switchboard.best_migration_drive() or "D:").strip().rstrip("\\/").upper()
+    if os.name == "nt" and not best.endswith(":"):
+        best += ":"
+    return best
+
+
+def get_antibloat_preset_plan(
+    switchboard: Switchboard,
+    *,
+    target_drive: str | None = None,
+    caller: str = "local",
+) -> dict[str, Any]:
+    """Build a New-PC / Fresh-OS anti-bloat preset plan (env redirects + safe pre-mount junctions)."""
+    switchboard.require_module("c_drive_migrator", caller=caller)
+    best_drive = _resolve_best_target_drive(switchboard, target_drive)
+
+    reg_vals: dict[str, str] = {}
+    if os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ) as key:
+                for spec in _ANTIBLOAT_ENV_SPECS:
+                    try:
+                        val, _ = winreg.QueryValueEx(key, spec["env_var"])
+                        reg_vals[spec["env_var"]] = str(val)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    env_items: list[dict[str, Any]] = []
+    for spec in _ANTIBLOAT_ENV_SPECS:
+        var_name = spec["env_var"]
+        cur = reg_vals.get(var_name) or os.environ.get(var_name, "")
+        rec = spec["example"].replace("{DATA_DRIVE}", best_drive)
+        env_items.append(
+            {
+                "key": spec["key"],
+                "env_var": var_name,
+                "label": spec["label"],
+                "current_value": cur,
+                "configured": bool(cur.strip()),
+                "recommended_target": rec,
+                "note": spec["note"],
+            }
+        )
+
+    premount_items: list[dict[str, Any]] = []
+    for spec in _PREMOUNT_JUNCTION_SPECS:
+        src = Path(os.path.expandvars(spec["source"]))
+        dst = Path(f"{best_drive}\\{spec['target_rel']}")
+        if is_reparse_point(src):
+            status = "already_linked"
+            linked_to = resolve_reparse_target(src) or ""
+        elif not src.exists():
+            status = "ready_to_premount"
+            linked_to = ""
+        else:
+            status = "needs_migration"
+            linked_to = ""
+        premount_items.append(
+            {
+                "id": spec["id"],
+                "name": spec["name"],
+                "source_path": str(src),
+                "target_path": str(dst),
+                "status": status,
+                "linked_to": linked_to,
+                "hint": spec["hint"],
+            }
+        )
+
+    return {
+        "target_drive": best_drive,
+        "env_redirects": env_items,
+        "premount_junctions": premount_items,
+        "summary": {
+            "unconfigured_env_count": sum(1 for e in env_items if not e["configured"]),
+            "ready_premount_count": sum(1 for p in premount_items if p["status"] == "ready_to_premount"),
+            "already_linked_count": sum(1 for p in premount_items if p["status"] == "already_linked"),
+        },
+    }
+
+
+def apply_antibloat_preset(
+    switchboard: Switchboard,
+    ledger: Ledger,
+    *,
+    target_drive: str | None = None,
+    env_vars: list[str] | None = None,
+    premount_ids: list[str] | None = None,
+    dry_run: bool = False,
+    caller: str = "local",
+) -> dict[str, Any]:
+    """One-click apply New-PC env redirects and pre-mount junctions for non-existent C: folders."""
+    switchboard.require_module("c_drive_migrator", caller=caller)
+    plan = get_antibloat_preset_plan(switchboard, target_drive=target_drive, caller=caller)
+    best_drive = plan["target_drive"]
+
+    wanted_envs = (
+        {v.strip().upper() for v in env_vars if str(v).strip()}
+        if env_vars is not None
+        else {e["env_var"] for e in plan["env_redirects"] if not e["configured"]}
+    )
+    wanted_premounts = (
+        {str(pid).strip() for pid in premount_ids if str(pid).strip()}
+        if premount_ids is not None
+        else set()
+    )
+
+    env_results: list[dict[str, Any]] = []
+    for e in plan["env_redirects"]:
+        if e["env_var"] not in wanted_envs:
+            continue
+        if dry_run:
+            env_results.append({"env_var": e["env_var"], "target_dir": e["recommended_target"], "status": "dry_run"})
+        else:
+            res = apply_env_redirect(e["env_var"], e["recommended_target"], ledger)
+            env_results.append(res)
+
+    premount_results: list[dict[str, Any]] = []
+    for p in plan["premount_junctions"]:
+        if p["id"] not in wanted_premounts:
+            continue
+        src = Path(p["source_path"])
+        dst = Path(p["target_path"])
+        if p["status"] == "already_linked":
+            premount_results.append({"id": p["id"], "source_path": str(src), "status": "already_linked"})
+            continue
+        if src.exists() or p["status"] != "ready_to_premount":
+            premount_results.append({
+                "id": p["id"],
+                "source_path": str(src),
+                "status": "skipped_existing_data",
+                "detail": "原目录已存在数据，请使用「无损搬家」安全迁移",
+            })
+            continue
+        if dry_run:
+            premount_results.append({"id": p["id"], "source_path": str(src), "target_path": str(dst), "status": "dry_run"})
+            continue
+        src.parent.mkdir(parents=True, exist_ok=True)
+        dst.mkdir(parents=True, exist_ok=True)
+        create_ntfs_junction(src, dst)
+        ledger.record_operation(
+            action="premount_junction",
+            target_path=str(src),
+            bytes_affected=0,
+            risk_level="L1",
+            status="ok",
+            detail=f"target={dst}",
+        )
+        premount_results.append({"id": p["id"], "source_path": str(src), "target_path": str(dst), "status": "premounted"})
+
+    return {
+        "target_drive": best_drive,
+        "dry_run": dry_run,
+        "env_results": env_results,
+        "premount_results": premount_results,
+        "applied_env_count": len(env_results),
+        "applied_premount_count": sum(1 for r in premount_results if r.get("status") == "premounted"),
+    }
+
+
+_HOT_COLD_SPECS: list[dict[str, str]] = [
+    {"id": "hc_steam", "category": "game", "name": "Steam 游戏库", "path": r"C:\Program Files (x86)\Steam\steamapps\common", "hint": "大型游戏可冷存到仓库盘，想玩时一键迁回高速盘"},
+    {"id": "hc_epic", "category": "game", "name": "Epic Games 游戏库", "path": r"C:\Program Files\Epic Games", "hint": "几十 GB 游戏资源无损冷热互换"},
+    {"id": "hc_ollama", "category": "ai_model", "name": "Ollama 本地模型", "path": r"%USERPROFILE%\.ollama\models", "hint": "本地 LLM 权重，推荐仓库盘冷存或设 OLLAMA_MODELS"},
+    {"id": "hc_hf", "category": "ai_model", "name": "HuggingFace 模型缓存", "path": r"%USERPROFILE%\.cache\huggingface\hub", "hint": "大模型下载缓存，支持无损冷热盘互换"},
+    {"id": "hc_comfyui", "category": "ai_model", "name": "ComfyUI 模型目录", "path": r"%USERPROFILE%\ComfyUI\models", "hint": "图像/视频生成模型权重"},
+]
+
+
+def get_hot_cold_presets(
+    switchboard: Switchboard,
+    ledger: Ledger,
+    *,
+    target_drive: str | None = None,
+    caller: str = "local",
+) -> dict[str, Any]:
+    """Inspect game libraries and AI model folders for lossless hot/cold drive swapping."""
+    switchboard.require_module("c_drive_migrator", caller=caller)
+    best_drive = _resolve_best_target_drive(switchboard, target_drive)
+    items: list[dict[str, Any]] = []
+    for spec in _HOT_COLD_SPECS:
+        src = Path(os.path.expandvars(spec["path"]))
+        exists = src.exists()
+        linked = is_reparse_point(src) if exists else False
+        linked_to = resolve_reparse_target(src) if linked else ""
+        size_bytes = 0
+        if exists and not linked:
+            size_bytes, _, _ = _measure_path_size_bounded(src, max_entries=1500, time_budget_sec=0.25)
+        state = "cold_linked" if linked else ("hot_local" if exists else "not_found")
+        recommended_target = str(Path(f"{best_drive}\\TidyDrive_ColdStore\\{src.name}"))
+        items.append(
+            {
+                "id": spec["id"],
+                "category": spec["category"],
+                "name": spec["name"],
+                "source_path": str(src),
+                "target_path": linked_to or recommended_target,
+                "state": state,
+                "linked": linked,
+                "exists": exists,
+                "size_bytes": size_bytes,
+                "size_mb": round(size_bytes / (1024 * 1024), 1),
+                "hint": spec["hint"],
+            }
+        )
+    return {
+        "best_cold_drive": best_drive,
+        "items": items,
+        "found_count": sum(1 for i in items if i["exists"]),
+        "linked_count": sum(1 for i in items if i["linked"]),
     }

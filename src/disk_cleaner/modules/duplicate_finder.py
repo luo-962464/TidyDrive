@@ -447,3 +447,149 @@ def execute_duplicate_cleanup(
         "blocked_count": blk_cnt,
         "results": results,
     }
+
+
+def _sha256_exact(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def merge_duplicates_hardlink(
+    groups: list[dict[str, Any]],
+    switchboard: Switchboard,
+    ledger: Ledger,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Zero-loss same-volume deduplication via NTFS hardlinks (keeps all paths readable)."""
+    import uuid
+
+    switchboard.require_module("duplicate_finder", caller="local")
+    results: list[dict[str, Any]] = []
+    saved_bytes = 0
+    merged_count = 0
+    skipped_count = 0
+
+    for g in (groups or []):
+        g_files = [f for f in (g.get("files") or []) if isinstance(f, dict) and f.get("path")]
+        if len(g_files) < 2:
+            continue
+
+        # Partition by same volume (hardlinks only work within one NTFS partition)
+        by_drive: dict[str, list[Path]] = defaultdict(list)
+        for f in g_files:
+            p = Path(os.path.expandvars(str(f["path"])))
+            if not p.exists() or not p.is_file() or is_reparse_point(p):
+                continue
+            if os.name == "nt" and not switchboard.is_drive_allowed(str(p)):
+                continue
+            if switchboard.is_path_excluded(str(p)):
+                continue
+            if is_migration_artifact_path(str(p)):
+                continue
+            drv = os.path.splitdrive(os.path.abspath(str(p)))[0].upper()
+            by_drive[drv].append(p)
+
+        for drv, paths in by_drive.items():
+            if len(paths) < 2:
+                continue
+            keeper = paths[0]
+            try:
+                k_stat = keeper.stat()
+                k_hash = _sha256_exact(keeper)
+            except OSError as exc:
+                skipped_count += len(paths) - 1
+                results.append({"path": str(keeper), "status": "skipped", "reason": f"无法读取基准文件: {exc}"})
+                continue
+
+            for dup in paths[1:]:
+                try:
+                    d_stat = dup.stat()
+                except OSError as exc:
+                    skipped_count += 1
+                    results.append({"path": str(dup), "status": "skipped", "reason": f"无法读取副本: {exc}"})
+                    continue
+
+                if d_stat.st_dev == k_stat.st_dev and d_stat.st_ino == k_stat.st_ino and d_stat.st_ino != 0:
+                    skipped_count += 1
+                    results.append({"path": str(dup), "status": "already_hardlinked", "reason": "已共享同一物理文件块"})
+                    continue
+
+                if d_stat.st_size != k_stat.st_size:
+                    skipped_count += 1
+                    results.append({"path": str(dup), "status": "skipped", "reason": "文件体积已变化，跳过"})
+                    continue
+
+                try:
+                    d_hash = _sha256_exact(dup)
+                except OSError as exc:
+                    skipped_count += 1
+                    results.append({"path": str(dup), "status": "skipped", "reason": f"哈希校验读取失败: {exc}"})
+                    continue
+
+                if d_hash != k_hash:
+                    skipped_count += 1
+                    results.append({"path": str(dup), "status": "blocked", "reason": "实时 SHA-256 不一致，已安全跳过"})
+                    continue
+
+                if dry_run:
+                    saved_bytes += int(d_stat.st_size)
+                    merged_count += 1
+                    results.append({
+                        "path": str(dup),
+                        "keeper": str(keeper),
+                        "drive": drv,
+                        "bytes_saved": int(d_stat.st_size),
+                        "status": "dry_run",
+                    })
+                    continue
+
+                tmp_link = dup.with_name(f".{dup.name}.td_hl_{uuid.uuid4().hex[:8]}")
+                try:
+                    os.link(str(keeper), str(tmp_link))
+                    t_stat = tmp_link.stat()
+                    if t_stat.st_ino != k_stat.st_ino or t_stat.st_dev != k_stat.st_dev:
+                        raise RuntimeError("硬链接 inode 校验不一致")
+                    os.replace(str(tmp_link), str(dup))
+                    saved_bytes += int(d_stat.st_size)
+                    merged_count += 1
+                    ledger.record_operation(
+                        action="hardlink_dedup",
+                        target_path=str(dup),
+                        bytes_affected=int(d_stat.st_size),
+                        risk_level="L2",
+                        status="ok",
+                        detail=f"keeper={keeper}",
+                    )
+                    results.append({
+                        "path": str(dup),
+                        "keeper": str(keeper),
+                        "drive": drv,
+                        "bytes_saved": int(d_stat.st_size),
+                        "status": "merged",
+                    })
+                except OSError as exc:
+                    if tmp_link.exists():
+                        try:
+                            tmp_link.unlink()
+                        except OSError:
+                            pass
+                    skipped_count += 1
+                    results.append({"path": str(dup), "status": "skipped", "reason": f"硬链接合并失败: {exc}"})
+
+    return {
+        "dry_run": dry_run,
+        "merged_count": merged_count,
+        "skipped_count": skipped_count,
+        "saved_bytes": saved_bytes,
+        "saved_mb": round(saved_bytes / (1024 * 1024), 2),
+        "results": results,
+    }

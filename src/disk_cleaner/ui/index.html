@@ -1064,9 +1064,12 @@
                   <select id="timelineCompareSelect" onchange="onTimelineBaselineChange()" style="padding:5px 10px;border-radius:10px;border:1px solid var(--hairline-strong);background:var(--bg-card-strong);color:var(--fg-primary);font-size:12.5px">
                     <option value="">自动对比上一帧快照</option>
                   </select>
+                  <button class="btn" id="btnExportReport" onclick="exportDiagnosticReport()" title="导出隐去用户名与隐私目录的 Markdown 体检单，方便发帖求助">📄 导出脱敏体检单</button>
+                  <button class="btn btn-primary" id="btnSpaceThief" onclick="runSpaceThiefDiagnosis()">🕵️ 谁偷走了空间</button>
                   <button class="btn" id="btnCaptureTimeline" onclick="captureTimelineSnapshot()">📸 立即拍一帧快照</button>
                 </div>
               </div>
+              <div id="spaceThiefBox" style="display:none;padding:10px 14px;border-radius:12px;background:var(--bg-subtle);border:1px solid var(--hairline-inner);margin-bottom:10px;font-size:12.5px"></div>
               <div id="timelineTrendBar" style="display:flex;align-items:flex-end;gap:8px;min-height:68px;padding:10px 12px;border-radius:12px;background:var(--bg-subtle);border:1px solid var(--hairline-inner);overflow-x:auto;margin-bottom:10px">
                 <span class="muted">正在读取历史快照时间轴...</span>
               </div>
@@ -1123,9 +1126,37 @@
               <button class="btn" onclick="openAiAssistant('ask')" data-i18n="btn_ask_ai">✨ 问 AI 建议</button>
               <button class="btn btn-primary" onclick="scanCaches()" data-i18n="btn_scan_junk">一键扫描垃圾</button>
               <button class="btn" id="btnScanOrphans" onclick="scanOrphans()" title="对照已装软件列表，找出卸载后留在 AppData 的疑似残留目录" data-i18n="btn_scan_orphans">查已卸载残留</button>
-              <button class="btn" onclick="executeSelectedCaches(true)" id="btnDryRun" disabled data-i18n="btn_dry_run">演练预览</button>
               <button class="btn btn-danger" onclick="executeSelectedCaches(false)" id="btnRecycle" disabled><span data-i18n="btn_recycle_prefix">移入回收站</span> (<span id="selectedSizeLabel">0 MB</span>)</button>
             </div>
+          </div>
+
+          <div class="card" id="eodCleanupCard" style="margin-bottom:14px;border:1px solid var(--hairline-inner)">
+            <div class="card-head" style="margin-bottom:8px">
+              <div>
+                <h2 class="section-title" style="margin:0 0 3px 0">🌙 今日收工一键清场（3 秒极速模式）</h2>
+                <div class="muted" id="eodCleanupSub">跳过全盘慢扫，直查编译/渲染代理缓存、7 天前过期安装包与回收站旧物，全部走回收站可恢复</div>
+              </div>
+              <div class="toolbar" style="gap:8px">
+                <button class="btn" id="btnEodScan" onclick="scanEndOfDay()">⚡ 3 秒收工体检</button>
+                <button class="btn btn-danger" id="btnEodExecute" onclick="executeEndOfDay()" style="display:none">🧹 一键清场 (<span id="eodSizeLabel">0 MB</span>)</button>
+              </div>
+            </div>
+            <div id="eodResultBox" style="display:none;font-size:12.5px"></div>
+          </div>
+
+          <div class="card" id="smartArchiveCard" style="margin-bottom:14px;border:1px solid var(--hairline-inner)">
+            <div class="card-head" style="margin-bottom:8px">
+              <div>
+                <h2 class="section-title" style="margin:0 0 3px 0">📂 下载区 / 桌面智能归档整理</h2>
+                <div class="muted">按文档资料、安装包、压缩包、图片视频、代码与数据自动分类归档，遇同名文件自动改名不覆盖</div>
+              </div>
+              <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+                <input type="text" id="archiveDirInput" placeholder="留空默认整理「下载」目录" style="width:200px" />
+                <button class="btn" id="btnArchivePreview" onclick="previewSmartArchive()">👀 预览归档方案</button>
+                <button class="btn btn-primary" id="btnArchiveApply" onclick="executeSmartArchive()" style="display:none">✨ 开始归档</button>
+              </div>
+            </div>
+            <div id="archiveResultBox" style="display:none;font-size:12.5px"></div>
           </div>
 
           <div class="kpi-grid" id="cleanupKpiGrid">
@@ -1242,7 +1273,7 @@
             <div class="card" id="builtinSearchCard">
               <div class="card-head" style="margin-bottom:10px">
                 <div>
-                  <h2 class="section-title">⚡ 内置全盘极速搜索（免装 Everything）</h2>
+                  <h2 class="section-title">⚡ 内置全盘搜索</h2>
                   <div class="muted" id="builtinIndexStatusText">使用软件自带本地全盘索引 / $MFT 内核直读搜文件与体积，无需下载第三方工具</div>
                 </div>
                 <div class="toolbar" style="gap:6px">
@@ -1296,15 +1327,15 @@
               </div>
               <div class="apple-progress-box" id="treeProgressBox"></div>
               <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:16px;">
-                <div class="card-inset" style="margin-bottom:0;box-shadow:none">
-                  <table>
-                    <thead><tr><th>最占空间文件夹</th><th>占用大小</th><th>操作</th></tr></thead>
+                <div class="card-inset" style="margin-bottom:0;box-shadow:none;overflow-x:auto">
+                  <table style="table-layout:fixed;width:100%">
+                    <thead><tr><th>最占空间文件夹</th><th style="width:92px">占用大小</th><th style="width:110px">操作</th></tr></thead>
                     <tbody id="topDirsBody"><tr><td colspan="3" class="muted">点击「扫描目录」查看排行</td></tr></tbody>
                   </table>
                 </div>
-                <div class="card-inset" style="margin-bottom:0;box-shadow:none">
-                  <table>
-                    <thead><tr><th>超大文件 <span id="largeFilesEngineBadge" class="pill"></span></th><th>大小</th><th style="width:90px">识别</th></tr></thead>
+                <div class="card-inset" style="margin-bottom:0;box-shadow:none;overflow-x:auto">
+                  <table style="table-layout:fixed;width:100%">
+                    <thead><tr><th>超大文件 <span id="largeFilesEngineBadge" class="pill"></span></th><th style="width:92px">大小</th><th style="width:82px">识别</th></tr></thead>
                     <tbody id="largeFilesBody"><tr><td colspan="3" class="muted">点击「扫描目录」查看大文件</td></tr></tbody>
                   </table>
                 </div>
@@ -1315,30 +1346,33 @@
           <!-- Sub-panel 3: Cross-drive Duplicate Large File Cleanup with Pagination -->
           <div class="mig-subpanel" id="expSubPanel-dups">
             <div class="card">
-              <div class="card-head" style="align-items:flex-start;gap:12px">
+              <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px">
                 <div>
-                  <h2 class="section-title">跨盘大文件去重与对比清理</h2>
+                  <h2 class="section-title" style="margin:0 0 3px 0">跨盘大文件去重与对比清理</h2>
                   <div class="muted" id="dupSummary">设置「基准保留盘」后，基准盘内的文件会被锁定保护，只清理另一侧多余副本（支持翻页，自动跳过硬链接防误删）</div>
                 </div>
-                <div class="toolbar" style="flex-wrap:wrap;gap:6px;justify-content:flex-end">
-                  <div class="toolbar" style="gap:4px">
-                    <input type="text" id="dupTargetInput" value="C:\Users" style="width:165px" placeholder="待检查目录 (逗号分隔)" title="待查重扫描目录，多个可用逗号分隔" />
-                    <button type="button" class="btn" style="padding:5px 9px;font-size:12px" onclick="browseDupFolder('dupTargetInput')" title="浏览选择待检查文件夹">选目录</button>
+                <div class="toolbar" style="flex-wrap:wrap;gap:8px;align-items:center">
+                  <div class="toolbar" style="gap:4px;flex:1;min-width:210px">
+                    <input type="text" id="dupTargetInput" value="C:\Users" style="flex:1;min-width:130px" placeholder="待检查目录 (逗号分隔)" title="待查重扫描目录，多个可用逗号分隔" />
+                    <button type="button" class="btn" style="padding:5px 9px;font-size:12px;white-space:nowrap" onclick="browseDupFolder('dupTargetInput')" title="浏览选择待检查文件夹">选目录</button>
                   </div>
-                  <div class="toolbar" style="gap:4px">
-                    <input type="text" id="dupRefInput" value="" style="width:130px" placeholder="保留基准盘 (可空)" title="锁定的基准盘/保留目录，可留空或按实际盘符填写" />
-                    <button type="button" class="btn" style="padding:5px 9px;font-size:12px" onclick="browseDupFolder('dupRefInput')" title="浏览选择基准保留目录">选基准</button>
+                  <div class="toolbar" style="gap:4px;flex:0.8;min-width:180px">
+                    <input type="text" id="dupRefInput" value="" style="flex:1;min-width:110px" placeholder="保留基准盘 (可空)" title="锁定的基准盘/保留目录，可留空或按实际盘符填写" />
+                    <button type="button" class="btn" style="padding:5px 9px;font-size:12px;white-space:nowrap" onclick="browseDupFolder('dupRefInput')" title="浏览选择基准保留目录">选基准</button>
                   </div>
-                  <input type="number" id="dupMinMbInput" value="20" min="1" style="width:68px" title="最小体积 (MB)" />
-                  <button type="button" class="btn btn-primary" onclick="scanDuplicates()">查找重复文件</button>
+                  <input type="number" id="dupMinMbInput" value="20" min="1" style="width:72px" title="最小体积 (MB)" />
+                  <button type="button" class="btn btn-primary" style="white-space:nowrap" onclick="scanDuplicates()">查找重复文件</button>
+                </div>
+                <div class="toolbar" style="flex-wrap:wrap;gap:8px">
                   <button type="button" class="btn" onclick="selectDuplicateExtras()" id="btnSelectDupExtras" disabled>一键勾选多余副本（保留 1 份）</button>
+                  <button type="button" class="btn btn-ok" onclick="mergeDuplicatesHardlink()" id="btnHardlinkDupBatch" title="同 NTFS 分区重复文件合并为硬链接：所有路径仍可读，物理只占 1 份空间">🔗 同盘硬链接合体（零损）</button>
                   <button type="button" class="btn btn-danger" onclick="recycleSelectedDuplicates()" id="btnRecycleDupBatch" disabled>批量移入回收站 (<span id="dupSelectedCount">0</span>)</button>
                 </div>
               </div>
               <div class="apple-progress-box" id="dupProgressBox"></div>
-              <div class="card-inset" style="margin-bottom:10px;box-shadow:none">
-                <table>
-                  <thead><tr><th style="width:140px">单份 / 可省</th><th>副本列表（基准盘锁定保护 · 支持跨页勾选）</th></tr></thead>
+              <div class="card-inset" style="margin-bottom:10px;box-shadow:none;overflow-x:auto">
+                <table style="table-layout:fixed;width:100%;min-width:560px">
+                  <thead><tr><th style="width:130px">单份 / 可省</th><th>副本列表（基准盘锁定保护 · 支持跨页勾选）</th></tr></thead>
                   <tbody id="dupBody"><tr><td colspan="2" class="muted">点击「查找重复文件」开始三段式 SHA-256 指纹比对。</td></tr></tbody>
                 </table>
               </div>
@@ -1509,10 +1543,15 @@
             <div class="card">
               <div class="card-head" style="margin-bottom:10px">
                 <div>
-                  <h2 class="section-title">开发 / AI 工具环境变量改存（推荐，无需软连接）</h2>
-                  <div class="muted">直接修改系统环境变量，让 HuggingFace、uv、pip、npm 等以后新下载的模型与依赖天然落到数据盘，彻底避免软件更新覆盖软连接</div>
+                  <h2 class="section-title">🚀 新机开箱 / 重装系统防爆预设（环境变量改存 + 预挂载）</h2>
+                  <div class="muted">在模型、依赖和聊天记录堆积前，一键将 HuggingFace、uv、pip、npm、Ollama、Cargo、Gradle 改存数据盘，并为尚未安装的微信/剪映/飞书预挂载软连接</div>
+                </div>
+                <div class="toolbar" style="gap:8px">
+                  <button class="btn" id="btnLoadAntibloat" onclick="loadAntibloatPreset()">🛡️ 检查装机防爆状态</button>
+                  <button class="btn btn-ok" id="btnApplyAntibloat" onclick="applyAntibloatPresetAll()" style="display:none">⚡ 一键应用防爆预设</button>
                 </div>
               </div>
+              <div id="antibloatPresetBox" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:12px;background:var(--bg-subtle);border:1px solid var(--hairline-inner);font-size:12.5px"></div>
               <div class="kpi-grid" id="envRedirectGrid" style="margin-bottom:0"></div>
             </div>
           </div>
@@ -1703,7 +1742,7 @@
               <div style="font-weight:650;margin-bottom:8px">⚡ 纯内置零依赖扫盘架构（开箱即用）</div>
               <div class="inset-row" style="padding:11px 14px;border:1px solid var(--hairline-inner);border-radius:12px;background:var(--bg-subtle);margin-bottom:14px">
                 <div>
-                  <div><b>✅ 免装第三方软件 · 自研双核本地引擎已接管</b></div>
+                  <div><b>✅ 自研双核本地引擎已接管</b></div>
                   <div class="muted" style="font-size:12px;margin-top:2px">已完全内置 Win32 多线程枚举、管理员模式 NTFS <code>$MFT</code> 内核直读、以及本地 SQLite 全盘极速索引；无需额外安装或配置任何第三方工具。</div>
                 </div>
                 <span class="pill ok" id="builtinEngineSummaryPill">内置高速运行中</span>
@@ -1882,7 +1921,7 @@
                 <div class="muted" style="font-size:12px;line-height:1.65;margin-top:8px">
                   • <b>触发原因</b>：绿包以 Python 脚本形式运行且暂无商业代码签名证书。当软件按你点击的清单将 <code>C:\Users</code> / <code>AppData</code> 里的缓存移入回收站、或修改用户环境变量与目录联接时，360 主动防御会把它识别为“未知程序修改用户目录”而弹出询问。<br>
                   • <b>我们已经做的减噪</b>：已通过「创建无黑框快捷方式」改用微软库签名 <code>pythonw.exe</code> 直启、并改为进程内 Win32 API 直接建立 NTFS Junction（减少拉起 <code>cmd.exe</code> 触发误报）。<br>
-                  • <b>操作建议</b>：仅在你自己刚刚在界面预览确认、亲自点下「移入回收站 / 无损搬家」的瞬间弹出的提示，点选「允许本次操作」即可；若对目录不放心，可先点「演练预览」或「✨ AI 识别」核对后再放行。
+                  • <b>操作建议</b>：仅在你自己刚刚在界面预览确认、亲自点下「移入回收站 / 无损搬家」的瞬间弹出的提示，点选「允许本次操作」即可；若对目录不放心，可先点「✨ AI 识别」核对后再放行。
                 </div>
               </details>
             </div>
@@ -1892,10 +1931,12 @@
                 <h2 class="section-title">本地操作账本记录（可查删了什么、何时操作）</h2>
                 <button class="btn" onclick="loadHistory()">刷新</button>
               </div>
-              <table>
-                <thead><tr><th>时间</th><th>操作</th><th>路径</th><th>体积</th><th>结果</th><th>备注</th></tr></thead>
-                <tbody id="opHistoryBody"><tr><td colspan="6" class="muted">暂无记录</td></tr></tbody>
-              </table>
+              <div style="overflow-x:auto">
+                <table style="table-layout:fixed;width:100%;min-width:640px">
+                  <thead><tr><th style="width:142px">时间</th><th style="width:120px">操作</th><th>路径</th><th style="width:82px">体积</th><th style="width:66px">结果</th><th style="width:140px">备注</th></tr></thead>
+                  <tbody id="opHistoryBody"><tr><td colspan="6" class="muted">暂无记录</td></tr></tbody>
+                </table>
+              </div>
             </div>
           </div>
         </div>
@@ -3287,6 +3328,59 @@
       if (triggerScan && tabName === "cleanup") scanCaches();
     }
 
+    let _bgBreakdownCtrl = null;
+
+    function fmtSnapshotTime(isoStr) {
+      if (!isoStr) return "";
+      const m = String(isoStr).match(/T(\d{2}:\d{2})/);
+      return m ? m[1] : String(isoStr).slice(0, 16);
+    }
+
+    function _triggerSilentBreakdownRefresh(targetDrive) {
+      if (_bgBreakdownCtrl) {
+        try { _bgBreakdownCtrl.abort(); } catch (_) {}
+      }
+      const ctrl = new AbortController();
+      _bgBreakdownCtrl = ctrl;
+      callApi(
+        `/api/storage-breakdown?drive=${encodeURIComponent(targetDrive)}&refresh=1`,
+        "GET",
+        undefined,
+        "get_storage_breakdown",
+        { drive: targetDrive },
+        ctrl.signal
+      ).then((freshData) => {
+        if (ctrl.signal.aborted || !freshData) return;
+        if (activeBreakdownDrive === targetDrive) {
+          applyBreakdownData(freshData, { silent: true });
+        }
+      }).catch(() => {});
+    }
+
+    async function bootstrapApp() {
+      if (isMcpIframe) {
+        return refreshAll();
+      }
+      try {
+        const boot = await callApi(`/api/bootstrap?drive=${encodeURIComponent(activeBreakdownDrive)}`, "GET");
+        if (boot && boot.overview && boot.settings) {
+          currentSettings = boot.settings;
+          renderOverview(boot.overview);
+          renderSettings(boot.settings);
+          if (boot.breakdown) {
+            applyBreakdownData(boot.breakdown);
+            if (boot.breakdown.from_snapshot) {
+              _triggerSilentBreakdownRefresh(activeBreakdownDrive);
+            }
+            return;
+          }
+          await loadBreakdown(activeBreakdownDrive);
+          return;
+        }
+      } catch (_) {}
+      return refreshAll();
+    }
+
     async function refreshAll() {
       await Promise.all([refreshOverview(), loadBreakdown(activeBreakdownDrive)]);
     }
@@ -3376,7 +3470,7 @@
       const activeAi = profs.find(p => p.id === ai.active_profile_id) || profs[0];
       const mcpOn = !!st.mcp?.enabled;
 
-      const engBadge = nativeOn ? "免装开箱即用" : "基础兜底模式";
+      const engBadge = nativeOn ? "开箱即用" : "基础兜底模式";
       const engCls = nativeOn ? "ok" : "warn";
       const engDesc = nativeOn
         ? "当前 100% 由软件自带 Win32 FindFirstFileExW 多线程引擎、NTFS $MFT 内核直读与本地 SQLite 全盘索引工作，无需安装任何第三方软件或后台服务。"
@@ -3457,6 +3551,24 @@
 
     function renderOverview(ov) {
       currentOverviewData = ov;
+      const _allDrvs = ov.drives || [];
+      let _singleNotice = document.getElementById("singleDriveNotice");
+      if (_allDrvs.length <= 1) {
+        if (!_singleNotice) {
+          const migPanel = document.getElementById("tab-migrate");
+          if (migPanel) {
+            _singleNotice = document.createElement("div");
+            _singleNotice.id = "singleDriveNotice";
+            _singleNotice.className = "card";
+            _singleNotice.style.cssText = "margin-bottom:12px;border-color:var(--amber);background:var(--amber-soft);font-size:13px";
+            _singleNotice.textContent = "💡 当前电脑仅检测到单盘（C:），暂无法执行跨盘无损搬家；您仍可使用「智能瘦身」「下载区智能归档」和「同盘硬链接去重」释放空间。";
+            migPanel.insertBefore(_singleNotice, migPanel.firstChild);
+          }
+        }
+        if (_singleNotice) _singleNotice.style.display = "block";
+      } else if (_singleNotice) {
+        _singleNotice.style.display = "none";
+      }
       currentBestDataDrive = ov.best_data_drive || currentSettings?._paths?.best_data_drive || "D:";
       const nativeOn = ov.engines?.win32_native?.enabled !== false;
       const pEng = document.getElementById("pillEngine");
@@ -3614,7 +3726,7 @@
           "bdProgressBox",
           `正在测算 ${activeBreakdownDrive} 储存空间构成...`,
           ({ jobId, signal }) => callApi(
-            `/api/storage-breakdown?drive=${encodeURIComponent(activeBreakdownDrive)}&refresh=${forceRefresh ? "1" : "0"}&job_id=${encodeURIComponent(jobId)}`,
+            `/api/storage-breakdown?drive=${encodeURIComponent(activeBreakdownDrive)}&refresh=${forceRefresh ? "1" : "0"}&allow_snapshot=${forceRefresh ? "0" : "1"}&job_id=${encodeURIComponent(jobId)}`,
             "GET",
             undefined,
             "get_storage_breakdown",
@@ -3624,46 +3736,67 @@
         );
         if (stale || !data) return;
 
-        const v = data.volume;
-        currentBreakdownData = data;
+        applyBreakdownData(data);
+        if (data.from_snapshot && !forceRefresh) {
+          _triggerSilentBreakdownRefresh(activeBreakdownDrive);
+        }
+      } catch (e) {
+        if (e?.name !== "AbortError") showToast(e.message, true);
+      }
+    }
+
+    function applyBreakdownData(data, opts = {}) {
+      const v = data.volume;
+      currentBreakdownData = data;
+      if (!opts.silent) {
         currentBdDrillPath = null;
         currentBdDrillStack = [];
         currentBdViewMode = "folders";
         currentBdCategory = null;
         document.querySelectorAll("#bdViewModeSegs .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.mode === "folders"));
+      }
 
-        const speedNote = data.cached ? " · 秒开缓存" : (data.elapsed_ms !== undefined ? ` · ${data.elapsed_ms}ms` : "");
-        const engineTag = data.engine_mode === "ntfs_mft_direct" ? " · 🔥 内置 $MFT 直读" : (data.engine_mode === "everything_plus_win32" ? " · 内置 + Everything" : "");
-        document.getElementById("bdDriveTitle").textContent = `${v.drive} ${v.drive === "C:" ? "系统盘" : (v.label || "本地盘")} 储存分布`;
-        document.getElementById("bdUsageSub").textContent = `已使用 ${fmtBytes(v.used_bytes)}（${v.used_pct}%） · 剩余可用 ${v.free_gb} GB / 共 ${v.total_gb} GB${speedNote}${engineTag}`;
+      let speedNote = "";
+      if (data.from_snapshot) {
+        const snapT = fmtSnapshotTime(data.snapshot_at);
+        speedNote = ` · ⚡ 快照秒开${snapT ? " (" + snapT + ")" : ""} · 后台校对中...`;
+      } else if (data.cached) {
+        speedNote = " · ⚡ 预热秒开";
+      } else if (data.elapsed_ms !== undefined) {
+        speedNote = ` · ${data.elapsed_ms}ms`;
+      }
+      const engineTag = data.engine_mode === "ntfs_mft_direct" ? " · 🔥 内置 $MFT 直读" : (data.engine_mode === "everything_plus_win32" ? " · 内置 + Everything" : "");
+      document.getElementById("bdDriveTitle").textContent = `${v.drive} ${v.drive === "C:" ? "系统盘" : (v.label || "本地盘")} 储存分布`;
+      document.getElementById("bdUsageSub").textContent = `已使用 ${fmtBytes(v.used_bytes)}（${v.used_pct}%） · 剩余可用 ${v.free_gb} GB / 共 ${v.total_gb} GB${speedNote}${engineTag}`;
 
-        renderBreakdownBarAndLegend();
+      renderBreakdownBarAndLegend();
+      if (!opts.silent || !currentBdDrillPath) {
         renderOverviewDrilldown();
+      }
 
-        document.getElementById("bdRecommendText").textContent = v.drive === "C:"
-          ? (data.reclaimable_bytes > 0
-            ? `${v.drive} 检测到约 ${fmtBytes(data.reclaimable_bytes)} 可安全清理的系统/软件缓存，可点右侧「立即去清理」。`
-            : `${v.drive} 未命中大量已知垃圾缓存，可在下方查看大户文件夹或去无损搬家。`)
-          : `点击上方彩色分类条或下方任意文件夹，可直接层层点进去看 ${v.drive} 里面哪些文件占大头。`;
+      document.getElementById("bdRecommendText").textContent = v.drive === "C:"
+        ? (data.reclaimable_bytes > 0
+          ? `${v.drive} 检测到约 ${fmtBytes(data.reclaimable_bytes)} 可安全清理的系统/软件缓存，可点右侧「立即去清理」。`
+          : `${v.drive} 未命中大量已知垃圾缓存，可在下方查看大户文件夹或去无损搬家。`)
+        : `点击上方彩色分类条或下方任意文件夹，可直接层层点进去看 ${v.drive} 里面哪些文件占大头。`;
 
-        const usn = data.usn_journal || {};
-        const usnText = document.getElementById("usnStatusText");
-        const usnBadge = document.getElementById("usnBadge");
-        const admBtn = document.getElementById("btnRelaunchAdmin");
-        if (usn.accessible) {
-          usnText.textContent = `${usn.drive} 内核卷直读与 $MFT 全盘索引已激活 (${usn.usn_journal_id})，享受零截断极速分析！`;
-          usnBadge.textContent = "🔥 $MFT 内核直读已激活";
-          usnBadge.className = "pill ok";
-          if (admBtn) admBtn.style.display = "none";
-        } else {
-          usnText.textContent = usn.reason || "当前以普通权限安全运行，使用内置 Win32 多线程 + 本地索引。";
-          usnBadge.textContent = "普通安全权限";
-          usnBadge.className = "pill";
-          if (admBtn) admBtn.style.display = "inline-flex";
-        }
+      const usn = data.usn_journal || {};
+      const usnText = document.getElementById("usnStatusText");
+      const usnBadge = document.getElementById("usnBadge");
+      const admBtn = document.getElementById("btnRelaunchAdmin");
+      if (usn.accessible) {
+        usnText.textContent = `${usn.drive} 内核卷直读与 $MFT 全盘索引已激活 (${usn.usn_journal_id})，享受零截断极速分析！`;
+        usnBadge.textContent = "🔥 $MFT 内核直读已激活";
+        usnBadge.className = "pill ok";
+        if (admBtn) admBtn.style.display = "none";
+      } else {
+        usnText.textContent = usn.reason || "当前以普通权限安全运行，使用内置 Win32 多线程 + 本地索引。";
+        usnBadge.textContent = "普通安全权限";
+        usnBadge.className = "pill";
+        if (admBtn) admBtn.style.display = "inline-flex";
+      }
+      if (!opts.silent) {
         loadTimeline(activeBreakdownDrive);
-      } catch (e) {
-        if (e?.name !== "AbortError") showToast(e.message, true);
       }
     }
 
@@ -4167,7 +4300,8 @@
       const selected = getSelectedCacheItems();
       const total = selected.reduce((acc, it) => acc + Number(it.size_bytes || 0), 0);
       document.getElementById("selectedSizeLabel").textContent = fmtBytes(total);
-      document.getElementById("btnDryRun").disabled = selected.length === 0;
+      const dryBtn = document.getElementById("btnDryRun");
+      if (dryBtn) dryBtn.disabled = selected.length === 0;
       document.getElementById("btnRecycle").disabled = selected.length === 0;
     }
 
@@ -4406,6 +4540,10 @@
           <div class="muted" style="margin-top:6px">
             共有 ${skippedAll.length + blockedReasons.length} 处项目被保护、跳过或策略拦截（含文件占用、L3/排除名单或回收站策略限制）：
             <div class="mono" style="margin-top:4px;max-height:95px;overflow:auto">${[...blockedReasons, ...skippedAll.map(s => `${s.path} (${s.reason})`)].slice(0, 10).map(t => esc(t)).join("<br>")}</div>
+            <div style="margin-top:8px;padding:7px 10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--hairline-inner);font-size:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+              <span>💡 排查建议：关闭占用软件（浏览器/编辑器）后重试；若提示「超过回收站上限」，可右键桌面「回收站 → 属性」调大最大空间；若提示无权限，可切管理员模式。</span>
+              ${!dryRun ? `<button class="btn" style="padding:3px 9px;font-size:11.5px" onclick="relaunchAsAdmin()">以管理员重启</button>` : ""}
+            </div>
           </div>
         ` : ""}
       `;
@@ -4449,8 +4587,16 @@
           const count = (res.results || []).reduce((a, r) => a + (r.moved_count || 0), 0);
           showToast(`演练完成：若正式执行，将安全移走 ${count} 个顶层项目`);
         } else {
-          _sessionFreedBytes += Number(res.total_freed_bytes || 0);
-          showToast(`清理完成，已腾出 ${fmtBytes(res.total_freed_bytes || 0)}`);
+          const freedB = Number(res.total_freed_bytes || 0);
+          const hasSkip = Boolean(res.has_partial) || (res.results || []).some(r => (r.skipped || []).length > 0 || r.blocked_unrecoverable);
+          _sessionFreedBytes += freedB;
+          if (freedB <= 0 && hasSkip) {
+            showToast("未能移入回收站，请查看上方报告中的具体原因（占用 / 超回收站上限 / 权限）", true);
+          } else if (hasSkip) {
+            showToast(`已移入回收站 ${fmtBytes(freedB)}（部分项被跳过/拦截，详见报告）`);
+          } else {
+            showToast(`清理完成，已移入回收站 ${fmtBytes(freedB)}`);
+          }
           await Promise.all([refreshAll(), scanCaches()]);
         }
       } catch (e) {
@@ -5658,12 +5804,12 @@
 
         document.getElementById("opHistoryBody").innerHTML = (data.operations || []).map(o => `
           <tr>
-            <td class="muted nums">${esc(o.created_at)}</td>
-            <td>${esc(o.action)}</td>
-            <td class="mono">${esc(o.target_path)}</td>
-            <td class="nums">${fmtBytes(o.bytes_affected)}</td>
-            <td>${esc(o.status)}</td>
-            <td class="muted">${esc(o.detail)}</td>
+            <td class="muted nums" style="white-space:nowrap;font-size:12px">${esc(String(o.created_at || "").replace("T", " ").slice(0, 19))}</td>
+            <td style="word-break:break-word;font-size:12px">${esc(o.action)}</td>
+            <td class="mono" style="word-break:break-all;font-size:11.5px">${esc(o.target_path)}</td>
+            <td class="nums" style="white-space:nowrap;font-size:12px">${fmtBytes(o.bytes_affected)}</td>
+            <td style="white-space:nowrap;font-size:12px">${esc(o.status)}</td>
+            <td class="muted" style="word-break:break-word;font-size:11.5px">${esc(o.detail)}</td>
           </tr>
         `).join("") || '<tr><td colspan="6" class="muted">暂无记录</td></tr>';
       } catch (e) {
@@ -6513,7 +6659,7 @@
         if (!drives.length) {
           txt.textContent = st.is_admin
             ? "🔥 当前为管理员模式：首次搜索或点「更新全盘索引」将使用内置 $MFT 极速直读全盘。"
-            : "当前尚未建立本地全盘搜索索引；首次搜索会自动建库，或点右侧「🔄 建立 / 更新全盘索引」（免装 Everything）。";
+            : "当前尚未建立本地全盘搜索索引；首次搜索会自动建库，或点右侧「🔄 建立 / 更新全盘索引」。";
         } else {
           const summary = drives.map(d => `${d.drive} ${(Number(d.file_count || 0) + Number(d.dir_count || 0)).toLocaleString()}项(${d.source === "ntfs_mft" ? "$MFT" : "Win32"})`).join(" · ");
           txt.textContent = `已建立内置本地全盘索引：${summary}（输入关键词秒出结果，免外置工具）`;
@@ -6535,9 +6681,7 @@
         if (stale || !res) return;
         showToast(`${res.drive} 内置索引更新完成（共 ${Number(res.file_count || 0) + Number(res.dir_count || 0)} 项，用时 ${res.elapsed_ms}ms）`);
         loadBuiltinIndexStatus();
-        if (document.getElementById("builtinSearchInput")?.value.trim() || document.getElementById("builtinSearchExt")?.value) {
-          runBuiltinSearch();
-        }
+        runBuiltinSearch();
       } catch (e) {
         if (e?.name !== "AbortError") showToast(e.message, true);
       } finally {
@@ -6602,7 +6746,7 @@
     async function relaunchAsAdminMft() {
       const ok = await showAppleConfirm({
         title: "以管理员身份重启开启内置 $MFT 极速直读？",
-        message: "开启后将直接使用本软件自研的 NTFS $MFT 内核读取引擎（与 WizTree / Everything 同款原理，无需下载外置软件），几秒内零截断算清百万文件分布。\n\n请在随后弹出的 Windows UAC 提示窗中点「是」。",
+        message: "开启后将直接使用本软件自研的 NTFS $MFT 内核读取引擎（直接解析 NTFS 文件表，几秒内零截断算清百万文件分布）。\n\n请在随后弹出的 Windows UAC 提示窗中点「是」。",
         confirmText: "提权重启",
       });
       if (!ok) return;
@@ -6658,7 +6802,244 @@
     if (!isMcpIframe && window.location.protocol.startsWith("http")) {
       dcPingTimer = setInterval(() => { fetch("/api/ping").catch(() => {}); }, 2000);
     }
-      refreshAll().then(() => {
+    async function mergeDuplicatesHardlink() {
+      const ok = await showAppleConfirm({
+        title: "同盘重复文件硬链接合体（零损省空间）？",
+        message: "仅对位于同一 NTFS 分区且实时 SHA-256 完全一致的重复文件执行硬链接合并。合并后所有原路径照常可读，物理磁盘只占 1 份空间（跨盘文件自动跳过）。",
+        confirmText: "开始硬链接合体",
+      });
+      if (!ok) return;
+      try {
+        const res = await callApi("/api/duplicates/hardlink", "POST", { dry_run: false });
+        if (res.merged_count > 0) {
+          showToast(`✅ 已零损合并 ${res.merged_count} 组同盘副本，节省 ${fmtBytes(res.saved_bytes || 0)}`);
+          await refreshAll();
+        } else {
+          showToast(`未找到可合并的同盘重复文件（跳过 ${res.skipped_count || 0} 项）`);
+        }
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+    let _archivePlan = null;
+
+    async function exportDiagnosticReport() {
+      try {
+        const drv = currentTimelineDrive || activeBreakdownDrive || "C:";
+        const res = await callApi(`/api/report/export?drive=${encodeURIComponent(drv)}`, "GET");
+        const blob = new Blob([res.markdown || ""], { type: "text/markdown;charset=utf-8" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = res.filename || "TidyDrive_体检单.md";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        showToast("✅ 已导出脱敏体检单（已自动隐去用户名与隐私目录）");
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+    async function previewSmartArchive() {
+      const box = document.getElementById("archiveResultBox");
+      const btnApply = document.getElementById("btnArchiveApply");
+      const rawDir = document.getElementById("archiveDirInput")?.value.trim() || "";
+      if (!box) return;
+      box.style.display = "block";
+      box.innerHTML = '<span class="muted">正在分析顶层文件分类...</span>';
+      try {
+        const plan = await callApi("/api/archive/preview", "POST", { target_dir: rawDir || null });
+        _archivePlan = plan;
+        if (btnApply) btnApply.style.display = plan.total_files > 0 ? "inline-flex" : "none";
+        if (!plan.total_files) {
+          box.innerHTML = '<span class="muted">✨ 非常整洁，没有需要归档的零散顶层文件。</span>';
+          return;
+        }
+        const catsHtml = (plan.categories || []).map(c =>
+          `<div style="display:flex;justify-content:space-between;padding:4px 0;border-top:1px solid var(--hairline-inner)">
+            <span><b>${esc(c.category)}</b> <span class="muted">(${c.count} 个文件)</span></span>
+            <span class="nums">${fmtBytes(c.bytes)}</span>
+          </div>`
+        ).join("");
+        box.innerHTML = `
+          <div style="margin-bottom:6px">目录：<code>${esc(plan.target_dir)}</code> · 可归档 <b>${plan.total_files}</b> 个文件（共 <b>${fmtBytes(plan.total_bytes)}</b>）</div>
+          ${catsHtml}
+        `;
+      } catch (e) {
+        box.innerHTML = `<span style="color:var(--danger)">预览失败：${esc(e.message)}</span>`;
+      }
+    }
+
+    async function executeSmartArchive() {
+      if (!_archivePlan || !_archivePlan.total_files) return;
+      const ok = await showAppleConfirm({
+        title: "确认执行智能归档？",
+        message: `将把 ${_archivePlan.target_dir} 下的 ${_archivePlan.total_files} 个顶层文件按类型移入对应子文件夹（同名自动改名，绝不覆盖或删除）。`,
+        confirmText: "开始归档",
+      });
+      if (!ok) return;
+      try {
+        const res = await callApi("/api/archive/execute", "POST", { target_dir: _archivePlan.target_dir, dry_run: false });
+        showToast(`✅ 归档完成：已整理 ${res.moved_count} 个文件`);
+        _archivePlan = null;
+        const btnApply = document.getElementById("btnArchiveApply");
+        if (btnApply) btnApply.style.display = "none";
+        await previewSmartArchive();
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+    let _eodScanItems = [];
+
+    async function runSpaceThiefDiagnosis() {
+      const box = document.getElementById("spaceThiefBox");
+      if (!box) return;
+      box.style.display = "block";
+      box.innerHTML = '<span class="muted">🕵️ 正在比对历史快照并巡检常见暴涨目录...</span>';
+      try {
+        const cmpId = document.getElementById("timelineCompareSelect")?.value || "";
+        const q = `/api/timeline/thief?drive=${encodeURIComponent(currentTimelineDrive || "C:")}${cmpId ? "&compare_id=" + encodeURIComponent(cmpId) : ""}`;
+        const res = await callApi(q, "GET");
+        const pillCls = res.alert_level === "critical" ? "danger" : (res.alert_level === "warning" ? "warn" : "ok");
+        const culpritsHtml = (res.culprits || []).slice(0, 6).map(c =>
+          `<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-top:1px solid var(--hairline-inner)">
+            <span><b>${esc(c.name)}</b> <span class="muted">(${esc(c.diagnosis)})</span></span>
+            <span class="nums" style="color:var(--danger)">+${fmtBytes(c.delta_bytes)}</span>
+          </div>`
+        ).join("");
+        const suspectsHtml = (res.suspects || []).slice(0, 5).map(s =>
+          `<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-top:1px solid var(--hairline-inner)">
+            <span>${esc(s.name)} <span class="muted">· ${esc(s.diagnosis)}</span></span>
+            <span class="nums">${fmtBytes(s.size_bytes)}</span>
+          </div>`
+        ).join("");
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <b>${esc(res.headline)}</b>
+            <span class="pill ${pillCls}">${esc(res.alert_level)}</span>
+          </div>
+          ${culpritsHtml ? `<div style="margin-top:6px"><div class="muted" style="margin-bottom:3px">快照增量暴涨目录：</div>${culpritsHtml}</div>` : ""}
+          ${suspectsHtml ? `<div style="margin-top:6px"><div class="muted" style="margin-bottom:3px">常见突发大户快速巡检（≥ 50 MB）：</div>${suspectsHtml}</div>` : ""}
+        `;
+      } catch (e) {
+        box.innerHTML = `<span style="color:var(--danger)">排查失败：${esc(e.message)}</span>`;
+      }
+    }
+
+    async function scanEndOfDay() {
+      const box = document.getElementById("eodResultBox");
+      const btnExec = document.getElementById("btnEodExecute");
+      if (!box) return;
+      box.style.display = "block";
+      box.innerHTML = '<span class="muted">⚡ 正在 3 秒极速体检编译/渲染缓存与 7 天前过期安装包...</span>';
+      try {
+        const res = await callApi("/api/cleanup/eod-scan?age_days=7", "GET");
+        _eodScanItems = (res.items || []).filter(i => i.cleanable);
+        const totalB = Number(res.reclaimable_bytes || 0);
+        document.getElementById("eodSizeLabel").textContent = fmtBytes(totalB);
+        if (btnExec) btnExec.style.display = _eodScanItems.length ? "inline-flex" : "none";
+        const rbBytes = res.recycle_bin ? Number(res.recycle_bin.size_bytes || 0) : 0;
+        const rowsHtml = _eodScanItems.slice(0, 8).map(it =>
+          `<div style="display:flex;justify-content:space-between;padding:4px 0;border-top:1px solid var(--hairline-inner)">
+            <span><span class="pill ${it.risk === "L1" ? "ok" : "warn"}" style="margin-right:6px">${esc(it.risk)}</span><b>${esc(it.name)}</b> <span class="muted">(${esc(it.reason)})</span></span>
+            <span class="nums">${fmtBytes(it.size_bytes)}</span>
+          </div>`
+        ).join("");
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+            <span>耗时 <b>${res.elapsed_ms} ms</b> · 发现 <b>${_eodScanItems.length}</b> 项可清场缓存/旧安装包（合计 <b>${fmtBytes(totalB)}</b>）${rbBytes > 0 ? ` · 回收站另有 ${fmtBytes(rbBytes)}` : ""}</span>
+          </div>
+          ${rowsHtml || '<span class="muted">✨ 非常干净，今日无需额外清场！</span>'}
+        `;
+      } catch (e) {
+        box.innerHTML = `<span style="color:var(--danger)">体检失败：${esc(e.message)}</span>`;
+      }
+    }
+
+    async function executeEndOfDay() {
+      if (!_eodScanItems.length) return;
+      const ok = await appleConfirm({
+        title: "确认执行今日收工清场？",
+        message: `将把 ${_eodScanItems.length} 项缓存与 7 天前过期安装包安全移入 Windows 回收站（可随时还原）。`,
+        confirmText: "移入回收站",
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const res = await callApi("/api/cleanup/execute", "POST", { items: _eodScanItems, dry_run: false });
+        showToast(`✅ 收工清场完成，已移入回收站 ${fmtBytes(res.total_freed_bytes || 0)}`);
+        _eodScanItems = [];
+        document.getElementById("btnEodExecute").style.display = "none";
+        await Promise.all([scanEndOfDay(), refreshAll()]);
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+    let _antibloatPlan = null;
+
+    async function loadAntibloatPreset() {
+      const box = document.getElementById("antibloatPresetBox");
+      const btnApply = document.getElementById("btnApplyAntibloat");
+      if (!box) return;
+      box.style.display = "block";
+      box.innerHTML = '<span class="muted">正在检查环境变量与预挂载状态...</span>';
+      try {
+        const plan = await callApi("/api/migrate/antibloat-plan", "GET");
+        _antibloatPlan = plan;
+        const envPending = (plan.env_redirects || []).filter(e => !e.configured);
+        const preReady = (plan.premount_junctions || []).filter(p => p.status === "ready_to_premount");
+        if (btnApply) btnApply.style.display = (envPending.length || preReady.length) ? "inline-flex" : "none";
+        const envHtml = (plan.env_redirects || []).map(e =>
+          `<div style="display:flex;justify-content:space-between;padding:3px 0">
+            <span><code>${esc(e.env_var)}</code> <span class="muted">(${esc(e.label)})</span></span>
+            <span class="pill ${e.configured ? "ok" : "warn"}">${e.configured ? "已改存" : "待重定向 → " + esc(plan.target_drive)}</span>
+          </div>`
+        ).join("");
+        const preHtml = (plan.premount_junctions || []).map(p =>
+          `<div style="display:flex;justify-content:space-between;padding:3px 0;border-top:1px solid var(--hairline-inner)">
+            <span>${esc(p.name)}</span>
+            <span class="pill ${p.status === "already_linked" ? "ok" : (p.status === "ready_to_premount" ? "" : "warn")}">${p.status === "already_linked" ? "已挂载软连接" : (p.status === "ready_to_premount" ? "可预挂载到 " + esc(plan.target_drive) : "已有数据(走无损搬家)")}</span>
+          </div>`
+        ).join("");
+        box.innerHTML = `
+          <div style="margin-bottom:6px"><b>目标数据盘：${esc(plan.target_drive)}</b> · 待设环境变量 <b>${envPending.length}</b> 项 · 可预挂载空目录 <b>${preReady.length}</b> 项</div>
+          ${envHtml}
+          <div style="margin-top:6px">${preHtml}</div>
+        `;
+      } catch (e) {
+        box.innerHTML = `<span style="color:var(--danger)">检查失败：${esc(e.message)}</span>`;
+      }
+    }
+
+    async function applyAntibloatPresetAll() {
+      if (!_antibloatPlan) return;
+      const envVars = (_antibloatPlan.env_redirects || []).filter(e => !e.configured).map(e => e.env_var);
+      const premountIds = (_antibloatPlan.premount_junctions || []).filter(p => p.status === "ready_to_premount").map(p => p.id);
+      const ok = await appleConfirm({
+        title: "应用新机防爆预设？",
+        message: `将为 ${envVars.length} 项开发/AI 工具设置用户级环境变量到 ${_antibloatPlan.target_drive}，并为 ${premountIds.length} 个尚未创建的软件目录建立预挂载软连接（绝不覆盖已有数据）。`,
+        confirmText: "一键防爆",
+      });
+      if (!ok) return;
+      try {
+        const res = await callApi("/api/migrate/antibloat-apply", "POST", {
+          target_drive: _antibloatPlan.target_drive,
+          env_vars: envVars,
+          premount_ids: premountIds,
+          dry_run: false,
+        });
+        showToast(`✅ 防爆预设完成：已设 ${res.applied_env_count} 项环境变量，预挂载 ${res.applied_premount_count} 个目录`);
+        await Promise.all([loadAntibloatPreset(), refreshAll()]);
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+      bootstrapApp().then(() => {
         if (window.location.hash.startsWith("#share")) {
           const ratioArg = window.location.hash.slice("#share:".length);
           if (SHARE_RATIOS[ratioArg]) shareCardRatio = ratioArg;
