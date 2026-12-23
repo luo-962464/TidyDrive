@@ -27,6 +27,8 @@ class V18PortabilityAndSignPathTests(unittest.TestCase):
     def test_signpath_workflow_and_policy_present(self) -> None:
         repo = Path(__file__).resolve().parents[1]
         wf = repo / ".github" / "workflows" / "release.yml"
+        if not (repo / ".github").exists():
+            self.skipTest("Portable bundle does not ship .github workflows")
         readme = repo / "README.md"
         self.assertTrue(wf.is_file())
         self.assertIn("signpath/github-action-submit-signing-request", wf.read_text(encoding="utf-8"))
