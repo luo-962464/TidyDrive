@@ -79,5 +79,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist\TidyDrive.exe
             dist\TidyDrive-win64-source.zip
             dist\SHA256SUMS.txt
