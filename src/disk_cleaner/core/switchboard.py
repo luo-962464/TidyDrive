@@ -294,9 +294,17 @@ class Switchboard:
         exclusions = self.load().get("scope", {}).get("custom_exclusions", [])
         if not exclusions:
             return False
-        norm = os.path.abspath(os.path.expandvars(str(path))).rstrip("\\/").lower()
+
+        def _canon(raw_p: str | Path) -> str:
+            exp = os.path.expandvars(str(raw_p))
+            try:
+                return str(Path(exp).resolve()).rstrip("\\/").lower()
+            except OSError:
+                return os.path.abspath(exp).rstrip("\\/").lower()
+
+        norm = _canon(path)
         for raw_ex in exclusions:
-            ex = os.path.abspath(os.path.expandvars(str(raw_ex))).rstrip("\\/").lower()
+            ex = _canon(raw_ex)
             if norm == ex or norm.startswith(ex + "\\") or norm.startswith(ex + "/"):
                 return True
         return False

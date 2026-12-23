@@ -19,7 +19,12 @@ from ..engines.win32_fast_scanner import is_migration_artifact_path
 
 
 def _norm_dup_key(raw_path: str | Path) -> str:
-    return os.path.abspath(os.path.expandvars(str(raw_path))).rstrip("\\/").lower()
+    expanded = os.path.expandvars(str(raw_path))
+    try:
+        resolved = str(Path(expanded).resolve())
+    except OSError:
+        resolved = os.path.abspath(expanded)
+    return resolved.rstrip("\\/").lower()
 
 
 def _live_file_sha256(path: Path) -> str:

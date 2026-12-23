@@ -1475,6 +1475,7 @@ class DiskCleanerService:
         env["DC_LNK_ARGS"] = args
         env["DC_LNK_WORKDIR"] = str(root_dir)
         env["DC_LNK_ICON"] = str(ico_path if ico_path.is_file() else fallback_icon)
+        env["DC_LNK_DESC"] = "TidyDrive · 磁盘轻收纳 - Light Storage Organizer"
         ps = (
             "$ws = New-Object -ComObject WScript.Shell; "
             "$s = $ws.CreateShortcut($env:DC_LNK_PATH); "
@@ -1482,7 +1483,7 @@ class DiskCleanerService:
             "$s.Arguments = $env:DC_LNK_ARGS; "
             "$s.WorkingDirectory = $env:DC_LNK_WORKDIR; "
             "$s.IconLocation = $env:DC_LNK_ICON; "
-            "$s.Description = 'TidyDrive · 磁盘轻收纳 - Light Storage Organizer'; "
+            "$s.Description = $env:DC_LNK_DESC; "
             "$s.Save()"
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1497,7 +1498,23 @@ class DiskCleanerService:
             creationflags=creationflags,
         )
         if proc.returncode != 0 or not lnk_path.is_file():
-            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "创建桌面快捷方式失败")
+            # Fallback to ASCII filename on non-CJK Windows codepages where WScript.Shell rejects CJK .lnk names
+            ascii_lnk = lnk_path.parent / "TidyDrive.lnk"
+            env["DC_LNK_PATH"] = str(ascii_lnk)
+            env["DC_LNK_DESC"] = "TidyDrive - Light Storage Organizer"
+            proc2 = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=20,
+                creationflags=creationflags,
+            )
+            if proc2.returncode != 0 or not ascii_lnk.is_file():
+                raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or proc2.stderr.strip() or "创建桌面快捷方式失败")
+            lnk_path = ascii_lnk
         return {"created": True, "path": str(lnk_path), "target": target_exe}
 
     def relaunch_as_admin(self) -> dict[str, Any]:
