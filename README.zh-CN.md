@@ -1,61 +1,69 @@
-# TidyDrive · 磁盘轻收纳
+# TidyDrive · 一键清理 C/D 盘小助手
 
 [English](README.md) | **简体中文**
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/luo-962464/tidydrive)](https://m8ven.ai/mcp/luo-962464/tidydrive?s=readme)
 
-> 零外部依赖的苹果液态玻璃风格 Windows 磁盘轻收纳工具：内置 `$MFT` 与 Win32 多线程透视、默认先进回收站的安全瘦身、支持搬回原位的无损搬家、同盘硬链接零损去重、下载区智能归档、内置离线/API AI 文件夹识别，以及权限隔离的 MCP AI 联动接口。
+> 简单、放心、不折腾的 Windows 清理工具：**约 5.2 MB 单文件纯 Rust 原生软件**（`TidyDriveGlass.exe`），不用装环境、双击即用，界面通俗易懂，所有常规清理默认先放进 Windows 回收站。
+
+![TidyDrive 浅色概览](docs/images/overview-light.png)
+![TidyDrive 深色概览](docs/images/overview-dark.png)
 
 ---
 
-## ✨ 核心特性
+## ✨ 为什么普通用户也能放心用
 
-- **零外部依赖 · 开箱即用**：纯 Python 3.12+ 标准库 + Win32 `ctypes` 实现（`dependencies = []`），无需额外安装第三方清理或索引工具。
-- **安全护栏与可逆兜底**：
-  - 常规清理一律优先送入 **Windows 回收站**（`SHFileOperationW`）；若所在盘禁用了回收站或目标超过容量上限，自动硬拦截，防止静默永久删除。
-  - 硬编码保护系统核心目录（`Windows`、`Program Files`、用户根目录、`.git`、`.ssh`、`.gnupg`）以及未下载到本地的云盘占位符（OneDrive）。
-  - 内置 SQLite 本地操作账本（`ledger.db`），完整记录每次清理、归档、硬链接合并与搬家操作。
-- **无损搬家与一键搬回**：
-  - 事务级 `robocopy` + 全树文件数/字节严格校验 + 原生 NTFS Junction 软连接迁移，自动保留 `.bak_migrate` 备份。
-  - 支持断链/篡改巡检修复、游戏与 AI 模型冷热盘互换预设（Steam / Epic / Ollama / HuggingFace / ComfyUI）以及**一键搬回原位**。
-- **装机防爆与日常高频哨兵**：
-  - 一键重定向 7 项开发/AI 环境变量（`UV_CACHE_DIR`、`PIP_CACHE_DIR`、`NPM_CONFIG_CACHE`、`HF_HOME`、`OLLAMA_MODELS`、`CARGO_HOME`、`GRADLE_USER_HOME`）并支持空目录预挂载。
-  - **「谁偷走了我的空间」**历史快照突减排查 + **「今日收工一键清场」**（3 秒极速模式）。
-- **跨盘去重与零损硬链接合体**：
-  - `体积 -> 头尾 64KB BLAKE2b -> 全量 SHA-256` 三段式精确比对，支持基准盘锁定保护、分页清理，以及**同盘 NTFS 硬链接合体**（所有路径照常可读，物理仅占 1 份空间）。
-- **智能归档与脱敏分享报告**：
-  - 预览并整理杂乱的「下载 / 桌面」顶层文件到分类子目录，遇同名文件自动改名（`文件名 (1).ext`）绝不覆盖。
-  - 一键导出隐去 Windows 用户名与隐私目录的 Markdown 体检单与多比例 Bento 瘦身战报卡片（`3:4 / 9:16 / 1:1 / 16:9`）。
-- **内置全盘搜索与 `$MFT`**：
-  - BFS 用户目录优先的 SQLite 本地文件索引 + USN Journal 新鲜度游标检测；管理员模式下可直读 NTFS `$MFT` 秒算全盘分布。
-- **MCP 安全联动**：
-  - 内置 27 个带完整 `ToolAnnotations` 的 MCP 工具，所有删除/搬家等破坏性操作均标为 `APP_ONLY_META`，物理隔离在本地 UI 内由人确认执行。
+- **单文件免安装（约 5.2 MB）**：纯 Rust 原生编写，GPU 液态玻璃界面（`wgpu` / DirectX 12），静态打包无运行库依赖，不需要安装 Python 或 WebView2。
+- **首页一键体检清理**：打开就能在首页点 **一键体检清理 ›**，会自动勾选安全可删的缓存垃圾；聊天记录、照片和重要文档默认受保护不会动。
+- **删错了还能找回**：所有日常清理默认一律送入 **Windows 回收站**，不怕手滑误删。
+- **深度找垃圾 + 7 天暂存箱**：
+  - 自动帮你扫出全盘容易漏掉的旧缓存、软件升级残留和重复缓存。
+  - 不确定的大缓存可以先点 **先存 7 天** 放进暂存箱，观察几天软件运行正常后再彻底删除，随时能一键放回原位。
+- **更好懂的找重复文件**：每组自动标出 1 份绿色「建议保留」，删前核对文件内容完全一致；同盘重复文件还支持「合并」只占一份空间。
+- **大文件夹安全搬家**：把占 C 盘的大文件夹挪到 D/E 盘，搬前自动做 5 项安全检查，搬后软件照常打开，还留备份支持一键搬回。
+- **随手问这是啥**：看不懂某个文件夹能不能删？右键点 **帮我看看这是啥**，或直接把文件拖进窗口。默认离线分析零上传；也可按需填入 DeepSeek / 通义千问 / Gemini / Claude / Kimi / 智谱 / 本地 Ollama（密钥仅本机加密保存）。
 
 ---
 
-## 🚀 快速启动
+## 🚀 快速开始（原生桌面版）
 
-### 1. 桌面无黑框启动（推荐）
-- **正式发布包**：前往 [Releases](https://github.com/luo-962464/TidyDrive/releases) 下载最新版本，完整解压到普通文件夹后双击 **`TidyDrive.exe`**（原生 `/target:winexe` 零黑框启动器）。
-- **源码运行（Windows）**：
-  - 可运行 `launcher_src\build_launcher.cmd` 用系统自带 .NET 编译器编译 `TidyDrive.exe`；
-  - 或直接在 PowerShell 中启动：
+### 1. 下载即用
+1. 前往 [GitHub Releases](https://github.com/luo-962464/TidyDrive/releases) 下载 **`TidyDrive-Glass-win64.exe`**（建议同时查看同页面的 `SHA256SUMS-native.txt`）。
+2. 双击直接打开，无需安装。
+3. **如果 Windows 提示「Windows 已保护你的电脑」**：
+   - 第 1 步：点击 **更多信息**（More info）。
+   - 第 2 步：点击 **仍要运行**（Run anyway）。
+   - *说明：开源免费软件暂未购买商业签名证书，Windows 默认会对新软件弹出该提示，可核对下方校验码确认文件未被篡改。*
 
+### 核对文件校验码（SHA-256）
 ```powershell
-$env:PYTHONUTF8 = "1"
-$env:PYTHONPATH = "<仓库路径>\src"
-pythonw -m disk_cleaner --app
+Get-FileHash .\TidyDrive-Glass-win64.exe -Algorithm SHA256
+```
+把输出的哈希值与同版本 Release 页面的 `SHA256SUMS-native.txt` 核对一致即可。
+
+### 2. 从源码构建（Rust）
+```powershell
+cd native_wgpu
+cargo test --release
+cargo build --release
+# 产物位置：native_wgpu\target\release\TidyDriveGlass.exe
 ```
 
-### 2. 终端只读体检
+---
+
+## 🧰 可选：Python 命令行与 MCP 接口（开发者 / AI 工具联动）
+
+仓库中的零依赖 Python 3.12+ 版本（`src/disk_cleaner/`）仍保留作为命令行诊断与 MCP 联动工具：
 
 ```powershell
+# 终端只读体检
 $env:PYTHONUTF8 = "1"
 $env:PYTHONPATH = "<仓库路径>\src"
 python -m disk_cleaner --diagnose
-```
 
-### 3. 接入 AI 客户端（`mcp_config.json`）
+# 运行 Python 单元测试
+python -m unittest discover -s tests -v
+```
 
 ```json
 {
@@ -74,26 +82,18 @@ python -m disk_cleaner --diagnose
 
 ---
 
-## 🛡️ 关于安全软件提示与免责说明
+## 🛡️ 安全承诺与免责说明
 
-- 未完成商业/开源代码签名前，操作 `C:\Users` 或环境变量可能会触发部分杀软（360 / 火绒 / Defender）的启发式提示。本项目全部动作先预览、有账本、默认先进回收站，源码完全公开透明。
-- **免责声明**：本项目基于 [MIT License](LICENSE) 按现状（AS-IS）提供。迁移前请先关闭相关占用软件，确认运行正常后再清理 `.bak_migrate` 备份，清理前请核对 AI 给出的目录建议。
-
----
-
-## 🧪 运行测试
-
-```powershell
-$env:PYTHONUTF8 = "1"
-$env:PYTHONPATH = "<仓库路径>\src"
-python -m unittest discover -s tests -v
-```
+- 常规清理 100% 默认送入 **Windows 回收站**；系统核心目录、用户根目录、`.git`/`.ssh` 及 OneDrive 未下载云端文件均为硬阻断保护。
+- 在线 AI 问诊默认隐去 Windows 用户名；API Key 仅在本机加密保存。
+- **杀软误报说明**：未签名的软件在搬家或修改用户配置时，可能会被 360 / 火绒 / Defender 提示拦截。全部源码公开可审，确认校验码一致后加入信任即可。
+- **免责声明**：本项目基于 [MIT License](LICENSE) 按现状（AS-IS）提供。搬家前请先关闭对应软件，确认运行正常后再清理备份。
 
 ---
 
-## 🔐 代码签名政策（Code Signing Policy）
+## 🔐 发布构建与代码签名政策
 
-- **TidyDrive** 官方 Windows 发布包均通过 GitHub Actions（`.github/workflows/release.yml`）直接从公开源码可复现构建。
-- 仅仓库维护者在代码审核与全量测试通过后方可触发正式发布标签。
-- 免费开源代码签名计划通过 [SignPath.io](https://signpath.io/) 申请，证书由 [SignPath Foundation](https://signpath.org/) 颁发。
-- 安全漏洞反馈与隐私保障机制详见 [SECURITY.md](SECURITY.md)。
+- 原生 Windows 发布包通过 GitHub Actions（`.github/workflows/release-native.yml`）直接从公开源码自动构建，并同步生成 `SHA256SUMS-native.txt`。
+- 原 Python 版发布流程仍保留在 `.github/workflows/release.yml`。
+- 后续随着社区使用量增长，计划再次向 [SignPath Foundation](https://signpath.org/) 申请免费开源代码签名。
+- 隐私与安全策略详见 [SECURITY.md](SECURITY.md)。

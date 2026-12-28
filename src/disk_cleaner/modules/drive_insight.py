@@ -755,8 +755,8 @@ def record_breakdown_snapshot_if_stale(
     breakdown_res: dict[str, Any],
     ledger: Ledger,
     *,
-    min_interval_sec: float = 900.0,
-    min_delta_bytes: int = 100 * 1024 * 1024,
+    min_interval_sec: float = 7200.0,
+    min_delta_bytes: int = 500 * 1024 * 1024,
 ) -> bool:
     """Silently persist a dashcam frame when free space shifted significantly or interval elapsed."""
     vol = breakdown_res.get("volume") or {}
@@ -779,6 +779,11 @@ def record_breakdown_snapshot_if_stale(
             return False
     hotspots = _extract_hotspots_from_breakdown(breakdown_res)
     ledger.save_snapshot(drv, free_b, used_b, hotspots)
+    # Keep snapshot history bounded automatically so the timeline never bloats
+    try:
+        ledger.compact_snapshots(drv, keep_recent=4, max_keep=30)
+    except Exception:
+        pass
     return True
 
 

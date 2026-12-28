@@ -285,6 +285,7 @@ def make_handler(
 
                     qs = parse_qs(urlparse(self.path).query)
                     refresh = qs.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
+                    allow_snapshot = qs.get("allow_snapshot", ["0"])[0].lower() in ("1", "true", "yes")
                     try:
                         min_mb = max(1, int(qs.get("min_mb", ["50"])[0] or 50))
                     except ValueError:
@@ -296,6 +297,7 @@ def make_handler(
                             caller="local",
                             min_part_mb=min_mb,
                             force_refresh=refresh,
+                            allow_snapshot=allow_snapshot,
                             job_id=job_id,
                         ),
                     )
@@ -600,6 +602,13 @@ def make_handler(
                     return
                 if path == "/api/timeline/snapshot":
                     res = service.capture_space_snapshot(str(body.get("drive", "C:")))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/api/timeline/optimize":
+                    res = service.optimize_space_snapshots(
+                        str(body.get("drive", "C:")),
+                        mode=str(body.get("mode", "compact")),
+                    )
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path == "/api/migrate/links-repair":

@@ -12,6 +12,8 @@ logs/
 runtime/
 *.exe
 *.zip
+target/
+dist-native/
 
 # Python caches & packaging artifacts
 __pycache__/

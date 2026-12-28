@@ -154,6 +154,67 @@ class Ledger:
             )
         return out
 
+    def compact_snapshots(
+        self,
+        drive: str = "C:",
+        *,
+        keep_recent: int = 2,
+        max_keep: int = 14,
+    ) -> dict[str, Any]:
+        """Smartly deduplicate snapshots: keep `keep_recent` latest + 1 per day, capped at `max_keep`."""
+        drv = drive.strip().rstrip("\\/").upper()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, created_at
+                FROM scan_snapshots
+                WHERE drive = ?
+                ORDER BY id DESC
+                """,
+                (drv,),
+            ).fetchall()
+            before = len(rows)
+            keep_ids: list[int] = []
+            seen_days: set[str] = set()
+            for idx, row in enumerate(rows):
+                rid = int(row["id"])
+                day_key = str(row["created_at"])[:10]
+                if idx < keep_recent:
+                    keep_ids.append(rid)
+                    seen_days.add(day_key)
+                    continue
+                if day_key not in seen_days and len(keep_ids) < max_keep:
+                    keep_ids.append(rid)
+                    seen_days.add(day_key)
+
+            drop_ids = [int(r["id"]) for r in rows if int(r["id"]) not in set(keep_ids)]
+            if drop_ids:
+                placeholders = ",".join("?" for _ in drop_ids)
+                conn.execute(f"DELETE FROM scan_snapshots WHERE id IN ({placeholders})", drop_ids)
+        return {"drive": drv, "before": before, "after": len(keep_ids), "removed": len(drop_ids)}
+
+    def clear_snapshots(
+        self,
+        drive: str = "C:",
+        *,
+        keep_latest: int = 1,
+    ) -> dict[str, Any]:
+        """Delete old snapshots for `drive`, optionally preserving the latest `keep_latest` frames."""
+        drv = drive.strip().rstrip("\\/").upper()
+        keep_n = max(0, int(keep_latest))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM scan_snapshots WHERE drive = ? ORDER BY id DESC",
+                (drv,),
+            ).fetchall()
+            before = len(rows)
+            keep_ids = {int(r["id"]) for r in rows[:keep_n]}
+            drop_ids = [int(r["id"]) for r in rows if int(r["id"]) not in keep_ids]
+            if drop_ids:
+                placeholders = ",".join("?" for _ in drop_ids)
+                conn.execute(f"DELETE FROM scan_snapshots WHERE id IN ({placeholders})", drop_ids)
+        return {"drive": drv, "before": before, "after": before - len(drop_ids), "removed": len(drop_ids)}
+
     def create_plan(
         self,
         items: list[dict[str, Any]],

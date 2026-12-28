@@ -1008,6 +1008,10 @@
             <button type="button" class="mig-subtab active" data-sub="drill" onclick="switchOvSubTab('drill')">
               <span data-i18n="ov_sub_drill">📂 本盘占大头明细</span>
             </button>
+            <button type="button" class="mig-subtab" data-sub="apps" onclick="switchOvSubTab('apps')">
+              <span>🧩 按软件看占用</span>
+              <span class="pill" id="ovAppsBadge" style="padding:2px 8px;font-size:11px;display:none"></span>
+            </button>
             <button type="button" class="mig-subtab" data-sub="timeline" onclick="switchOvSubTab('timeline')">
               <span data-i18n="ov_sub_timeline">📹 空间时间机器</span>
               <span class="pill" id="ovTimelineBadge" style="padding:2px 8px;font-size:11px;display:none"></span>
@@ -1053,6 +1057,24 @@
             </div>
           </div>
 
+          <div class="mig-subpanel" id="ovSubPanel-apps">
+            <div class="card-inset" id="ovAppsCard">
+              <div class="inset-head">
+                <div>
+                  <h2 class="section-title" style="margin:0 0 3px 0">🧩 C 盘软件占用地图（看看每个软件分别藏在哪、占多少）</h2>
+                  <div class="muted" id="ovAppsSub">自动汇总已安装软件与散落在 AppData / 文档目录的数据，不卸载不乱删，只帮你看清「谁占了哪」</div>
+                </div>
+                <div class="toolbar" style="gap:6px">
+                  <button type="button" class="btn btn-primary" id="btnOvAppsScan" onclick="loadOverviewApps(true)">🔄 重新扫描</button>
+                </div>
+              </div>
+              <div class="apple-progress-box" id="ovAppsProgressBox"></div>
+              <div id="ovAppsList" style="display:flex;flex-direction:column;gap:10px">
+                <div class="muted" style="padding:12px 4px">切换到本页签后将自动加载（命中快照可秒开）。</div>
+              </div>
+            </div>
+          </div>
+
           <div class="mig-subpanel" id="ovSubPanel-timeline">
             <div class="card" id="timelineCard">
               <div class="toolbar" style="justify-content:space-between;align-items:flex-start;margin-bottom:10px">
@@ -1060,13 +1082,15 @@
                   <h2 class="section-title" style="margin:0 0 4px 0">📹 空间行车记录仪 · 时间机器（<span id="timelineDriveLabel">C:</span>）</h2>
                   <div class="muted" id="timelineSub">每次查看盘符都会自动静默留存历史快照；可随时回溯到底哪个软件目录在偷偷膨胀</div>
                 </div>
-                <div class="toolbar" style="gap:6px">
+                <div class="toolbar" style="gap:6px;flex-wrap:wrap">
                   <select id="timelineCompareSelect" onchange="onTimelineBaselineChange()" style="padding:5px 10px;border-radius:10px;border:1px solid var(--hairline-strong);background:var(--bg-card-strong);color:var(--fg-primary);font-size:12.5px">
                     <option value="">自动对比上一帧快照</option>
                   </select>
                   <button class="btn" id="btnExportReport" onclick="exportDiagnosticReport()" title="导出隐去用户名与隐私目录的 Markdown 体检单，方便发帖求助">📄 导出脱敏体检单</button>
                   <button class="btn btn-primary" id="btnSpaceThief" onclick="runSpaceThiefDiagnosis()">🕵️ 谁偷走了空间</button>
-                  <button class="btn" id="btnCaptureTimeline" onclick="captureTimelineSnapshot()">📸 立即拍一帧快照</button>
+                  <button class="btn" id="btnCaptureTimeline" onclick="captureTimelineSnapshot()">📸 拍一帧</button>
+                  <button class="btn" id="btnCompactTimeline" onclick="optimizeSnapshots('compact')" title="智能合并：保留最近 2 帧 + 每日 1 帧（最多 14 帧），不影响任何电脑文件">🧹 一键精简</button>
+                  <button class="btn" id="btnClearTimeline" onclick="optimizeSnapshots('clear_old')" title="仅保留最新 1 帧作为对比基准">清空旧帧</button>
                 </div>
               </div>
               <div id="spaceThiefBox" style="display:none;padding:10px 14px;border-radius:12px;background:var(--bg-subtle);border:1px solid var(--hairline-inner);margin-bottom:10px;font-size:12.5px"></div>
@@ -3211,6 +3235,9 @@
       document.querySelectorAll("#tab-overview .mig-subpanel").forEach(p => {
         p.classList.toggle("active", p.id === `ovSubPanel-${activeOvSubTab}`);
       });
+      if (activeOvSubTab === "apps" && !_ovAppsLoaded) {
+        loadOverviewApps(false);
+      }
     }
 
     function switchTab(name, btn) {
@@ -3939,18 +3966,21 @@
 
       body.innerHTML = items.map(it => {
         const isDir = !!it.is_dir && !it.is_reparse;
-        const catTxt = _BD_CAT_NAMES[it.category] || it.category || (isDir ? "文件夹" : "文件");
+        const hintObj = inferFriendlyFolderHint(it.name, it.path);
+        const rawCatTxt = _BD_CAT_NAMES[it.category] || it.category || (isDir ? "文件夹" : "文件");
+        const catTxt = (it.category === "other_used" || !it.category) && hintObj ? hintObj.tag : rawCatTxt;
         const onC = (it.path || "").toUpperCase().startsWith("C:");
         return `
           <tr>
             <td>
-              <div style="display:flex;align-items:center;gap:6px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <span>${isDir ? "📁" : (it.is_reparse ? "🔗" : "📄")}</span>
                 ${isDir
                   ? `<a href="javascript:void(0)" style="color:var(--blue);font-weight:600;text-decoration:none" data-path="${esc(it.path)}" onclick="drillOverviewInto(this.dataset.path)">${esc(it.name || it.path)}</a>`
                   : `<b>${esc(it.name || it.path)}</b>`}
+                ${hintObj ? `<span class="muted" style="font-size:11.5px">· ${esc(hintObj.desc)}</span>` : ""}
               </div>
-              <div class="mono muted">${esc(it.path)}</div>
+              <div class="mono muted" style="word-break:break-all">${esc(it.path)}</div>
             </td>
             <td><span class="pill">${esc(catTxt)}</span></td>
             <td class="nums"><b>${fmtBytes(it.size_bytes)}</b>${it.file_count ? `<div class="muted">${it.file_count} 项</div>` : ""}</td>
@@ -4633,9 +4663,11 @@
         );
         if (stale || !data) return;
 
-        document.getElementById("topDirsBody").innerHTML = (data.top_directories || []).map(d => `
+        document.getElementById("topDirsBody").innerHTML = (data.top_directories || []).map(d => {
+          const h = inferFriendlyFolderHint("", d.path);
+          return `
           <tr>
-            <td class="mono">${esc(d.path)}</td>
+            <td class="mono" style="word-break:break-all">${esc(d.path)}${h ? `<div class="muted" style="font-family:inherit;font-size:11px">${esc(h.tag)} · ${esc(h.desc)}</div>` : ""}</td>
             <td class="nums"><b>${fmtBytes(d.size_bytes)}</b></td>
             <td>
               <div class="toolbar" style="gap:4px">
@@ -4644,18 +4676,20 @@
                 <button class="btn" style="padding:3px 9px;font-size:12px" data-path="${esc(d.path)}" onclick="prefillMigrate(this.dataset.path)">搬家</button>
               </div>
             </td>
-          </tr>
-        `).join("") || '<tr><td colspan="3" class="muted">没有大子目录</td></tr>';
+          </tr>`;
+        }).join("") || '<tr><td colspan="3" class="muted">没有大子目录</td></tr>';
 
         document.getElementById("largeFilesEngineBadge").textContent =
           data.large_files_engine === "everything_http" ? "Everything 索引" : "内置 Win32 引擎";
-        document.getElementById("largeFilesBody").innerHTML = (data.large_files || []).map(f => `
+        document.getElementById("largeFilesBody").innerHTML = (data.large_files || []).map(f => {
+          const h = inferFriendlyFolderHint("", f.path);
+          return `
           <tr>
-            <td class="mono">${esc(f.path)}</td>
+            <td class="mono" style="word-break:break-all">${esc(f.path)}${h ? `<div class="muted" style="font-family:inherit;font-size:11px">${esc(h.tag)} · ${esc(h.desc)}</div>` : ""}</td>
             <td class="nums"><b>${fmtBytes(f.size_bytes)}</b></td>
             <td><button class="btn" style="padding:3px 9px;font-size:12px" data-path="${esc(f.path)}" onclick="openAiInspectModal(this.dataset.path)">✨ 识别</button></td>
-          </tr>
-        `).join("") || '<tr><td colspan="3" class="muted">未发现超过阈值的大文件</td></tr>';
+          </tr>`;
+        }).join("") || '<tr><td colspan="3" class="muted">未发现超过阈值的大文件</td></tr>';
 
         const delta = data.delta_since_last_scan;
         const cacheTag = data.cached ? " · 秒开近期缓存（点「扫描目录」可强制重扫）" : "";
@@ -6817,6 +6851,122 @@
         } else {
           showToast(`未找到可合并的同盘重复文件（跳过 ${res.skipped_count || 0} 项）`);
         }
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+    const _FRIENDLY_FOLDER_HINTS = [
+      { keys: ["steamlibrary", "\\steam\\", "epic games", "wegame", "riot games", "mihoyo", "genshin", "star rail", "valorant", "xboxgames", "battlenet", "ubisoft", "ea games", "rockstar", "\\games\\", "minecraft", "cyberpunk", "csgo", "league of legends"], tag: "🎮 游戏资源", desc: "游戏客户端或资源包" },
+      { keys: ["wechat files", "xwechat", "\\tencent\\", "\\qq\\", "larkshell", "feishu", "dingtalk", "telegram", "discord"], tag: "💬 聊天与协作", desc: "聊天记录/媒体/办公缓存" },
+      { keys: ["jianyingpro", "capcut", "premiere", "after effects", "photoshop", "\\adobe\\", "davinci", "blender", "obs-studio"], tag: "🎬 剪辑与设计", desc: "工程草稿/代理缓存/素材" },
+      { keys: [".ollama", "huggingface", "comfyui", "stable-diffusion", "lmstudio", "\\docker\\", "\\wsl\\", "anaconda", "miniconda", "node_modules", ".venv", ".cargo", ".gradle", "jetbrains", "\\android\\", "vmware", "virtualbox"], tag: "🤖 AI / 开发", desc: "模型权重/依赖/虚拟机镜像" },
+      { keys: ["driverstore", "\\nvidia\\", "\\amd\\", "realtek", "programdata", "winsxs", "\\windows\\", "recovery", "hiberfil.sys", "pagefile.sys"], tag: "🛠️ 系统与驱动", desc: "系统核心/显卡驱动（勿乱删）" },
+      { keys: ["\\downloads", "\\desktop", "\\documents", "\\videos", "\\pictures", "\\music", "onedrive", "icloud"], tag: "👤 个人文件", desc: "用户下载或个人资料目录" },
+      { keys: ["software_installs", "\\installers\\", "\\backups\\", ".bak_migrate_"], tag: "📦 安装包与备份", desc: "安装程序或迁移备份" },
+    ];
+
+    function inferFriendlyFolderHint(name, fullPath) {
+      const s = (`${name || ""} ${fullPath || ""}`).toLowerCase().replace(/\//g, "\\");
+      for (const h of _FRIENDLY_FOLDER_HINTS) {
+        if (h.keys.some(k => s.includes(k))) return h;
+      }
+      return null;
+    }
+
+    let _ovAppsLoaded = false;
+
+    async function loadOverviewApps(forceRefresh = false) {
+      const listEl = document.getElementById("ovAppsList");
+      const subEl = document.getElementById("ovAppsSub");
+      const badgeEl = document.getElementById("ovAppsBadge");
+      const btn = document.getElementById("btnOvAppsScan");
+      if (!listEl) return;
+      _ovAppsLoaded = true;
+      if (btn) btn.disabled = true;
+      listEl.innerHTML = '<div class="muted" style="padding:10px 4px">正在汇总本机软件与 C 盘各处占用...</div>';
+      try {
+        const res = await callApi(`/api/migrate/software-audit?allow_snapshot=${forceRefresh ? "0" : "1"}&refresh=${forceRefresh ? "1" : "0"}`, "GET");
+        const apps = (res.apps || []).slice().sort((a, b) => Number(b.total_c_bytes || 0) - Number(a.total_c_bytes || 0));
+        const maxBytes = Math.max(1, ...apps.map(a => Number(a.total_c_bytes || 0)));
+        if (badgeEl) {
+          badgeEl.style.display = "inline-flex";
+          badgeEl.textContent = `${apps.length} 个软件`;
+        }
+        const snapTag = res.from_snapshot ? " · ⚡ 快照秒开（点右上角「重新扫描」可刷新）" : (res.cached ? " · 缓存秒开" : "");
+        if (subEl) {
+          subEl.textContent = `共识别 ${apps.length} 个软件/数据大户，预计可无损搬家 ${fmtBytes(res.summary?.total_movable_bytes || 0)}${snapTag}`;
+        }
+        if (!apps.length) {
+          listEl.innerHTML = '<div class="muted" style="padding:10px 4px">暂未检测到大于 50 MB 的软件占用目录。</div>';
+          return;
+        }
+        listEl.innerHTML = apps.slice(0, 40).map(app => {
+          const tot = Number(app.total_c_bytes || 0);
+          const mov = Number(app.movable_bytes || 0);
+          const pct = Math.max(3, Math.round((tot / maxBytes) * 100));
+          const partsHtml = (app.parts || []).map(pt => {
+            const jTag = pt.is_junction ? '<span class="pill ok" style="font-size:10.5px">已搬家软连接</span>' : (pt.movable ? '<span class="pill" style="font-size:10.5px">可无损搬家</span>' : '<span class="pill warn" style="font-size:10.5px">建议保留</span>');
+            return `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-top:1px solid var(--hairline-inner);flex-wrap:wrap">
+                <div style="min-width:200px;flex:1">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <b style="font-size:12.5px">${esc(pt.label || "数据目录")}</b> ${jTag}
+                  </div>
+                  <div class="mono muted" style="font-size:11.5px;word-break:break-all">${esc(pt.path)}</div>
+                  ${pt.hint ? `<div class="muted" style="font-size:11.5px">${esc(pt.hint)}</div>` : ""}
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                  <b class="nums" style="font-size:12.5px;min-width:68px;text-align:right">${fmtBytes(pt.size_bytes || 0)}</b>
+                  <button class="btn" style="padding:3px 8px;font-size:11.5px" data-path="${esc(pt.path)}" onclick="openAiInspectModal(this.dataset.path)">✨ AI 识别</button>
+                  <button class="btn" style="padding:3px 8px;font-size:11.5px" data-path="${esc(pt.path)}" onclick="openExplorerPath(this.dataset.path, false, this)">打开</button>
+                  ${pt.movable && !pt.is_junction ? `<button class="btn btn-primary" style="padding:3px 8px;font-size:11.5px" data-path="${esc(pt.path)}" onclick="prefillMigrate(this.dataset.path)">去搬家</button>` : ""}
+                </div>
+              </div>
+            `;
+          }).join("");
+          return `
+            <details style="padding:10px 12px;border-radius:12px;background:var(--bg-subtle);border:1px solid var(--hairline-inner)">
+              <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:12px;list-style:none">
+                <div style="flex:1;min-width:160px">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <b>${esc(app.name)}</b>
+                    <span class="pill" style="font-size:11px">${esc(app.category || "应用")}</span>
+                    ${mov > 0 ? `<span class="muted" style="font-size:11.5px">其中 ${fmtBytes(mov)} 可搬家</span>` : ""}
+                  </div>
+                  <div style="height:5px;border-radius:99px;background:var(--hairline-inner);margin-top:6px;overflow:hidden">
+                    <div style="height:100%;width:${pct}%;background:var(--blue);border-radius:99px"></div>
+                  </div>
+                </div>
+                <b class="nums" style="font-size:14px;flex-shrink:0">${fmtBytes(tot)}</b>
+              </summary>
+              <div style="margin-top:8px">${partsHtml}</div>
+            </details>
+          `;
+        }).join("");
+      } catch (e) {
+        listEl.innerHTML = `<div style="color:var(--danger);padding:8px 4px">加载失败：${esc(e.message)}</div>`;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function optimizeSnapshots(mode) {
+      const drv = currentTimelineDrive || activeBreakdownDrive || "C:";
+      const isClear = mode === "clear_old" || mode === "clear_all";
+      const ok = await showAppleConfirm({
+        title: isClear ? `清空 ${drv} 旧快照？` : `智能精简 ${drv} 快照记录？`,
+        message: isClear
+          ? `仅保留最新 1 帧作为基准，删除其余历史对比帧（仅清理软件账本记录，绝不动任何电脑文件）。`
+          : `自动保留最近 2 帧 + 历史每天 1 帧（上限 14 帧），合并重复记录让时间轴更清爽（绝不动任何电脑文件）。`,
+        confirmText: isClear ? "确认清空旧帧" : "一键精简",
+      });
+      if (!ok) return;
+      try {
+        const res = await callApi("/api/timeline/optimize", "POST", { drive: drv, mode });
+        showToast(`✅ 已精简：从 ${res.before} 帧优化至 ${res.after} 帧（移除 ${res.removed} 帧冗余记录）`);
+        selectedTimelineCompareId = "";
+        await loadTimeline(drv, "");
       } catch (e) {
         showToast(e.message, true);
       }

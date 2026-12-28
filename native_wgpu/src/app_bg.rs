@@ -1,0 +1,1665 @@
+//! Background thread spawners & BgMsg event drain for App.
+
+use super::*;
+
+impl App {
+    pub(crate) fn spawn_overview_refresh(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let drives: Vec<VolumeStats> = win_native::list_fixed_drives()
+                .into_iter()
+                .filter_map(|d| win_native::get_volume_stats(&d))
+                .collect();
+            let dnames: Vec<String> = drives.iter().map(|d| d.drive.clone()).collect();
+            let rb_pol = native_cleanup::inspect_recycle_bin_policy(&dnames);
+            let (mut i, mut b) = (0u64, 0u64);
+            for d in &drives {
+                if let Some(q) = win_native::query_recycle_bin(Some(&d.drive)) {
+                    i += q.items;
+                    b += q.bytes;
+                }
+            }
+            let _ = tx.send(BgMsg::Overview { drives, rb: RecycleBinStats { items: i, bytes: b }, rb_pol });
+        });
+    }
+
+    pub(crate) fn spawn_breakdown(&mut self, drive: &str) {
+        self.active_drive = drive.to_string();
+        self.drill_path = format!("{drive}\\");
+        self.drill_mode = DrillMode::Folders;
+        self.snapshots = engine::load_snapshots(drive);
+        if let Some(c) = self.bd_cache.get(drive).cloned().or_else(|| store::load_ui_breakdown_cache(drive)) {
+            self.drill_items = c.items.clone();
+            self.drill_ms = c.elapsed_ms;
+            self.breakdown = Some(c);
+        }
+        self.bd_busy = true;
+        self.reset_scroll(0.0);
+        let d = drive.to_string();
+        let tx = self.tx.clone();
+        let elev = self.is_elevated;
+        let cancel = self.cancel_flag.clone();
+        thread::spawn(move || {
+            let usn = ntfs_mft::query_usn_status(&d);
+            let _ = tx.send(BgMsg::Usn(usn));
+            if cancel.load(Ordering::Relaxed) { return; }
+            if elev {
+                if let Ok(mft) = ntfs_mft::scan_drive_mft(&d) {
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(BgMsg::Breakdown { bd: mft.breakdown, used_mft: true, mft_recs: mft.record_count, mft_index: mft.index_entries });
+                    }
+                    return;
+                }
+            }
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::Breakdown { bd: engine::scan_drive_breakdown(&d), used_mft: false, mft_recs: 0, mft_index: Vec::new() });
+            }
+        });
+    }
+
+    /// Layer 5 hover prewarm: quietly fills `drill_cache` after >120ms hover without flashing UI.
+    pub(crate) fn spawn_drill_prewarm(&self, path: &str) {
+        if self.bd_busy { return; }
+        let key = path.trim_end_matches('\\').to_lowercase();
+        if self.drill_cache.get(&key).is_some_and(|(ts, _, _)| ts.elapsed().as_secs() < 60) {
+            return;
+        }
+        if !Path::new(path).is_dir() { return; }
+        let p = path.to_string();
+        let excl = self.exclusions.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let (items, elapsed_ms) = engine::list_children_measured_opts(Path::new(&p), 6_000, 20, &excl, None);
+            let _ = tx.send(BgMsg::DrillPrewarm { path: p, items, elapsed_ms });
+        });
+    }
+
+    pub(crate) fn spawn_prewarm_drives(&self) {
+        let targets: Vec<String> = self
+            .drives
+            .iter()
+            .filter(|d| !d.drive.eq_ignore_ascii_case(&self.active_drive))
+            .take(3)
+            .map(|d| d.drive.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let elev = self.is_elevated;
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            for d in targets {
+                let bd = if elev {
+                    ntfs_mft::scan_drive_mft(&d)
+                        .map(|m| m.breakdown)
+                        .unwrap_or_else(|_| engine::scan_drive_breakdown(&d))
+                } else {
+                    engine::scan_drive_breakdown(&d)
+                };
+                let _ = tx.send(BgMsg::BreakdownPrewarm { drive: d, bd });
+            }
+        });
+    }
+
+    pub(crate) fn refresh_recycle_bin_now(&mut self) {
+        let mut total_i = 0u64;
+        let mut total_b = 0u64;
+        let mut per = Vec::with_capacity(self.all_drives.len());
+        for d in &self.all_drives {
+            if let Some(q) = win_native::query_recycle_bin(Some(d)) {
+                total_i += q.items;
+                total_b += q.bytes;
+                per.push((d.clone(), q));
+            }
+        }
+        self.recycle_bin = RecycleBinStats { items: total_i, bytes: total_b };
+        self.rb_per_drive = per;
+    }
+
+    pub(crate) fn spawn_drill(&mut self, path: &str, dir: f32) {
+        self.drill_path = path.to_string();
+        self.drill_cancel.store(true, Ordering::Relaxed);
+        self.drill_cancel = Arc::new(AtomicBool::new(false));
+        self.drill_epoch = self.drill_epoch.wrapping_add(1);
+        let key = path.trim_end_matches('\\').to_lowercase();
+        if let Some((ts, cached, ms)) = self.drill_cache.get(&key) {
+            if ts.elapsed().as_secs() < 60 {
+                self.drill_items = cached.clone();
+                self.drill_ms = *ms;
+                self.bd_busy = false;
+                // Instant cache hit -> smooth directional slide
+                self.reset_scroll(dir);
+                return;
+            }
+        }
+        // Cache miss -> ZERO horizontal bounce so the list doesn't "jitter" before real sizes arrive.
+        self.reset_scroll(0.0);
+        if let Some(arena_kids) = self.arena.as_ref().and_then(|a| a.children_breakdown(path, 60)) {
+            self.drill_items = arena_kids;
+            self.drill_ms = 0.4;
+        } else {
+            let (mut shallow, sh_ms) = engine::list_children_shallow(Path::new(path), 60);
+            shallow.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            self.drill_items = shallow;
+            self.drill_ms = sh_ms;
+        }
+        self.bd_busy = true;
+        let p = path.to_string();
+        let excl = self.exclusions.clone();
+        let cancel = self.drill_cancel.clone();
+        let tx = self.tx.clone();
+        let epoch = self.drill_epoch;
+        thread::spawn(move || {
+            let (items, elapsed_ms) = engine::list_children_measured_opts(Path::new(&p), 14_000, 30, &excl, Some(&cancel));
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::Children { epoch, path: p, items, elapsed_ms, is_exp: false });
+            }
+        });
+    }
+
+    pub(crate) fn spawn_drill_files(&mut self) {
+        self.bd_busy = true;
+        self.reset_scroll(0.0);
+        let p = self.drill_path.clone();
+        let min_mb = self.large_min_mb.min(50);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let (files, elapsed_ms) = engine::scan_large_files(Path::new(&p), min_mb, 40);
+            let _ = tx.send(BgMsg::DrillLarge { path: p, files, elapsed_ms });
+        });
+    }
+
+    pub(crate) fn spawn_exp_tree(&mut self, path: &str) {
+        self.exp_tree_path = path.to_string();
+        self.reset_scroll(0.0);
+        self.drill_cancel.store(true, Ordering::Relaxed);
+        self.drill_cancel = Arc::new(AtomicBool::new(false));
+        self.drill_epoch = self.drill_epoch.wrapping_add(1);
+        let key = path.trim_end_matches('\\').to_lowercase();
+        if let Some((ts, cached, ms)) = self.drill_cache.get(&key) {
+            if ts.elapsed().as_secs() < 60 {
+                self.exp_tree_items = cached.clone();
+                self.exp_tree_ms = *ms;
+                self.exp_tree_busy = false;
+                return;
+            }
+        }
+        if let Some(arena_kids) = self.arena.as_ref().and_then(|a| a.children_breakdown(path, 60)) {
+            self.exp_tree_items = arena_kids;
+            self.exp_tree_ms = 0.4;
+        } else {
+            let (shallow, sh_ms) = engine::list_children_shallow(Path::new(path), 60);
+            self.exp_tree_items = shallow;
+            self.exp_tree_ms = sh_ms;
+        }
+        self.exp_tree_busy = true;
+        let p = path.to_string();
+        let excl = self.exclusions.clone();
+        let cancel = self.drill_cancel.clone();
+        let tx = self.tx.clone();
+        let epoch = self.drill_epoch;
+        thread::spawn(move || {
+            let (items, elapsed_ms) = engine::list_children_measured_opts(Path::new(&p), 14_000, 30, &excl, Some(&cancel));
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::Children { epoch, path: p, items, elapsed_ms, is_exp: true });
+            }
+        });
+    }
+
+    pub(crate) fn spawn_apps(&mut self) {
+        self.apps_busy = true;
+        self.apps_loaded = true;
+        self.reset_scroll(0.0);
+        let excl = self.exclusions.clone();
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let (apps, elapsed_ms) = engine::scan_installed_apps_and_sizes_cancel(Some(&cancel));
+            if cancel.load(Ordering::Relaxed) { return; }
+            let catalog = migrator::scan_software_migration_catalog(&apps, &excl);
+            let _ = tx.send(BgMsg::Apps { apps, catalog, elapsed_ms });
+        });
+    }
+
+    pub(crate) fn spawn_caches(&mut self, is_eod: bool) {
+        self.cache_busy = true;
+        self.cache_loaded = true;
+        self.cache_is_eod = is_eod;
+        self.cache_sub_parent = None;
+        self.reset_scroll(0.0);
+        let df = if !self.cache_drives_sel.is_empty() {
+            None
+        } else if self.cache_c_only {
+            Some("C:".to_string())
+        } else {
+            None
+        };
+        let multi_sel = self.cache_drives_sel.clone();
+        let age = if self.cache_age7 { 7 } else { 0 };
+        let rules = self.custom_rules.clone();
+        let allowed_drv = self.app_cfg.allowed_drives.clone();
+        let excl = self.exclusions.clone();
+        let max_entries = self.app_cfg.rule_preview_max_entries as u64;
+        let timeout_sec = self.app_cfg.rule_preview_timeout_sec as u64;
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        let epoch = self.cancel_epoch;
+        thread::spawn(move || {
+            let (mut items, elapsed_ms) = if is_eod {
+                engine::scan_eod_caches_opts(&allowed_drv, &excl, Some(&cancel))
+            } else {
+                engine::scan_caches_full_opts(false, df.as_deref(), age, max_entries, timeout_sec, &allowed_drv, &excl, Some(&cancel))
+            };
+            if !is_eod {
+                let mut custom_entries = store::measure_custom_rules_as_caches_filtered(&rules, &allowed_drv, &excl);
+                items.append(&mut custom_entries);
+            }
+            if !multi_sel.is_empty() {
+                items.retain(|it| {
+                    let d = it.path.get(..2).unwrap_or("C:").to_uppercase();
+                    multi_sel.iter().any(|sel| sel.eq_ignore_ascii_case(&d))
+                });
+            }
+            items.retain(|it| native_cleanup::is_safe_cache_entry(Path::new(&it.path), &it.action, &excl));
+            items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+            let _ = tx.send(BgMsg::Caches { epoch, items, elapsed_ms, is_eod });
+        });
+    }
+
+    pub(crate) fn spawn_cache_children(&mut self, dir: &str, action: &str) {
+        let p = dir.to_string();
+        let act = action.to_string();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let items = engine::inspect_cache_children_for(Path::new(&p), &act, 25);
+            let _ = tx.send(BgMsg::CacheChildren { parent_path: p, items });
+        });
+    }
+
+    pub(crate) fn spawn_orphans(&mut self) {
+        self.orphans_busy = true;
+        self.orphans_loaded = true;
+        self.reset_scroll(0.0);
+        let excl = self.exclusions.clone();
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        let epoch = self.cancel_epoch;
+        thread::spawn(move || {
+            let (items, elapsed_ms) = engine::scan_uninstall_orphans_opts(&excl, Some(&cancel));
+            let _ = tx.send(BgMsg::Orphans { epoch, items, elapsed_ms });
+        });
+    }
+
+    pub(crate) fn spawn_heuristic(&mut self) {
+        self.heur_busy = true;
+        self.heur_loaded = true;
+        self.reset_scroll(0.0);
+        let allowed = self.app_cfg.allowed_drives.clone();
+        let excl = self.exclusions.clone();
+        let covered: Vec<String> = self.caches.iter().map(|c| c.path.clone()).collect();
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let stats = heuristic::scan_heuristic_all_drives(&allowed, &excl, 100, &covered, Some(&cancel));
+            let _ = tx.send(BgMsg::Heuristic(stats));
+        });
+    }
+
+    pub(crate) fn spawn_large(&mut self) {
+        self.reset_scroll(0.0);
+        let root = self.exp_root.clone();
+        let min_mb = self.large_min_mb;
+        let allowed = self.app_cfg.allowed_drives.clone();
+        let excl = self.exclusions.clone();
+        let is_all = root.eq_ignore_ascii_case("ALL") || root.trim().is_empty();
+
+        // Instant <5 ms response from the in-memory ArenaTree when already indexed!
+        if let Some(arena) = self.arena.as_ref().filter(|a| !a.is_empty()) {
+            let filter = if is_all { None } else { Some(root.as_str()) };
+            let (hits, ms) = arena.largest_files_arena(filter, min_mb, 200);
+            let safe_hits: Vec<LargeFileItem> = hits
+                .into_iter()
+                .filter(|it| {
+                    let drv_ok = !is_all
+                        || allowed.is_empty()
+                        || it.path.get(..2).is_some_and(|d| allowed.iter().any(|a| a.eq_ignore_ascii_case(d)));
+                    drv_ok && !native_cleanup::hits_user_exclusions(Path::new(&it.path), &excl)
+                })
+                .collect();
+            if !safe_hits.is_empty() {
+                self.large_files = safe_hits;
+                self.large_ms = ms;
+                self.large_busy = false;
+                return;
+            }
+        }
+
+        // Fallback: parallel per-drive Win32 walk (never blocks sequentially across C:/D:/E:/F:)
+        self.large_busy = true;
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        let epoch = self.cancel_epoch;
+        thread::spawn(move || {
+            if is_all {
+                let drives: Vec<String> = win_native::list_fixed_drives()
+                    .into_iter()
+                    .filter(|d| allowed.is_empty() || allowed.iter().any(|a| a.eq_ignore_ascii_case(d)))
+                    .collect();
+                let (all, ms) = engine::scan_large_files_multi_opts(&drives, min_mb, 80, &excl, Some(&cancel));
+                let _ = tx.send(BgMsg::Large { epoch, items: all, elapsed_ms: ms });
+            } else {
+                let (items, elapsed_ms) = engine::scan_large_files_opts(Path::new(&root), min_mb, 60, &excl, Some(&cancel));
+                let _ = tx.send(BgMsg::Large { epoch, items, elapsed_ms });
+            }
+        });
+    }
+
+    pub(crate) fn recompute_dup_selection(&mut self) {
+        self.dup_selected.clear();
+        let locks = parse_dup_lock_roots(&self.dup_lock);
+        for g in &self.dup_groups {
+            let keep_idx = pick_dup_keeper_idx_multi(&g.paths, &locks);
+            for (pi, p) in g.paths.iter().enumerate() {
+                let is_locked = path_hits_any_lock(p, &locks);
+                let safety = engine::classify_file_safety(p, &self.installed_app_roots);
+                if !is_locked && pi != keep_idx && self.is_safe_ui(p) && safety.allow_recycle {
+                    self.dup_selected.insert(p.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn spawn_hotspots(&mut self, cat: &'static str) {
+        self.cat_hotspot_busy = true;
+        let drv = self.active_drive.clone();
+        let base_items = self.breakdown.as_ref().map(|b| b.items.clone()).unwrap_or_default();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let items = engine::collect_category_hotspots(&drv, cat, &base_items);
+            let _ = tx.send(BgMsg::Hotspots { drive: drv, cat, items });
+        });
+    }
+
+    pub(crate) fn spawn_suspects(&mut self) {
+        self.suspects_busy = true;
+        let drv = self.active_drive.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let items = extras::scan_sudden_bloat_suspects(&drv);
+            let _ = tx.send(BgMsg::SpaceSuspects { drive: drv, items });
+        });
+    }
+
+    pub(crate) fn spawn_dups(&mut self) {
+        self.dup_busy = true;
+        self.dup_progress = Some((0.02, "准备扫描重复文件…".into()));
+        self.reset_scroll(0.0);
+        let root = self.exp_root.clone();
+        let lock_ref = self.dup_lock.trim().to_string();
+        let min_mb = self.dup_min_mb;
+        let allowed = self.app_cfg.allowed_drives.clone();
+        let excl = self.exclusions.clone();
+        let app_roots = self.installed_app_roots.clone();
+        let include_apps = self.dup_include_apps;
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        let epoch = self.cancel_epoch;
+        thread::spawn(move || {
+            let roots: Vec<PathBuf> = if root.eq_ignore_ascii_case("ALL") || root.trim().is_empty() {
+                let all_d = win_native::list_fixed_drives();
+                let use_d: Vec<String> = if allowed.is_empty() {
+                    all_d
+                } else {
+                    all_d.into_iter().filter(|d| allowed.iter().any(|a| a.eq_ignore_ascii_case(d))).collect()
+                };
+                use_d.into_iter().map(|d| PathBuf::from(format!("{d}\\"))).collect()
+            } else {
+                vec![PathBuf::from(&root)]
+            };
+            if roots.is_empty() {
+                let _ = tx.send(BgMsg::Dups { epoch, groups: Vec::new(), elapsed_ms: 0.0 });
+                return;
+            }
+            let ref_roots: Vec<PathBuf> = lock_ref
+                .split([',', ';'])
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+                .map(PathBuf::from)
+                .filter(|lp| !roots.iter().any(|r| r == lp))
+                .collect();
+            let (groups, elapsed_ms) = engine::scan_duplicates_smart(
+                &roots,
+                &ref_roots,
+                min_mb,
+                &excl,
+                &app_roots,
+                include_apps,
+                Some(&cancel),
+                &|msg, pct| {
+                    let _ = tx.send(BgMsg::DupProgress { epoch, pct, msg: msg.to_string() });
+                },
+            );
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::Dups { epoch, groups, elapsed_ms });
+            }
+        });
+    }
+
+    pub(crate) fn spawn_startup_hydrate(&self) {
+        let tx = self.tx.clone();
+        let dl_dir = self.archive_dir.clone();
+        let excl = self.exclusions.clone();
+        let src = self.mig_custom_src.clone();
+        let dst = self.mig_custom_dst.clone();
+        let active_drv = self.active_drive.clone();
+        thread::spawn(move || {
+            let mut arena = arena_index::ArenaTree::snapshot_path()
+                .and_then(|p| arena_index::ArenaTree::load_bin(&p).ok());
+            // Layer 3: wire live USN Journal delta sync into ArenaTree when elevated!
+            if pro::is_process_elevated() {
+                if let Some(ref mut tree) = arena {
+                    let mut cursors = arena_index::ArenaTree::load_usn_cursors();
+                    let mut any_applied = 0usize;
+                    let mut cursor_dirty = false;
+                    for (drv, jid, last_usn) in &mut cursors {
+                        if let Ok(delta) = ntfs_mft::read_usn_journal_deltas(drv, *jid, *last_usn, 4096) {
+                            if !delta.needs_full_rescan && delta.next_usn != *last_usn {
+                                let (applied, need_full) = tree.apply_usn_deltas(&delta);
+                                if !need_full {
+                                    *jid = delta.journal_id;
+                                    *last_usn = delta.next_usn;
+                                    any_applied += applied;
+                                    cursor_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    if any_applied > 0 {
+                        if let Some(fp) = arena_index::ArenaTree::snapshot_path() {
+                            let _ = tree.save_bin(&fp);
+                        }
+                    }
+                    if cursor_dirty {
+                        let _ = arena_index::ArenaTree::save_usn_cursors(&cursors);
+                    }
+                }
+            }
+            let (idx_entries, mut index_summary) = if arena.is_some() {
+                let (_, sum) = store::load_file_index_summary_only();
+                (Vec::new(), sum)
+            } else {
+                store::load_file_index()
+            };
+            if arena.is_none() && !idx_entries.is_empty() {
+                let built = arena_index::ArenaTree::build_from_indexed_entries(&idx_entries);
+                if let Some(fp) = arena_index::ArenaTree::snapshot_path() {
+                    let _ = built.save_bin(&fp);
+                }
+                arena = Some(built);
+            }
+            let n_indexed = arena.as_ref().map(|a| a.len()).unwrap_or(0);
+            if let Some(ref mut s) = index_summary {
+                if s.total_entries == 0 && n_indexed > 0 { s.total_entries = n_indexed; }
+            }
+            let index_freshness = store::check_index_freshness(index_summary.as_ref()).1;
+            let archive_preview = if !dl_dir.is_empty() {
+                extras::preview_smart_archive_filtered(Path::new(&dl_dir), &excl, 0)
+            } else {
+                Vec::new()
+            };
+            let mig_safety = migrator::inspect_migration_safety(&src, &dst);
+            let env_statuses = extras::get_env_redirect_statuses();
+            let premount_statuses = extras::get_premount_statuses();
+            let tools_catalog = pro::detect_tools_catalog(&active_drv, n_indexed);
+            let ledger_entries = extras::load_ledger(30);
+            let mig_history = migrator::load_mig_history(30);
+            let cached_apps = store::load_apps_cache().unwrap_or_default();
+            let _ = tx.send(BgMsg::StartupHydrate {
+                arena,
+                index_summary,
+                index_freshness,
+                archive_preview,
+                mig_safety,
+                env_statuses,
+                premount_statuses,
+                tools_catalog,
+                ledger_entries,
+                mig_history,
+                cached_apps,
+            });
+        });
+    }
+
+    pub(crate) fn spawn_arena_rebuild(&self, entries: Vec<IndexedEntry>) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let tree = arena_index::ArenaTree::build_from_indexed_entries(&entries);
+            if let Some(fp) = arena_index::ArenaTree::snapshot_path() {
+                let _ = tree.save_bin(&fp);
+            }
+            let _ = tx.send(BgMsg::ArenaReady { tree });
+        });
+    }
+
+    pub(crate) fn run_search(&mut self, query: String) {
+        self.search_query = query.clone();
+        self.reset_scroll(0.0);
+        let drv = if self.exp_root.len() >= 2 && self.exp_root.as_bytes()[1] == b':' {
+            Some(&self.exp_root[..2])
+        } else {
+            None
+        };
+        // Ultra-fast path 1: flat SoA ArenaTree (zero heap alloc for non-matching files)
+        if let Some(arena) = &self.arena {
+            if !arena.is_empty() {
+                let (hits, ms) = arena.search_arena_sorted(&query, drv, self.search_min_mb, self.search_cat, self.search_sort_recent, 100);
+                self.search_hits = hits;
+                self.search_ms = ms;
+                return;
+            }
+        }
+        // Fast path 2: persistent TSV index (< 15ms)
+        if !self.file_index.is_empty() {
+            let (hits_idx, ms) = store::search_file_index(&self.file_index, &query, drv, self.search_min_mb, self.search_cat, 100);
+            self.search_hits = hits_idx.into_iter().map(|e| pro::SearchHit { name: e.name, path: e.path, size_bytes: e.size_bytes }).collect();
+            self.search_ms = ms;
+            return;
+        }
+        // Fallback: instant BFS search
+        self.search_busy = true;
+        let root = self.exp_root.clone();
+        let min_b = self.search_min_mb.saturating_mul(1024 * 1024);
+        let cat = self.search_cat;
+        let tx = self.tx.clone();
+        let epoch = self.cancel_epoch;
+        thread::spawn(move || {
+            let q = if query.trim().is_empty() { "." } else { query.trim() };
+            let (mut hits, elapsed_ms) = pro::quick_search_files(Path::new(&root), q, 45_000);
+            hits.retain(|h| h.size_bytes >= min_b && cat.is_none_or(|c| engine::classify_file_with_size(&h.path, h.size_bytes) == c));
+            let _ = tx.send(BgMsg::Search { epoch, hits, elapsed_ms, query });
+        });
+    }
+
+    pub(crate) fn spawn_rebuild_index(&mut self) {
+        self.index_busy = true;
+        let drives: Vec<String> = self.drives.iter().map(|d| d.drive.clone()).collect();
+        let excl = self.exclusions.clone();
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        let epoch = self.cancel_epoch;
+        thread::spawn(move || {
+            match store::rebuild_file_index_with_opts(&drives, 25_000, &excl, &cancel, None) {
+                Ok((entries, summary)) => {
+                    let _ = tx.send(BgMsg::IndexRebuilt { epoch, entries, summary });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMsg::IndexErr(e));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn spawn_hot_cold(&mut self) {
+        self.hot_cold_busy = true;
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if cancel.load(Ordering::Relaxed) { return; }
+            let list = pro::scan_hot_cold_presets();
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::HotCold(list));
+            }
+        });
+    }
+
+    pub(crate) fn spawn_junctions(&mut self) {
+        self.junctions_busy = true;
+        let mut cands: Vec<String> = self.mig_items.iter().map(|i| i.path.clone()).collect();
+        if !self.mig_custom_src.trim().is_empty() {
+            cands.push(self.mig_custom_src.trim().to_string());
+        }
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if cancel.load(Ordering::Relaxed) { return; }
+            let list = pro::scan_junction_inventory(&cands);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::Junctions(list));
+            }
+        });
+    }
+
+    pub(crate) fn spawn_mig(&mut self) {
+        self.mig_busy = true;
+        self.mig_loaded = true;
+        self.reset_scroll(0.0);
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if cancel.load(Ordering::Relaxed) { return; }
+            let (items, elapsed_ms) = engine::scan_migration_candidates();
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::Migration { items, elapsed_ms });
+            }
+        });
+    }
+
+    pub(crate) fn spawn_cleanup(&mut self, items: Vec<native_cleanup::CleanupItem>, tag: &'static str) {
+        if self.block_if_readonly() { return; }
+        let excl = self.exclusions.clone();
+        let dry = self.app_cfg.dry_run;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut gated = Vec::new();
+            let mut blocked = Vec::new();
+            for it in items {
+                if native_cleanup::is_safe_cache_entry(Path::new(&it.path), &it.action, &excl) {
+                    gated.push(it);
+                } else {
+                    blocked.push((it.path, "命中保护名单或用户白名单，已拦截".into()));
+                }
+            }
+            let mut out = native_cleanup::execute_cleanup_items_with_exclusions(&gated, &excl, dry);
+            out.skipped.extend(blocked);
+            let _ = tx.send(BgMsg::CleanupDone {
+                moved: out.moved_count,
+                bytes: out.recycled_bytes,
+                skipped: out.skipped,
+                vol_deltas: out.volume_free_deltas,
+                verified: out.recycle_verified,
+                tag,
+            });
+        });
+    }
+
+    pub(crate) fn spawn_empty_rb(&mut self, drive: Option<String>) {
+        if self.block_if_readonly() { return; }
+        let tx = self.tx.clone();
+        thread::spawn(move || { let _ = tx.send(BgMsg::EmptyRbDone(native_cleanup::empty_recycle_bin_for(drive.as_deref()))); });
+    }
+
+    pub(crate) fn spawn_cleanup_mig_backup(&mut self, id: String, label: String) {
+        if self.block_if_readonly() { return; }
+        self.mig_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = migrator::cleanup_backup_by_id(&id).map(|b| (label, b));
+            let _ = tx.send(BgMsg::MigBakDone(res));
+        });
+    }
+
+    pub(crate) fn spawn_rollback_mig(&mut self, id: String) {
+        if self.block_if_readonly() { return; }
+        self.mig_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(BgMsg::MigRollbackDone(migrator::rollback_migration_by_id(&id)));
+        });
+    }
+
+    pub(crate) fn spawn_migrate(&mut self, src: String, dst: String) {
+        if self.block_if_readonly() { return; }
+        self.mig_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || { let _ = tx.send(BgMsg::MigrationDone(migrator::migrate_folder_junction(&src, &dst))); });
+    }
+
+    pub(crate) fn spawn_restore(&mut self, src: String) {
+        if self.block_if_readonly() { return; }
+        self.mig_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || { let _ = tx.send(BgMsg::RestoreDone(migrator::restore_junction_migration(&src))); });
+    }
+
+    pub(crate) fn spawn_unmount_junction(&mut self, path: String) {
+        if self.block_if_readonly() { return; }
+        self.junctions_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || { let _ = tx.send(BgMsg::UnmountDone(migrator::unmount_broken_junction(&path))); });
+    }
+
+    pub(crate) fn spawn_repair_junction(&mut self, src: String, dst: String, policy: &'static str) {
+        if self.block_if_readonly() { return; }
+        self.junctions_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || { let _ = tx.send(BgMsg::RepairDone(migrator::repair_junction_merge_mode(&src, &dst, policy))); });
+    }
+
+    pub(crate) fn spawn_relink_keep(&mut self, src: String, dst: String) {
+        if self.block_if_readonly() { return; }
+        self.junctions_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || { let _ = tx.send(BgMsg::RelinkDone(migrator::relink_keep_target(&src, &dst))); });
+    }
+
+    pub(crate) fn spawn_mig_history(&mut self) {
+        self.mig_backups_busy = true;
+        self.mig_history = migrator::load_mig_history(40);
+        let mut origins: Vec<String> = self.mig_history.iter().map(|h| h.src.clone()).collect();
+        origins.extend(self.mig_items.iter().map(|c| c.path.clone()));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let baks = migrator::scan_all_migration_backups(&origins);
+            let _ = tx.send(BgMsg::Backups(baks));
+        });
+    }
+
+    pub(crate) fn spawn_hardlink(&mut self, keep: String, dup: String) {
+        if self.block_if_readonly() { return; }
+        self.dup_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || { let _ = tx.send(BgMsg::HardlinkDone(extras::merge_duplicate_hardlink(&keep, &dup))); });
+    }
+
+    pub(crate) fn spawn_batch_hardlink(&mut self, pairs: Vec<(String, String)>) {
+        if self.block_if_readonly() { return; }
+        self.dup_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut merged = 0usize;
+            let mut bytes = 0u64;
+            let mut skipped = 0usize;
+            for (k, d) in pairs {
+                match extras::merge_duplicate_hardlink(&k, &d) {
+                    Ok(b) => { merged += 1; bytes = bytes.saturating_add(b); }
+                    Err(_) => { skipped += 1; }
+                }
+            }
+            let _ = tx.send(BgMsg::BatchHardlinkDone { merged, bytes, skipped });
+        });
+    }
+
+    pub(crate) fn spawn_browse_folder(&self, target: FocusField, title: &'static str) {
+        let hwnd = self.hwnd_raw();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Some(p) = data::browse_folder_dialog(hwnd, title) {
+                let _ = tx.send(BgMsg::PickedFolder { target, path: p });
+            }
+        });
+    }
+
+    pub(crate) fn run_local_ai_inspect(&mut self, raw: &str) {
+        self.ai_path = raw.to_string();
+        self.ai_res = Some(engine::explain_path_offline(raw));
+        let p = raw.to_string();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let stats = engine::inspect_path_deep(&p);
+            let _ = tx.send(BgMsg::DeepInspect { path: p, stats });
+        });
+    }
+
+    pub(crate) fn spawn_online_ai_inspect(&mut self) {
+        if !self.ai_cfg.enabled {
+            self.toast("请先在「系统设置」启用在线 AI 并保存配置", true);
+            return;
+        }
+        self.ai_busy = true;
+        let cfg = self.ai_cfg.clone();
+        let path = self.ai_path.clone();
+        let deep = self.ai_deep.clone();
+        let hint = self.ai_res.as_ref().map(|r| r.title).unwrap_or("");
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ext_info = deep.map(|d| {
+                let exts: Vec<String> = d.top_exts.iter().map(|(e, b)| format!("{e} {}", engine::fmt_bytes(*b))).collect();
+                format!("存在={}, 测算体积={}, 文件数={}, 后缀分布=[{}]", d.exists, engine::fmt_bytes(d.total_bytes), d.file_count, exts.join(", "))
+            }).unwrap_or_default();
+            let sys = "你是 Windows 磁盘清理与存储架构专家。请用简洁中文分三点回答：1.这是什么文件/软件数据 2.能否安全删除或是否适合搬家 3.推荐操作（绝不鼓励删除系统目录或聊天/个人媒体原文件）。";
+            let usr = format!("路径：{path}\n离线初判：{hint}\n磁盘结构统计：{ext_info}");
+            let res = ai_client::call_chat_completion(&cfg, sys, &usr);
+            let _ = tx.send(BgMsg::AiReply { kind: AiSub::Inspect, question: path, res });
+        });
+    }
+
+    pub(crate) fn spawn_ai_ask(&mut self, q: String) {
+        self.ai_question = q.clone();
+        let summary: String = self.drives.iter().map(|d| format!("{} 可用 {}/{}", d.drive, engine::fmt_bytes(d.free_bytes), engine::fmt_bytes(d.total_bytes))).collect::<Vec<_>>().join("；");
+        if !self.ai_cfg.enabled {
+            let ql = q.to_lowercase();
+            let ans = if ql.contains("c 盘") || ql.contains("优先") {
+                format!("【离线小建议】（当前盘符：{summary}）\n1. 点「智能瘦身 → 一键扫垃圾」，绿色「安全」项可以直接清，不会丢登录。\n2. 去「无损搬家」把下载、视频、AI 模型或微信大文件夹挪到别的盘，软件照常能打开。\n3. 去「大文件与去重」一键找出大视频和存了两份的重复文件。")
+            } else if ql.contains("搬") {
+                "【适合搬到 D/E 盘的大文件夹】\n• 推荐：下载(Downloads)、视频(Videos)、图片(Pictures)、AI 模型(.ollama / huggingface)、剪映缓存、Steam 游戏库。\n• 在「无损搬家 → 新文件存D盘」里可以顺手把以后新下载的东西自动指到数据盘。".into()
+            } else if ql.contains("聊天") || ql.contains("登录") {
+                "【会不会丢聊天记录或登录？】\n• 绿色「安全」缓存和临时文件不会动微信聊天记录和登录状态；千万别直接删整个 WeChat Files 文件夹，用「无损搬家」挪走最稳妥。".into()
+            } else {
+                format!("【离线清理建议】（当前：{summary}）\n推荐 3 步走：① 智能瘦身点「一键扫垃圾」清安全项；② 空间变化看看最近什么变大了；③ 无损搬家把占 C 盘的大文件夹挪走。")
+            };
+            self.ai_answer = Some(ans.clone());
+            self.ai_history.insert(0, (q, ans));
+            self.ai_history.truncate(5);
+            return;
+        }
+        self.ai_busy = true;
+        let cfg = self.ai_cfg.clone();
+        let prior_ctx: String = self
+            .ai_history
+            .iter()
+            .take(2)
+            .rev()
+            .map(|(pq, pa)| format!("上一轮问：{pq}\n答：{}", ellipsize_end(pa, 160)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let sys = "你是 TidyDrive Windows 磁盘整理顾问，回答需安全保守：普通清理走回收站，大户推荐无损搬家到数据盘，个人媒体与聊天记录提醒先核对。";
+            let usr = if prior_ctx.is_empty() {
+                format!("本机磁盘概览：{summary}\n用户问题：{q}")
+            } else {
+                format!("本机磁盘概览：{summary}\n近期对话上下文：\n{prior_ctx}\n当前问题：{q}")
+            };
+            let res = ai_client::call_chat_completion(&cfg, sys, &usr);
+            let _ = tx.send(BgMsg::AiReply { kind: AiSub::Ask, question: q, res });
+        });
+    }
+
+    pub(crate) fn is_user_task_busy(&self) -> bool {
+        self.bd_busy || self.cat_hotspot_busy || self.suspects_busy || self.apps_busy || self.cache_busy || self.orphans_busy || self.large_busy
+            || self.dup_busy || self.search_busy || self.index_busy || self.exp_tree_busy
+            || self.hot_cold_busy || self.mig_busy || self.junctions_busy || self.mig_backups_busy || self.ai_busy
+            || self.heur_busy || self.judge_busy
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.is_user_task_busy() || self.hydrate_busy
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        let scroll_m = (self.scroll_target_y - self.scroll_y).abs() > 0.25;
+        let trans = self.trans_dir.abs() > 0.1 && self.trans_start.elapsed() < Duration::from_millis(145);
+        self.is_busy() || scroll_m || trans || self.toast.is_some() || self.scrollbar_drag.is_some()
+    }
+
+    pub(crate) fn drain_bg(&mut self) -> bool {
+        let mut dirty = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            dirty = true;
+            match msg {
+                BgMsg::Overview { drives, rb, rb_pol } => {
+                    self.all_drives = drives.iter().map(|d| d.drive.clone()).collect();
+                    let filtered = filter_allowed_drives(drives, &self.app_cfg.allowed_drives);
+                    let drv_names: Vec<String> = filtered.iter().map(|d| d.drive.clone()).collect();
+                    self.rec_drives = win_native::suggest_preferred_migration_drives(&drv_names);
+                    self.drives = filtered;
+                    self.recycle_bin = rb;
+                    self.rb_policy = rb_pol;
+                    self.refresh_recycle_bin_now();
+                    self.index_freshness = store::check_index_freshness(self.index_summary.as_ref()).1;
+                    self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.file_index.len());
+                    if self.app_cfg.low_space_alert && !self.low_space_warned {
+                        if let Some(low) = self.drives.iter().find(|d| (d.free_bytes / (1024 * 1024 * 1024)) < self.app_cfg.low_space_gb) {
+                            self.low_space_warned = true;
+                            let free_s = engine::fmt_bytes(low.free_bytes);
+                            let msg = if i18n::is_en(&self.lang) {
+                                format!("Low disk space on {}: {} left (threshold {} GB)", low.drive, free_s, self.app_cfg.low_space_gb)
+                            } else {
+                                format!("{} 剩余空间不足（仅剩 {}，低于 {} GB 提醒线）", low.drive, free_s, self.app_cfg.low_space_gb)
+                            };
+                            self.toast(msg, true);
+                        }
+                    }
+                }
+                BgMsg::Usn(u) => {
+                    if u.active && u.journal_id > 0 {
+                        let cur_drv = self.active_drive.clone();
+                        let mut cursors = arena_index::ArenaTree::load_usn_cursors();
+                        if let Some(entry) = cursors.iter_mut().find(|(d, _, _)| d.eq_ignore_ascii_case(&cur_drv)) {
+                            entry.1 = u.journal_id;
+                            entry.2 = u.next_usn;
+                        } else {
+                            cursors.push((cur_drv, u.journal_id, u.next_usn));
+                        }
+                        let _ = arena_index::ArenaTree::save_usn_cursors(&cursors);
+                    }
+                    self.usn_status = Some(u);
+                    self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.file_index.len());
+                }
+                BgMsg::Breakdown { bd, used_mft, mft_recs, mft_index } => {
+                    store::save_ui_breakdown_cache(&bd);
+                    let _ = engine::maybe_auto_snapshot(&bd);
+                    // R-2: merge ONLY this drive's MFT entries & preserve all other drives + USN cursors!
+                    if !mft_index.is_empty() {
+                        if let Some((merged, msum)) = store::merge_drive_index_entries(&bd.volume.drive, &mft_index, None) {
+                            self.index_freshness = store::check_index_freshness(Some(&msum)).1;
+                            self.file_index = merged.clone();
+                            self.index_summary = Some(msum);
+                            self.spawn_arena_rebuild(merged);
+                            self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.file_index.len());
+                        }
+                    }
+                    self.bd_cache.insert(bd.volume.drive.clone(), bd.clone());
+                    if bd.volume.drive == self.active_drive {
+                        self.drill_items = bd.items.clone();
+                        self.drill_ms = bd.elapsed_ms;
+                        self.drill_path = format!("{}\\", bd.volume.drive);
+                        self.snapshots = engine::load_snapshots(&self.active_drive);
+                        self.breakdown = Some(bd);
+                        self.bd_used_mft = used_mft;
+                        self.bd_mft_recs = mft_recs;
+                        self.bd_busy = false;
+                    }
+                }
+                BgMsg::BreakdownPrewarm { drive, bd } => {
+                    store::save_ui_breakdown_cache(&bd);
+                    self.bd_cache.insert(drive, bd);
+                }
+                BgMsg::Children { epoch, path, items, elapsed_ms, is_exp } => {
+                    if epoch == self.drill_epoch {
+                        let key = path.trim_end_matches('\\').to_lowercase();
+                        if self.drill_cache.len() > 64 {
+                            self.drill_cache.clear();
+                        }
+                        self.drill_cache.insert(key, (Instant::now(), items.clone(), elapsed_ms));
+                        if is_exp {
+                            self.exp_tree_path = path;
+                            self.exp_tree_items = items;
+                            self.exp_tree_ms = elapsed_ms;
+                            self.exp_tree_busy = false;
+                        } else {
+                            self.drill_path = path;
+                            self.drill_items = items;
+                            self.drill_ms = elapsed_ms;
+                            self.bd_busy = false;
+                        }
+                    }
+                }
+                BgMsg::DrillPrewarm { path, items, elapsed_ms } => {
+                    let key = path.trim_end_matches('\\').to_lowercase();
+                    if self.drill_cache.len() > 64 {
+                        self.drill_cache.clear();
+                    }
+                    self.drill_cache.insert(key, (Instant::now(), items, elapsed_ms));
+                }
+                BgMsg::DrillLarge { path, files, elapsed_ms } => {
+                    if path == self.drill_path {
+                        self.drill_files = files;
+                        self.drill_ms = elapsed_ms;
+                    }
+                    self.bd_busy = false;
+                }
+                BgMsg::CacheChildren { parent_path, items } => {
+                    self.cache_sub_parent = Some(parent_path);
+                    self.cache_sub_selected.clear();
+                    for it in &items {
+                        if native_cleanup::is_safe_with_exclusions(Path::new(&it.path), &self.exclusions) {
+                            self.cache_sub_selected.insert(it.path.clone());
+                        }
+                    }
+                    self.cache_sub_items = items;
+                }
+                BgMsg::Apps { apps, catalog, elapsed_ms } => {
+                    store::save_apps_cache(&apps);
+                    self.apps = apps;
+                    self.mig_catalog = catalog;
+                    self.apps_ms = elapsed_ms;
+                    self.apps_busy = false;
+                }
+                BgMsg::Caches { epoch, items, elapsed_ms, is_eod } => {
+                    if epoch == self.cancel_epoch {
+                        let count = items.len();
+                        self.caches = items;
+                        self.cache_ms = elapsed_ms;
+                        self.cache_busy = false;
+                        if is_eod { self.toast(format!("快速扫描完成：{count} 项，耗时 {:.0} ms", elapsed_ms), false); }
+                    }
+                }
+                BgMsg::Orphans { epoch, items, elapsed_ms } => {
+                    if epoch == self.cancel_epoch {
+                        self.orphans = items;
+                        self.orphans_ms = elapsed_ms;
+                        self.orphans_busy = false;
+                    }
+                }
+                BgMsg::Large { epoch, items, elapsed_ms } => {
+                    if epoch == self.cancel_epoch {
+                        self.large_files = items;
+                        self.large_ms = elapsed_ms;
+                        self.large_busy = false;
+                    }
+                }
+                BgMsg::DupProgress { epoch, pct, msg } => {
+                    if epoch == self.cancel_epoch {
+                        self.dup_progress = Some((pct, msg));
+                    }
+                }
+                BgMsg::Dups { epoch, groups, elapsed_ms } => {
+                    if epoch == self.cancel_epoch {
+                        self.dup_page = 0;
+                        self.dup_groups = groups;
+                        self.recompute_dup_selection();
+                        self.dup_ms = elapsed_ms;
+                        self.dup_busy = false;
+                        self.dup_progress = None;
+                    }
+                }
+                BgMsg::Search { epoch, hits, elapsed_ms, query } => {
+                    if epoch == self.cancel_epoch {
+                        self.search_hits = hits;
+                        self.search_ms = elapsed_ms;
+                        self.search_query = query;
+                        self.search_busy = false;
+                    }
+                }
+                BgMsg::IndexRebuilt { epoch, entries, summary } => {
+                    if epoch == self.cancel_epoch {
+                        let n = summary.total_entries;
+                        let ms = summary.elapsed_ms;
+                        self.index_freshness = store::check_index_freshness(Some(&summary)).1;
+                        self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, n);
+                        self.file_index = entries.clone();
+                        self.index_summary = Some(summary);
+                        self.spawn_arena_rebuild(entries);
+                        self.index_busy = false;
+                        let m = if i18n::is_en(&self.lang) {
+                            format!("Index rebuilt: {n} files in {:.0} ms", ms)
+                        } else {
+                            format!("全盘索引建立完成：{n} 个文件，耗时 {:.0} ms", ms)
+                        };
+                        self.toast(m, false);
+                        let q = self.search_query.clone();
+                        self.run_search(q);
+                    }
+                }
+                BgMsg::IndexErr(e) => {
+                    self.index_busy = false;
+                    self.toast(e, true);
+                }
+                BgMsg::HotCold(list) => { self.hot_cold = list; self.hot_cold_busy = false; }
+                BgMsg::Junctions(list) => {
+                    self.junction_broken_count = list.iter().filter(|h| !h.healthy).count();
+                    self.junctions = list;
+                    self.junctions_busy = false;
+                }
+                BgMsg::Backups(baks) => {
+                    self.mig_backups = baks;
+                    self.mig_backups_busy = false;
+                }
+                BgMsg::Hotspots { drive, cat, items } => {
+                    if drive == self.active_drive && self.bd_cat_filter == Some(cat) {
+                        self.cat_hotspot_items = items;
+                    }
+                    self.cat_hotspot_busy = false;
+                }
+                BgMsg::SpaceSuspects { drive, items } => {
+                    if drive == self.active_drive {
+                        self.space_suspects = items;
+                    }
+                    self.suspects_busy = false;
+                }
+                BgMsg::Migration { items, elapsed_ms } => {
+                    let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+                    let health = pro::check_junction_health(&paths);
+                    self.junction_broken_count = health.iter().filter(|h| !h.healthy).count();
+                    self.mig_items = items;
+                    self.mig_ms = elapsed_ms;
+                    self.mig_busy = false;
+                }
+                BgMsg::MigrationDone(res) => {
+                    self.mig_busy = false;
+                    match res {
+                        Ok(ok) => {
+                            self.toast(format!("无损搬家成功（{}），原目录已备份为 .bak", engine::fmt_bytes(ok.copied_bytes)), false);
+                            self.ledger_entries = extras::load_ledger(40);
+                            self.spawn_overview_refresh();
+                            self.spawn_mig();
+                            self.spawn_junctions();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::RestoreDone(res) => {
+                    self.mig_busy = false;
+                    match res {
+                        Ok(prev) => {
+                            self.toast(format!("已搬回原位，原目标保留作备份：{prev}"), false);
+                            self.ledger_entries = extras::load_ledger(40);
+                            self.spawn_overview_refresh();
+                            self.spawn_mig();
+                            self.spawn_junctions();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::UnmountDone(res) => {
+                    self.junctions_busy = false;
+                    match res {
+                        Ok(()) => {
+                            self.toast("已安全卸载失效死链，未触动目标盘文件", false);
+                            self.ledger_entries = extras::load_ledger(40);
+                            self.spawn_junctions();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::RepairDone(res) => {
+                    self.junctions_busy = false;
+                    match res {
+                        Ok((b, kept)) => {
+                            let extra = if kept > 0 { format!("（{kept} 个同名冲突已自动保留双份副本）") } else { String::new() };
+                            self.toast(format!("已合并新文件（{}）并恢复文件夹连接{extra}", engine::fmt_bytes(b)), false);
+                            self.ledger_entries = extras::load_ledger(40);
+                            self.drill_cache.clear();
+                            self.spawn_junctions();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::RelinkDone(res) => {
+                    self.junctions_busy = false;
+                    match res {
+                        Ok(()) => {
+                            self.toast("已把原位置重新连到目标盘旧数据（未覆盖任何文件）", false);
+                            self.ledger_entries = extras::load_ledger(40);
+                            self.spawn_junctions();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::HardlinkDone(res) => {
+                    self.dup_busy = false;
+                    match res {
+                        Ok(saved) => {
+                            self.toast(format!("省空间合并成功，省下 {}（两处都能照常打开）", engine::fmt_bytes(saved)), false);
+                            self.ledger_entries = extras::load_ledger(40);
+                            self.spawn_dups();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::BatchHardlinkDone { merged, bytes, skipped } => {
+                    self.dup_busy = false;
+                    self.toast(format!("批量合并完成：合并 {merged} 组（省 {}），跨盘/跳过 {skipped} 项", engine::fmt_bytes(bytes)), merged == 0 && skipped > 0);
+                    self.ledger_entries = extras::load_ledger(40);
+                    self.spawn_dups();
+                }
+                BgMsg::EmptyRbDone(res) => match res {
+                    Ok(()) => {
+                        self.refresh_recycle_bin_now();
+                        self.toast(i18n::tr(&self.lang, "Windows 回收站已安全清空", "Windows Recycle Bin emptied"), false);
+                        self.spawn_overview_refresh();
+                    }
+                    Err(e) => {
+                        self.refresh_recycle_bin_now();
+                        self.toast(e, true);
+                    }
+                },
+                BgMsg::Heuristic(stats) => {
+                    let n = stats.findings.len();
+                    let gb = stats.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    self.heur_stats = Some(stats);
+                    self.heur_busy = false;
+                    self.toast(
+                        if i18n::is_en(&self.lang) {
+                            format!("Deep Find complete: {n} items ({gb:.1} GB)")
+                        } else {
+                            format!("深查完成：找到 {n} 处可能可清的缓存/残留（约 {gb:.1} GB）")
+                        },
+                        false,
+                    );
+                }
+                BgMsg::JudgeReply { text } => {
+                    self.judge_busy = false;
+                    self.report_preview_md = text;
+                    self.report_scroll = 0;
+                    self.modal = Some(PendingModal {
+                        title: i18n::tr(&self.lang, "AI 分析建议（系统重要文件已锁定保护）", "AI Analysis (System Files Protected)").into(),
+                        line1: i18n::tr(&self.lang, "仅分析文件夹结构，不上传用户名和文件内容；没配 API 也会离线分析。", "Structure only; zero username or file contents uploaded.").into(),
+                        line2: String::new(),
+                        confirm_label: i18n::tr(&self.lang, "知道了", "Close").into(),
+                        is_danger: false,
+                        kind: ModalKind::ReportPreview,
+                    });
+                }
+                BgMsg::ArenaReady { tree } => {
+                    self.arena = Some(tree);
+                    // Memory diet: drop duplicate Vec<IndexedEntry> once compact SoA ArenaTree is live!
+                    if !self.file_index.is_empty() {
+                        self.file_index.clear();
+                        self.file_index.shrink_to_fit();
+                    }
+                }
+                BgMsg::StartupHydrate {
+                    arena,
+                    index_summary,
+                    index_freshness,
+                    archive_preview,
+                    mig_safety,
+                    env_statuses,
+                    premount_statuses,
+                    tools_catalog,
+                    ledger_entries,
+                    mig_history,
+                    cached_apps,
+                } => {
+                    self.hydrate_busy = false;
+                    if let Some(a) = arena {
+                        self.arena = Some(a);
+                        self.file_index.clear();
+                        self.file_index.shrink_to_fit();
+                    }
+                    if index_summary.is_some() { self.index_summary = index_summary; }
+                    self.index_freshness = index_freshness;
+                    if self.archive_preview.is_empty() { self.archive_preview = archive_preview; }
+                    if self.mig_safety.is_empty() { self.mig_safety = mig_safety; }
+                    self.env_statuses = env_statuses;
+                    self.premount_statuses = premount_statuses;
+                    self.tools_catalog = tools_catalog;
+                    self.ledger_entries = ledger_entries;
+                    self.mig_history = mig_history;
+                    if !self.apps_loaded && !cached_apps.is_empty() {
+                        self.apps = cached_apps;
+                        self.apps_loaded = true;
+                    }
+                    if let Some(q) = self.pending_startup_search.take() {
+                        self.run_search(q);
+                    } else if self.exp_sub == ExpSub::Search && self.search_hits.is_empty() && self.arena.as_ref().is_some_and(|a| !a.is_empty()) {
+                        let q = self.search_query.clone();
+                        self.run_search(q);
+                    }
+                    if self.pending_startup_large {
+                        self.pending_startup_large = false;
+                        self.spawn_large();
+                    }
+                }
+                BgMsg::RulepackSynced(res) => {
+                    self.rulepack_busy = false;
+                    match res {
+                        Ok(cnt) => {
+                            self.rulepack_summary = rulepack::active_rulepack_summary();
+                            self.toast(if i18n::is_en(&self.lang) {
+                                format!("Rulepack verified & loaded: {cnt} rules (review required)")
+                            } else {
+                                format!("规则校验通过并已生效：共 {cnt} 条（默认需你确认才清）")
+                            }, false);
+                            self.modal = None;
+                        }
+                        Err(e) => self.toast(i18n::friendly_error(&self.lang, &e), true),
+                    }
+                }
+                BgMsg::UpdateChecked(res) => {
+                    self.update_checking = false;
+                    match res {
+                        Ok((tag, url, newer)) => {
+                            let msg = if newer {
+                                if i18n::is_en(&self.lang) {
+                                    format!("New version {tag} available — open GitHub Releases to verify SHA-256")
+                                } else {
+                                    format!("发现新版本 {tag}（只提示不自动下载）：{url}")
+                                }
+                            } else {
+                                i18n::tr(&self.lang, "当前已是最新版本", "You are on the latest version").to_string()
+                            };
+                            self.update_status = Some(msg.clone());
+                            self.toast(msg, false);
+                        }
+                        Err(e) => {
+                            let fe = i18n::friendly_error(&self.lang, &e);
+                            self.update_status = Some(fe.clone());
+                            self.toast(fe, true);
+                        }
+                    }
+                }
+                BgMsg::MigBakDone(res) => {
+                    self.mig_busy = false;
+                    match res {
+                        Ok((lbl, freed)) => {
+                            self.toast(format!("已安全清除「{lbl}」的 .bak 备份（释放 {}）", engine::fmt_bytes(freed)), false);
+                            self.mig_history = migrator::load_mig_history(40);
+                            self.ledger_entries = extras::load_ledger(40);
+                            self.spawn_overview_refresh();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::MigRollbackDone(res) => {
+                    self.mig_busy = false;
+                    match res {
+                        Ok(src) => {
+                            self.toast(format!("已按历史记录搬回原位：{src}"), false);
+                            self.mig_history = migrator::load_mig_history(40);
+                            self.ledger_entries = extras::load_ledger(40);
+                            self.spawn_overview_refresh();
+                            self.spawn_mig();
+                            self.spawn_junctions();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::DupConfirmReady { items, est, kept_forced, changed_blocked } => {
+                    self.dup_busy = false;
+                    let safe_set: HashSet<String> = items.iter().map(|it| it.path.clone()).collect();
+                    self.dup_selected.retain(|p| safe_set.contains(p));
+                    if kept_forced > 0 || changed_blocked > 0 {
+                        self.toast(format!("护栏已生效：保留至少1份拦截 {kept_forced} 项，不可读/内容已变拦截 {changed_blocked} 项"), true);
+                    }
+                    if items.is_empty() {
+                        self.toast(i18n::tr(&self.lang, "没有可回收的多余副本（每组至少保留 1 份）", "No extra duplicate copies to recycle"), true);
+                    } else {
+                        self.modal = Some(PendingModal {
+                            title: i18n::tr(&self.lang, "确认将勾选副本移入回收站", "Recycle Selected Duplicate Copies").into(),
+                            line1: format!("{} {} {} ({})", i18n::tr(&self.lang, "共选", "Selected"), items.len(), i18n::tr(&self.lang, "个重复副本，预计释放", "copies, est."), engine::fmt_bytes(est)),
+                            line2: if kept_forced > 0 || changed_blocked > 0 {
+                                format!("已核对文件内容；每组保留 1 份拦下 {kept_forced} 项，变动/打不开拦下 {changed_blocked} 项。")
+                            } else {
+                                i18n::tr(&self.lang, "已核对文件内容完全一致，并跳过保护盘文件。", "Verified byte-identical copies; protected files spared.").into()
+                            },
+                            confirm_label: i18n::tr(&self.lang, "回收所选副本", "Recycle Copies").into(),
+                            is_danger: true,
+                            kind: ModalKind::Recycle { items, tag: "dups" },
+                        });
+                    }
+                }
+                BgMsg::DeepInspect { path, stats } => {
+                    if path == self.ai_path { self.ai_deep = Some(stats); }
+                }
+                BgMsg::AiTestDone(res) => {
+                    self.ai_busy = false;
+                    match res {
+                        Ok((txt, ms)) => {
+                            let badge = if i18n::is_en(&self.lang) {
+                                format!("OK ({ms} ms): {}", ellipsize_end(&txt, 18))
+                            } else {
+                                format!("连通成功 ({ms} ms)：{}", ellipsize_end(&txt, 18))
+                            };
+                            self.ai_test_badge = Some((badge, true));
+                            self.toast(i18n::tr(&self.lang, "在线 AI 接口连通成功！", "AI connection test passed!"), false);
+                        }
+                        Err(e) => {
+                            let fe = i18n::friendly_error(&self.lang, &e);
+                            self.ai_test_badge = Some((ellipsize_end(&fe, 28), false));
+                            self.toast(fe, true);
+                        }
+                    }
+                }
+                BgMsg::AiReply { kind, question, res } => {
+                    self.ai_busy = false;
+                    match res {
+                        Ok(txt) => {
+                            if kind == AiSub::Ask {
+                                self.ai_answer = Some(txt.clone());
+                                self.ai_history.insert(0, (question, txt));
+                                self.ai_history.truncate(5);
+                            } else if self.nav == 4 {
+                                self.ai_answer = Some(txt);
+                            } else {
+                                self.ai_test_badge = Some((format!("连通成功：{}", ellipsize_end(&txt, 24)), true));
+                                self.toast("在线 AI 接口连通成功！", false);
+                            }
+                        }
+                        Err(e) => {
+                            let fe = i18n::friendly_error(&self.lang, &e);
+                            self.ai_test_badge = Some((ellipsize_end(&fe, 28), false));
+                            self.toast(fe, true);
+                        }
+                    }
+                }
+                BgMsg::PickedFolder { target, path } => {
+                    let clean = path.trim().to_string();
+                    *self.field_mut(target) = clean.clone();
+                    match target {
+                        FocusField::ExpRoot => {
+                            if self.exp_sub == ExpSub::Tree { self.spawn_exp_tree(&clean); }
+                            else if self.exp_sub == ExpSub::Large { self.spawn_large(); }
+                            else if self.exp_sub == ExpSub::Dups { self.spawn_dups(); }
+                        }
+                        FocusField::DupRef => self.recompute_dup_selection(),
+                        FocusField::ArchiveDir => {
+                            self.archive_excluded.clear();
+                            self.archive_preview = extras::preview_smart_archive_filtered(Path::new(&clean), &self.exclusions, 0);
+                        }
+                        FocusField::MigSrc => {
+                            let leaf = Path::new(&clean).file_name().and_then(|s| s.to_str()).unwrap_or("Custom");
+                            if self.mig_target != "C:" {
+                                self.mig_custom_dst = format!("{}\\TidyDrive\\Custom\\{leaf}", self.mig_target);
+                            }
+                            self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
+                        }
+                        FocusField::AiPath => self.run_local_ai_inspect(&clean),
+                        _ => {}
+                    }
+                }
+                BgMsg::CleanupDone { moved, bytes, skipped, vol_deltas, verified, tag } => {
+                    self.cleanup_report = Some((moved, bytes, skipped.len()));
+                    self.cleanup_report_detail = Some((moved, bytes, skipped.clone(), vol_deltas, verified));
+                    if moved > 0 {
+                        store::invalidate_ui_caches();
+                        self.bd_cache.clear();
+                        self.drill_cache.clear();
+                    }
+                    let status = if moved == 0 && !skipped.is_empty() {
+                        "error"
+                    } else if !skipped.is_empty() {
+                        "partial"
+                    } else {
+                        "ok"
+                    };
+                    if moved > 0 || !skipped.is_empty() {
+                        extras::append_ledger_status("回收清理", tag, bytes, &format!("移入 {moved} 项 / 跳过 {} 项", skipped.len()), status);
+                        self.ledger_entries = extras::load_ledger(40);
+                    }
+                    if skipped.is_empty() {
+                        let m = if i18n::is_en(&self.lang) {
+                            format!("Moved {moved} items to Recycle Bin ({})", engine::fmt_bytes(bytes))
+                        } else {
+                            format!("已移入回收站 {moved} 项（{}）", engine::fmt_bytes(bytes))
+                        };
+                        self.toast(m, false);
+                    } else if moved > 0 {
+                        self.toast(format!("移入 {moved} 项（{}），跳过 {} 项：{}", engine::fmt_bytes(bytes), skipped.len(), skipped[0].1), true);
+                    } else {
+                        self.toast(format!("未能移入：{}（{} 项跳过）", skipped[0].1, skipped.len()), true);
+                    }
+                    self.spawn_overview_refresh();
+                    if tag == "caches" { self.spawn_caches(self.cache_is_eod); }
+                    else if tag == "orphans" { self.spawn_orphans(); }
+                    else if tag == "dups" { self.spawn_dups(); }
+                    else if tag == "large" { self.spawn_large(); }
+                    else if tag == "exp_tree" { let p = self.exp_tree_path.clone(); self.spawn_exp_tree(&p); }
+                    else if tag == "mig_bak" { self.spawn_mig_history(); }
+                    else if self.nav == 0 {
+                        let d = self.active_drive.clone();
+                        self.spawn_breakdown(&d);
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
+    pub(crate) fn sync_dwm(&self) {
+        let hwnd = self.hwnd_raw();
+        if hwnd != 0 { data::set_window_dwm_style(hwnd, self.dark_mode); }
+    }
+
+    pub(crate) fn sync_ime(&self, ime_rect: Option<[f32; 4]>) {
+        if let Some(w) = &self.window {
+            let allow = self.input.focused.is_some() && !matches!(self.input.focused, Some(FocusField::ApiKey));
+            w.set_ime_allowed(allow);
+            if allow {
+                if let Some(r) = ime_rect {
+                    w.set_ime_cursor_area(LogicalPosition::new(r[0], r[1]), LogicalSize::new(r[2], r[3]));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_submit_focused(&mut self) {
+        let Some(f) = self.input.focused else { return; };
+        match f {
+            FocusField::CacheSearch => self.reset_scroll(0.0),
+            FocusField::SearchQuery => { let q = self.search_query.clone(); self.run_search(q); }
+            FocusField::ExpRoot => match self.exp_sub {
+                ExpSub::Search => { let q = self.search_query.clone(); self.run_search(q); }
+                ExpSub::Large => self.spawn_large(),
+                ExpSub::Tree => { let p = self.exp_tree_path.clone(); self.spawn_exp_tree(&p); }
+                ExpSub::Dups => self.spawn_dups(),
+            },
+            FocusField::DupRef => {
+                self.recompute_dup_selection();
+                self.spawn_dups();
+            }
+            FocusField::ArchiveDir => {
+                self.archive_preview = extras::preview_smart_archive_filtered(Path::new(&self.archive_dir), &self.exclusions, self.archive_min_age_days);
+                self.toast(format!("已预览归档目录：{} 项", self.archive_preview.len()), false);
+            }
+            FocusField::MigSrc | FocusField::MigDst => {
+                self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
+            }
+            FocusField::MigPinName => self.handle_pin_custom_mig(),
+            FocusField::AiPath => { let p = self.ai_path.clone(); self.run_local_ai_inspect(&p); }
+            FocusField::AiQuestion => { let q = self.ai_question.clone(); self.spawn_ai_ask(q); }
+            FocusField::AiProfileName => self.handle_save_ai_profile_slot(),
+            FocusField::ApiUrl | FocusField::ApiModel | FocusField::ApiKey | FocusField::AiTimeout => {
+                let sec = self.ai_timeout_in.trim().parse::<u32>().unwrap_or(25).clamp(5, 120);
+                self.ai_cfg.timeout_sec = sec;
+                self.ai_timeout_in = sec.to_string();
+                self.ai_last_ep_fp = ai_client::endpoint_fingerprint(&self.ai_cfg.provider, &self.ai_cfg.base_url);
+                let _ = ai_client::save_ai_config(&self.ai_cfg);
+                self.toast(i18n::tr(&self.lang, "已保存 AI 设置（密钥已加密存在本机）", "AI settings saved (encrypted locally)"), false);
+            }
+            FocusField::SetDefaultDrive | FocusField::SetPrefMig | FocusField::SetLowGb | FocusField::SetBigMb | FocusField::SetDupMb | FocusField::SetPreviewTimeout | FocusField::SetPreviewMax => self.apply_and_save_settings(),
+            FocusField::ExclInput => self.add_exclusion_from_input(),
+            FocusField::RuleName | FocusField::RulePath | FocusField::RuleReason => self.add_rule_from_input(),
+            FocusField::LedgerFilter => self.reset_scroll(0.0),
+            FocusField::OrphanLinkSrc => {
+                if let Some(m) = &self.modal {
+                    if matches!(m.kind, ModalKind::OrphanRelink(_)) {
+                        let dst = if let ModalKind::OrphanRelink(d) = &m.kind { d.clone() } else { String::new() };
+                        let src = self.orphan_link_src.trim().to_string();
+                        if src.len() >= 4 {
+                            self.modal = None;
+                            self.spawn_relink_keep(src, dst);
+                        }
+                    }
+                }
+            }
+            FocusField::RulepackUrl | FocusField::RulepackSha => {
+                if !self.rulepack_busy && !self.rulepack_url_in.trim().is_empty() && self.rulepack_sha_in.trim().len() == 64 {
+                    self.rulepack_busy = true;
+                    let url = self.rulepack_url_in.clone();
+                    let sha = self.rulepack_sha_in.clone();
+                    let tx = self.tx.clone();
+                    thread::spawn(move || {
+                        let _ = tx.send(BgMsg::RulepackSynced(rulepack::fetch_rulepack_from_https(&url, &sha)));
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_and_save_settings(&mut self) {
+        let low = self.set_low_gb.trim().parse::<u64>().unwrap_or(20).clamp(1, 500);
+        let big = self.set_big_mb.trim().parse::<u64>().unwrap_or(100).clamp(1, 10240);
+        let dup = self.set_dup_mb.trim().parse::<u64>().unwrap_or(20).clamp(1, 10240);
+        let pto = self.set_prev_timeout.trim().parse::<u32>().unwrap_or(8).clamp(2, 60);
+        let pmax = self.set_prev_max.trim().parse::<usize>().unwrap_or(15_000).clamp(500, 100_000);
+        let sec = self.ai_timeout_in.trim().parse::<u32>().unwrap_or(self.ai_cfg.timeout_sec).clamp(5, 120);
+        self.app_cfg.low_space_gb = low;
+        self.app_cfg.large_min_mb = big;
+        self.app_cfg.dup_min_mb = dup;
+        self.app_cfg.default_drive = self.set_default_drive.trim().to_uppercase();
+        self.app_cfg.preferred_mig = self.set_pref_mig.trim().to_uppercase();
+        self.app_cfg.rule_preview_timeout_sec = pto;
+        self.app_cfg.rule_preview_max_entries = pmax;
+        self.app_cfg.theme = if self.dark_mode { "dark" } else { "light" }.into();
+        self.app_cfg.lang = self.lang.clone();
+        self.large_min_mb = big;
+        self.dup_min_mb = dup;
+        self.set_low_gb = low.to_string();
+        self.set_big_mb = big.to_string();
+        self.set_dup_mb = dup.to_string();
+        self.set_prev_timeout = pto.to_string();
+        self.set_prev_max = pmax.to_string();
+        if sec != self.ai_cfg.timeout_sec {
+            self.ai_cfg.timeout_sec = sec;
+            let _ = ai_client::save_ai_config(&self.ai_cfg);
+        }
+        self.ai_timeout_in = sec.to_string();
+        match store::save_settings(&self.app_cfg) {
+            Ok(()) => self.toast(i18n::tr(&self.lang, "偏好参数已持久化保存", "Settings saved"), false),
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    pub(crate) fn handle_save_ai_profile_slot(&mut self) {
+        let sec = self.ai_timeout_in.trim().parse::<u32>().unwrap_or(25).clamp(5, 120);
+        self.ai_cfg.timeout_sec = sec;
+        self.ai_timeout_in = sec.to_string();
+        let id = format!("slot_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        let label = if self.ai_profile_name.trim().is_empty() {
+            format!("{} · {}", self.ai_cfg.provider, self.ai_cfg.model)
+        } else {
+            self.ai_profile_name.trim().to_string()
+        };
+        let mut cfg = self.ai_cfg.clone();
+        cfg.enabled = cfg.provider != "offline";
+        // Dedup by (provider, base_url, model) so same model across two endpoints can coexist!
+        self.ai_profiles.retain(|p| !(p.label == label || (p.config.provider == cfg.provider && p.config.base_url.eq_ignore_ascii_case(&cfg.base_url) && p.config.model == cfg.model)));
+        self.ai_profiles.insert(0, AiProfileEntry { id, label, config: cfg.clone() });
+        match ai_client::save_ai_profiles(&self.ai_profiles).and_then(|_| ai_client::save_ai_config(&cfg)) {
+            Ok(()) => {
+                self.ai_cfg.enabled = cfg.enabled;
+                self.ai_profile_name.clear();
+                self.ai_last_ep_fp = ai_client::endpoint_fingerprint(&self.ai_cfg.provider, &self.ai_cfg.base_url);
+                self.toast(i18n::tr(&self.lang, "已存为新配置并启用（密钥本机加密）", "Profile saved & activated"), false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    pub(crate) fn add_exclusion_from_input(&mut self) {
+        let clean = self.excl_input.trim().to_string();
+        if clean.len() < 4 {
+            self.toast("请输入有效的保护文件夹完整路径", true);
+            return;
+        }
+        if !self.exclusions.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+            self.exclusions.push(clean);
+            let _ = store::save_exclusions(&self.exclusions);
+            self.excl_input.clear();
+            self.toast("已加入保护白名单（永不扫描与清理）", false);
+        }
+    }
+
+    pub(crate) fn add_rule_from_input(&mut self) {
+        let name = if self.rule_name_in.trim().is_empty() { "自定义缓存规则".into() } else { self.rule_name_in.trim().to_string() };
+        let path = self.rule_path_in.trim().to_string();
+        if path.len() < 4 {
+            self.toast(i18n::tr(&self.lang, "请填写有效的文件夹路径", "Enter a valid folder path"), true);
+            return;
+        }
+        let reason = if self.rule_reason_in.trim().is_empty() { "用户自定义规则（先核对后移入回收站）".into() } else { self.rule_reason_in.trim().to_string() };
+        let risk = if self.rule_risk_in == "L1" { "L1" } else { "L2" }.to_string();
+        let action = if self.rule_action_in == "clean_file" { "clean_file" } else { "clean_children" }.to_string();
+        self.custom_rules.push(CustomRule { name, path, risk, action, reason, min_age_days: self.rule_min_age_in as f64 });
+        let _ = store::save_custom_rules(&self.custom_rules);
+        self.rule_name_in.clear();
+        self.rule_path_in.clear();
+        self.rule_reason_in.clear();
+        self.toast(i18n::tr(&self.lang, "已保存自定义清理规则，下次扫描瘦身生效", "Custom rule saved for next scan"), false);
+    }
+
+    pub(crate) fn handle_pin_custom_mig(&mut self) {
+        let path = self.mig_custom_src.trim().to_string();
+        if !Path::new(&path).is_dir() {
+            self.toast(i18n::tr(&self.lang, "源路径不存在，无法固定到关注列表", "Source directory not found"), true);
+            return;
+        }
+        let name = if self.mig_pin_name.trim().is_empty() {
+            Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("自定义大户").to_string()
+        } else {
+            self.mig_pin_name.trim().to_string()
+        };
+        if !self.custom_mig_pins.iter().any(|x| x.path.eq_ignore_ascii_case(&path)) {
+            let id = format!("pin_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+            self.custom_mig_pins.push(CustomMigPreset { id, name, path, hint: "用户置顶关注目录".into() });
+            let _ = store::save_custom_mig_presets(&self.custom_mig_pins);
+            self.mig_pin_name.clear();
+            self.toast(i18n::tr(&self.lang, "已置顶固定到无损搬家列表", "Pinned to migration list"), false);
+        }
+    }
+
+}

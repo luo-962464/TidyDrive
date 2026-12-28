@@ -1,0 +1,55 @@
+name: Build Native Glass (Rust + wgpu)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v2.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-native-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: native_wgpu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run Rust unit test suite
+        run: cargo test --release -- --nocapture
+
+      - name: Build static-CRT release executable
+        run: cargo build --release
+
+      - name: Package artifacts & SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ..\dist-native | Out-Null
+          Copy-Item -Force target\release\TidyDriveGlass.exe ..\dist-native\TidyDrive-Glass-win64.exe
+          $hash = (Get-FileHash ..\dist-native\TidyDrive-Glass-win64.exe -Algorithm SHA256).Hash
+          "$hash  TidyDrive-Glass-win64.exe" | Out-File -Encoding ascii ..\dist-native\SHA256SUMS-native.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tidydrive-native-glass-windows
+          path: |
+            dist-native\TidyDrive-Glass-win64.exe
+            dist-native\SHA256SUMS-native.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v2.')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-native\TidyDrive-Glass-win64.exe
+            dist-native\SHA256SUMS-native.txt

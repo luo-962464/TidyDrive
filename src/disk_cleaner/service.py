@@ -874,6 +874,15 @@ class DiskCleanerService:
         self._invalidate_caches()
         return res
 
+    def optimize_space_snapshots(self, drive: str = "C:", *, mode: str = "compact") -> dict[str, Any]:
+        """Compact or clear stored space snapshots in ledger.db without touching user files."""
+        drv = self._normalize_drive(drive)
+        if mode == "clear_all":
+            return self.ledger.clear_snapshots(drv, keep_latest=0)
+        if mode == "clear_old":
+            return self.ledger.clear_snapshots(drv, keep_latest=1)
+        return self.ledger.compact_snapshots(drv, keep_recent=2, max_keep=14)
+
     def audit_junction_links(self, *, caller: str = "local") -> dict[str, Any]:
         return migrator.audit_junction_links(self.switchboard, self.ledger, caller=caller)
 
@@ -991,10 +1000,12 @@ class DiskCleanerService:
         caller: str = "local",
         min_part_mb: int = 50,
         force_refresh: bool = False,
+        allow_snapshot: bool = False,
         job_id: str | None = None,
     ) -> dict[str, Any]:
         clean_mb = max(1, int(min_part_mb))
         cache_key = (caller, clean_mb)
+        snap_key = f"sw_audit:{caller}:{clean_mb}"
         if not force_refresh:
             with self._cache_lock:
                 entry = self._sw_audit_cache.get(cache_key)
@@ -1002,6 +1013,19 @@ class DiskCleanerService:
                     self.switchboard.require_module("c_drive_migrator", caller=caller)
                     payload = copy.deepcopy(entry[1])
                     payload["cached"] = True
+                    payload["from_snapshot"] = False
+                    return payload
+            if allow_snapshot:
+                try:
+                    snap = self.ledger.get_ui_snapshot(snap_key)
+                except Exception:
+                    snap = None
+                if snap:
+                    self.switchboard.require_module("c_drive_migrator", caller=caller)
+                    payload = copy.deepcopy(snap["payload"])
+                    payload["cached"] = True
+                    payload["from_snapshot"] = True
+                    payload["snapshot_at"] = snap["updated_iso"]
                     return payload
 
         job = self.jobs.start(job_id, "mig_audit", "正在体检本机已安装软件与 C 盘数据大户...")
@@ -1031,7 +1055,12 @@ class DiskCleanerService:
         if not res.get("summary", {}).get("partial"):
             with self._cache_lock:
                 self._sw_audit_cache[cache_key] = (time.monotonic(), copy.deepcopy(res))
+            try:
+                self.ledger.save_ui_snapshot(snap_key, res)
+            except Exception:
+                pass
         res["cached"] = False
+        res["from_snapshot"] = False
         return res
 
     def add_migration_preset(self, name: str, path: str, hint: str = "") -> dict[str, Any]:

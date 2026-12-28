@@ -1,0 +1,26 @@
+[package]
+name = "tidydrive-native"
+version = "2.3.0"
+edition = "2021"
+description = "TidyDrive native Windows WebView2 desktop shell (zero Electron bloat)"
+
+[[bin]]
+name = "TidyDrive"
+path = "src/main.rs"
+
+[dependencies]
+tao = "0.31"
+wry = "0.47"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

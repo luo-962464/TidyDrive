@@ -1,0 +1,36 @@
+[package]
+name = "tidydrive-wgpu"
+version = "2.3.0"
+edition = "2021"
+description = "TidyDrive Liquid Glass pure-Rust prototype (wgpu + WGSL Gaussian blur + glyphon)"
+
+[[bin]]
+name = "TidyDriveGlass"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+glyphon = "0.8"
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "0.4"
+wgpu = "24"
+winit = "0.30"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

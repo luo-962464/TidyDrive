@@ -1,0 +1,28 @@
+[package]
+name = "tidydrive-pure-gui"
+version = "2.3.0"
+edition = "2021"
+description = "TidyDrive pure-Rust native desktop GUI (zero WebView2, zero HTML, zero Python)"
+
+[[bin]]
+name = "TidyDriveNative"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
