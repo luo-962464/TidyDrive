@@ -4,10 +4,10 @@
 
 ## 目录说明
 
-- `index.html` / `styles.css` / `app.js`：浅色/深色双主题（与实机截图同步切换）、微信/QQ 与移动端下载提示、SmartScreen 图文指引、SHA-256 与 MCP 一键复制。
-- `latest.json`：版本、体积、校验值、下载源与页脚备案号**唯一数据源**（发版/下号后只改这一个文件）。
-- `assets/`：本地压缩后的实机截图（`overview-light.webp` 89 KB / `overview-dark.webp` 92 KB）与图标。
-- `favicon.ico` / `robots.txt`。
+- `index.html` / `styles.css` / `app.js`：浅色/深色双主题（含 `<head>` 防闪白预读脚本）、微信/QQ 与移动端下载提示、SmartScreen 图文指引、PowerShell 校验命令与 SHA-256 一键复制、42 秒中文演示视频懒加载弹窗（含章节跳转与错误兜底）、30 分钟缓存的 GitHub Star 引导。
+- `latest.json`：版本、体积、校验值、演示视频地址、下载源与页脚备案号**唯一数据源**（`release-native.yml` 在打 `v2.*` Tag 时自动回填）。
+- `assets/`：本地压缩后的实机截图与裁图、3.2 MB `demo-v2.3.mp4`、`demo-poster.webp`、`og-cover.jpg`、`apple-touch-icon.png`。
+- `favicon.ico`（8.4 KB）/ `404.html` / `sitemap.xml` / `robots.txt`。
 
 > 本地直接双击 `index.html` 即可预览（浏览器拦截 `file://` 的 `fetch` 时自动使用 HTML 内联默认值）；测试微信/手机提示可访问 `?preview=wechat` 或 `?preview=mobile`。
 

@@ -8,13 +8,47 @@
   <meta property="og:title" content="TidyDrive · 一键清理 C/D 盘小助手">
   <meta property="og:description" content="5.20 MB 单文件免安装 Windows 磁盘整理工具，看得清、不误删、搬得走，MIT 开源免费。">
   <meta property="og:type" content="website">
-  <meta property="og:image" content="./assets/overview-light.webp">
   <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d11" media="(prefers-color-scheme: dark)">
+  <link rel="canonical" href="https://tidydrive.aililuo.xyz/">
+  <meta property="og:url" content="https://tidydrive.aililuo.xyz/">
+  <meta property="og:image" content="https://tidydrive.aililuo.xyz/assets/og-cover.jpg">
   <link rel="icon" href="./favicon.ico" type="image/x-icon">
-  <link rel="apple-touch-icon" href="./assets/app-icon-256.png">
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('tidydrive_theme');
+        var dark = saved ? saved === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      } catch (e) {}
+    })();
+  </script>
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "TidyDrive",
+      "alternateName": "一键清理 C/D 盘小助手",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "Windows 10, Windows 11 (x64)",
+      "softwareVersion": "2.3.0",
+      "fileSize": "5.20 MB",
+      "license": "https://opensource.org/licenses/MIT",
+      "downloadUrl": "https://github.com/luo-962464/TidyDrive/releases/latest/download/TidyDrive-Glass-win64.exe",
+      "url": "https://tidydrive.aililuo.xyz/",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "CNY"
+      }
+    }
+  </script>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main-content">跳转到正文</a>
   <!-- Clean full-width hairline navbar -->
   <header class="site-header">
     <div class="container nav">
@@ -25,6 +59,7 @@
         </a>
         <nav class="nav-links" aria-label="主导航">
           <a href="#features">功能演示</a>
+          <a href="#demo">演示视频</a>
           <a href="#download">下载与校验</a>
           <a href="#faq">常见问题</a>
           <a id="nav-repo" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">GitHub</a>
@@ -41,8 +76,11 @@
     </div>
   </header>
 
-  <main id="top">
-    <div class="container">
+  <main id="main-content">
+    <div id="top" class="container">
+      <noscript>
+        <div class="noscript-bar">当前浏览器未启用脚本，仍可直接点击下方按钮下载 Windows 版或前往 GitHub Releases 核对 SHA-256。</div>
+      </noscript>
       <!-- Auto-shown inside WeChat/QQ or mobile browsers -->
       <div id="wechat-banner" class="context-banner" hidden role="status">
         <span>微信 / QQ 内置浏览器可能拦截 <strong>.exe</strong> 下载，请点右上角 <strong>··· → 在浏览器打开</strong>，或复制链接到电脑下载。</span>
@@ -94,10 +132,16 @@
             <img id="hero-shot" data-light="./assets/overview-light.webp" data-dark="./assets/overview-dark.webp" src="./assets/overview-light.webp" alt="TidyDrive 浅色模式实机主界面" width="1550" height="1025" fetchpriority="high">
           </div>
           <figcaption class="stage-caption">
-            <span>实机截图 · wgpu / DirectX 12 原生 GPU 液态玻璃界面（点击任意截图可放大）</span>
-            <div class="theme-toggle" role="group" aria-label="切换软件截图外观">
-              <button type="button" data-set-theme="light" aria-pressed="true">浅色外观</button>
-              <button type="button" data-set-theme="dark" aria-pressed="false">深色外观</button>
+            <span>实机截图 · wgpu / DirectX 12 原生 GPU 液态玻璃界面（点击图片可放大）</span>
+            <div class="stage-controls">
+              <button type="button" class="video-link-btn" data-open-video="0">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                <span>观看 42 秒演示</span>
+              </button>
+              <div class="theme-toggle" role="group" aria-label="切换软件截图外观">
+                <button type="button" data-set-theme="light" aria-pressed="true">浅色外观</button>
+                <button type="button" data-set-theme="dark" aria-pressed="false">深色外观</button>
+              </div>
             </div>
           </figcaption>
         </figure>
@@ -201,6 +245,34 @@
           </div>
         </div>
       </section>
+
+      <!-- Dedicated 42-second Demo Video Showcase (zero initial video download) -->
+      <section id="demo" class="section">
+        <div class="section-header">
+          <h2>42 秒看懂全部功能</h2>
+          <p>按需点击播放（仅 3.2 MB，不拖慢首屏加载），也可直接跳到想看的章节。</p>
+        </div>
+
+        <div class="video-showcase">
+          <button type="button" class="video-poster" data-open-video="0" aria-label="播放 TidyDrive 42 秒功能演示视频">
+            <img src="./assets/demo-poster.webp" alt="TidyDrive v2.3 功能演示视频封面" width="1280" height="720" loading="lazy">
+            <span class="video-play-overlay" aria-hidden="true">
+              <span class="play-circle">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" class="play-icon-offset"><path d="M8 5v14l11-7z"/></svg>
+              </span>
+              <span class="play-label">播放 42 秒中文演示（含音效）· 3.2 MB</span>
+            </span>
+          </button>
+
+          <div class="chapter-row" aria-label="视频章节快速跳转">
+            <button type="button" class="chapter-chip" data-open-video="10"><time>00:10</time> 智能瘦身与回收站</button>
+            <button type="button" class="chapter-chip" data-open-video="16"><time>00:16</time> 7 天暂存箱</button>
+            <button type="button" class="chapter-chip" data-open-video="22"><time>00:22</time> 5 项安检搬家</button>
+            <button type="button" class="chapter-chip" data-open-video="28"><time>00:28</time> 查重与大文件</button>
+            <button type="button" class="chapter-chip" data-open-video="34"><time>00:34</time> 拖入 AI 问诊</button>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- Grounded Download Center & Security Band -->
@@ -242,12 +314,12 @@
               <a id="dl-primary-btn" class="btn btn-primary btn-lg" href="https://github.com/luo-962464/TidyDrive/releases/latest/download/TidyDrive-Glass-win64.exe">
                 <span id="dl-primary-label">下载 Windows 版</span>
               </a>
-              <a id="dl-alt-btn" class="btn btn-outline" style="padding: 11px 18px; font-size: 14.5px;" href="https://github.com/luo-962464/TidyDrive/releases" target="_blank" rel="noopener">
+              <a id="dl-alt-btn" class="btn btn-outline btn-alt" href="https://github.com/luo-962464/TidyDrive/releases" target="_blank" rel="noopener">
                 历史版本
               </a>
             </div>
 
-            <div class="hash-box" style="margin-top: 20px;">
+            <div class="hash-box hash-box-spaced">
               <code id="sha256-value">37FAF054E51FF8821B1F1ED254EE72262B3B620FD659005EDE5291FEE0F91D92</code>
               <button type="button" class="copy-btn" data-copy-target="sha256-value" data-copy-msg="SHA-256 校验码已复制">复制 SHA-256</button>
             </div>
@@ -283,9 +355,11 @@
               </div>
             </div>
 
-            <p class="muted-note">
-              验证方法：在下载目录打开 PowerShell 运行 <code>Get-FileHash .\TidyDrive-Glass-win64.exe -Algorithm SHA256</code>，确认与左侧校验码一致即可放心运行。
-            </p>
+            <p class="muted-note">验证方法：在下载目录打开 PowerShell 运行下面命令，核对输出与左侧校验码一致即可放心运行：</p>
+            <div class="ps-cmd-box">
+              <code id="ps-hash-cmd">Get-FileHash .\TidyDrive-Glass-win64.exe -Algorithm SHA256</code>
+              <button type="button" class="copy-btn" data-copy-target="ps-hash-cmd" data-copy-msg="校验命令已复制">复制命令</button>
+            </div>
 
             <ul class="trust-list">
               <li>常规清理默认一律送入系统回收站，目标盘禁用回收站或超容量会自动拦截</li>
@@ -364,7 +438,7 @@ cargo build --release
             <strong>如果 TidyDrive 帮你腾出了空间</strong>
             <span>免费开源、零广告零捆绑，顺手去 GitHub 点颗 Star 就是对持续更新最大的鼓励。</span>
           </div>
-          <a id="band-star-link" class="btn btn-outline btn-sm star-btn" style="padding: 9px 16px; font-size: 13.5px;" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">
+          <a id="band-star-link" class="btn btn-outline btn-sm star-btn band-star-btn" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M12 2.25 14.9 8.1l6.45.94-4.67 4.55 1.1 6.42L12 16.98l-5.78 3.03 1.1-6.42-4.67-4.55 6.45-.94L12 2.25Z"/>
             </svg>
@@ -379,10 +453,11 @@ cargo build --release
   <footer>
     <div class="container">
       <div class="footer-top">
-        <div><strong>TidyDrive</strong> · 个人开源免费 Windows 工具（MIT License，按现状 AS-IS 提供）</div>
+        <div>© 2026 李佳霖 · 版权所有 · <strong>TidyDrive</strong> 按 MIT License 开源免费提供</div>
         <div class="footer-links">
           <a id="home-link" href="https://aililuo.xyz" target="_blank" rel="noopener">返回知识小站</a>
           <a id="footer-repo" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">GitHub 源码</a>
+          <a href="https://github.com/luo-962464/TidyDrive/blob/main/README.md" target="_blank" rel="noopener">English</a>
           <a id="footer-security" href="https://github.com/luo-962464/TidyDrive/blob/main/SECURITY.md" target="_blank" rel="noopener">安全政策</a>
         </div>
       </div>
@@ -394,7 +469,25 @@ cargo build --release
 
   <!-- Lightbox -->
   <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="截图放大预览">
+    <button type="button" id="lightbox-close" class="lightbox-close">关闭 (Esc)</button>
     <img id="lightbox-img" src="./assets/overview-light.webp" alt="放大预览">
+  </div>
+
+  <!-- Theater Video Modal (lazy-loaded on click) -->
+  <div id="video-modal" class="video-modal" hidden role="dialog" aria-modal="true" aria-label="TidyDrive 42 秒功能演示视频">
+    <div class="video-dialog">
+      <div class="video-dialog-bar">
+        <span>TidyDrive v2.3 · 功能演示（42 秒）</span>
+        <button type="button" class="video-close" id="video-close">关闭 (Esc)</button>
+      </div>
+      <video id="demo-video" controls playsinline preload="none" poster="./assets/demo-poster.webp" data-src="./assets/demo-v2.3.mp4">
+        您的浏览器暂不支持 HTML5 视频播放。
+      </video>
+      <div id="video-error" class="video-error" hidden role="alert">
+        <span>视频加载失败，可能是当前网络波动。</span>
+        <a id="video-fallback-link" href="./assets/demo-v2.3.mp4" target="_blank" rel="noopener">点此直接打开 MP4</a>
+      </div>
+    </div>
   </div>
 
   <!-- Toast -->
@@ -409,7 +502,7 @@ cargo build --release
     <p>完全免费开源、无广告无捆绑。用着顺手的话，欢迎回 GitHub 点颗 Star 支持一下～</p>
     <div class="star-nudge-actions">
       <a id="nudge-star-link" class="btn btn-primary btn-sm star-btn" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style="color: #fde047;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" class="star-icon-on-primary">
           <path d="M12 2.25 14.9 8.1l6.45.94-4.67 4.55 1.1 6.42L12 16.98l-5.78 3.03 1.1-6.42-4.67-4.55 6.45-.94L12 2.25Z"/>
         </svg>
         <span>去点颗 Star</span>

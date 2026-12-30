@@ -3,7 +3,7 @@
   "name": "tidydrive-site",
   "assets": {
     "directory": "./site",
-    "notFoundStrategy": "singlePageApplication",
+    "notFoundStrategy": "404Page",
     "htmlHandling": "autoTrailingSlash"
   }
 }

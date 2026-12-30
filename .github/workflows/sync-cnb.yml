@@ -3,7 +3,8 @@ name: Mirror to CNB (cnb.cool)
 on:
   push:
     branches: [ main ]
-    tags: [ "v2.*" ]
+  release:
+    types: [ published ]
   workflow_dispatch:
 
 jobs:
@@ -12,6 +13,7 @@ jobs:
     env:
       CNB_REPO_URL: ${{ vars.CNB_REPO_URL }}
       CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
     steps:
       - name: Check CNB configuration
         id: check
@@ -29,10 +31,15 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Push branch and tags to CNB
+      - name: Push main or published release tag to CNB
         if: steps.check.outputs.configured == 'true'
         run: |
           CLEAN_URL="${CNB_REPO_URL#https://}"
           git remote add cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}" || git remote set-url cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}"
-          git push cnb HEAD:refs/heads/main --force
-          git push cnb --tags --force
+          if [ "${{ github.event_name }}" = "release" ] && [ -n "$RELEASE_TAG" ]; then
+            # Trigger CNB release pipeline only after GitHub Release assets already exist
+            git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force
+            git push cnb "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force
+          else
+            git push cnb HEAD:refs/heads/main --force
+          fi

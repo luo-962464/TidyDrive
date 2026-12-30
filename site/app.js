@@ -4,8 +4,27 @@
   const themedImgs = document.querySelectorAll('img[data-light][data-dark]');
   const lightbox = document.getElementById('lightbox');
   const lightboxImg = document.getElementById('lightbox-img');
+  const lightboxClose = document.getElementById('lightbox-close');
+  const videoModal = document.getElementById('video-modal');
+  const videoClose = document.getElementById('video-close');
+  const demoVideo = document.getElementById('demo-video');
+  const videoError = document.getElementById('video-error');
+  const videoFallbackLink = document.getElementById('video-fallback-link');
   const toastEl = document.getElementById('toast');
   let toastTimer = null;
+  let lastTriggerEl = null;
+
+  const lockScroll = () => document.body.classList.add('modal-open');
+  const unlockScroll = () => {
+    const anyOpen = (lightbox && !lightbox.hidden) || (videoModal && !videoModal.hidden);
+    if (!anyOpen) document.body.classList.remove('modal-open');
+  };
+  const restoreFocus = () => {
+    if (lastTriggerEl && typeof lastTriggerEl.focus === 'function') {
+      try { lastTriggerEl.focus(); } catch {}
+      lastTriggerEl = null;
+    }
+  };
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -65,21 +84,43 @@
     btn.addEventListener('click', () => applyTheme(btn.dataset.setTheme, true));
   });
 
-  // Click any real app screenshot to zoom
+  // Click any real app screenshot to zoom (with scroll lock & focus restore)
+  const closeLightbox = () => {
+    if (!lightbox || lightbox.hidden) return;
+    lightbox.hidden = true;
+    unlockScroll();
+    restoreFocus();
+  };
   document.querySelectorAll('.app-window img, .feature-media img').forEach((img) => {
-    img.addEventListener('click', () => {
+    img.setAttribute('tabindex', '0');
+    img.setAttribute('role', 'button');
+    const open = () => {
       if (!lightbox || !lightboxImg) return;
+      lastTriggerEl = document.activeElement;
       lightboxImg.src = img.currentSrc || img.src;
       lightboxImg.alt = img.alt;
       lightbox.hidden = false;
+      lockScroll();
+      if (lightboxClose) lightboxClose.focus();
+    };
+    img.addEventListener('click', open);
+    img.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        open();
+      }
     });
   });
   if (lightbox) {
-    lightbox.addEventListener('click', () => { lightbox.hidden = true; });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !lightbox.hidden) lightbox.hidden = true;
+    lightbox.addEventListener('click', (e) => {
+      if (e.target === lightbox || e.target === lightboxClose) closeLightbox();
     });
   }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (lightbox && !lightbox.hidden) closeLightbox();
+    }
+  });
 
   // WeChat/QQ & Mobile hints
   const ua = navigator.userAgent || '';
@@ -172,6 +213,10 @@
       setHref('dl-alt-btn', dl.githubReleasePage);
     }
 
+    if (dl.demoVideo && demoVideo && (/^https?:\/\//i.test(dl.demoVideo) || /^\.\//.test(dl.demoVideo))) {
+      demoVideo.dataset.src = dl.demoVideo;
+      if (videoFallbackLink) videoFallbackLink.setAttribute('href', dl.demoVideo);
+    }
     setHref('releases-link', dl.githubReleasePage);
     setHref('repo-link', dl.repoUrl);
     setHref('nav-repo', dl.repoUrl);
@@ -224,33 +269,115 @@
     }
   }
 
-  // Non-blocking post-download GitHub Star nudge
+  // Lazy-loaded 42s Demo Video Modal + chapter jumps + error fallback + focus restore
+  const closeVideoModal = () => {
+    if (!videoModal || videoModal.hidden) return;
+    videoModal.hidden = true;
+    if (demoVideo) demoVideo.pause();
+    unlockScroll();
+    restoreFocus();
+  };
+  const openVideoAt = (sec, trigger) => {
+    if (!videoModal || !demoVideo) return;
+    lastTriggerEl = trigger || document.activeElement;
+    if (videoError) videoError.hidden = true;
+    const src = demoVideo.dataset.src || './assets/demo-v2.3.mp4';
+    if (videoFallbackLink) videoFallbackLink.setAttribute('href', src);
+    if (!demoVideo.getAttribute('src')) {
+      demoVideo.setAttribute('src', src);
+    }
+    videoModal.hidden = false;
+    lockScroll();
+    if (videoClose) videoClose.focus();
+    const seekAndPlay = () => {
+      try {
+        if (Number.isFinite(sec) && sec >= 0) demoVideo.currentTime = sec;
+      } catch {}
+      demoVideo.play().catch(() => {});
+    };
+    if (demoVideo.readyState >= 1) {
+      seekAndPlay();
+    } else {
+      demoVideo.addEventListener('loadedmetadata', seekAndPlay, { once: true });
+      demoVideo.load();
+    }
+  };
+  if (demoVideo && videoError) {
+    demoVideo.addEventListener('error', () => { videoError.hidden = false; });
+  }
+  document.querySelectorAll('[data-open-video]').forEach((btn) => {
+    btn.addEventListener('click', () => openVideoAt(Number(btn.dataset.openVideo || 0), btn));
+  });
+  videoClose?.addEventListener('click', closeVideoModal);
+  videoModal?.addEventListener('click', (e) => {
+    if (e.target === videoModal) closeVideoModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && videoModal && !videoModal.hidden) closeVideoModal();
+  });
+
+  // Non-blocking post-download GitHub Star nudge (at most once per session once dismissed)
   const starNudge = document.getElementById('star-nudge');
-  const closeNudge = () => { if (starNudge) starNudge.hidden = true; };
+  const NUDGE_KEY = 'tidydrive_star_nudge_seen';
+  const markNudgeSeen = () => {
+    try { sessionStorage.setItem(NUDGE_KEY, '1'); } catch {}
+  };
+  const closeNudge = () => {
+    if (starNudge) starNudge.hidden = true;
+    markNudgeSeen();
+  };
   document.getElementById('star-nudge-close')?.addEventListener('click', closeNudge);
   document.getElementById('star-nudge-later')?.addEventListener('click', closeNudge);
+  document.getElementById('nudge-star-link')?.addEventListener('click', closeNudge);
   ['primary-download', 'nav-download', 'dl-primary-btn'].forEach((id) => {
     document.getElementById(id)?.addEventListener('click', () => {
-      if (starNudge) starNudge.hidden = false;
+      let seen = false;
+      try { seen = sessionStorage.getItem(NUDGE_KEY) === '1'; } catch {}
+      if (!seen && starNudge) starNudge.hidden = false;
     });
   });
 
-  // Optional live GitHub star count (3s timeout; silently omitted if unreachable in China)
+  // Optional live GitHub star count with 30-min localStorage cache (3s timeout, silent fail in China)
+  const renderStarCount = (count) => {
+    if (typeof count === 'number' && count > 0) {
+      document.querySelectorAll('[data-star-count]').forEach((el) => {
+        el.textContent = count.toLocaleString('en-US');
+        el.hidden = false;
+      });
+    }
+  };
   if (window.location.protocol !== 'file:') {
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
-    fetch('https://api.github.com/repos/luo-962464/TidyDrive', ctrl ? { signal: ctrl.signal } : {})
-      .then((res) => (res.ok ? res.json() : null))
-      .then((repo) => {
-        if (repo && typeof repo.stargazers_count === 'number' && repo.stargazers_count > 0) {
-          document.querySelectorAll('[data-star-count]').forEach((el) => {
-            el.textContent = repo.stargazers_count.toLocaleString('en-US');
-            el.hidden = false;
-          });
+    const STAR_CACHE_KEY = 'tidydrive_star_cache';
+    const CACHE_TTL = 30 * 60 * 1000;
+    let cached = null;
+    try {
+      const raw = localStorage.getItem(STAR_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.count === 'number' && Date.now() - parsed.ts < CACHE_TTL) {
+          cached = parsed.count;
         }
-      })
-      .catch(() => {})
-      .finally(() => { if (timer) clearTimeout(timer); });
+      }
+    } catch {}
+
+    if (cached !== null) {
+      renderStarCount(cached);
+    } else {
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
+      fetch('https://api.github.com/repos/luo-962464/TidyDrive', ctrl ? { signal: ctrl.signal } : {})
+        .then((res) => (res.ok ? res.json() : null))
+        .then((repo) => {
+          if (repo && typeof repo.stargazers_count === 'number') {
+            try {
+              localStorage.setItem(STAR_CACHE_KEY, JSON.stringify({ count: repo.stargazers_count, ts: Date.now() }));
+            } catch {}
+            renderStarCount(repo.stargazers_count);
+          }
+        })
+        .catch(() => {})
+        .finally(() => { if (timer) clearTimeout(timer); });
+    }
   }
 
   if (window.location.protocol !== 'file:') {

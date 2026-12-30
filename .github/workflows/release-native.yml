@@ -12,6 +12,8 @@ permissions:
 jobs:
   build-native-windows:
     runs-on: windows-latest
+    env:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
     defaults:
       run:
         working-directory: native_wgpu
@@ -30,21 +32,53 @@ jobs:
       - name: Build static-CRT release executable
         run: cargo build --release
 
-      - name: Package artifacts & SHA-256
+      - name: Package artifacts, SHA-256 & latest.json
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path ..\dist-native | Out-Null
-          Copy-Item -Force target\release\TidyDriveGlass.exe ..\dist-native\TidyDrive-Glass-win64.exe
-          $hash = (Get-FileHash ..\dist-native\TidyDrive-Glass-win64.exe -Algorithm SHA256).Hash
+          $exe = "..\dist-native\TidyDrive-Glass-win64.exe"
+          Copy-Item -Force target\release\TidyDriveGlass.exe $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
           "$hash  TidyDrive-Glass-win64.exe" | Out-File -Encoding ascii ..\dist-native\SHA256SUMS-native.txt
+          $sizeBytes = (Get-Item $exe).Length
+          $sizeMB = "{0:N2} MB" -f ($sizeBytes / 1MB)
+          $rawTag = if ("${{ github.ref_name }}" -match "^v") { "${{ github.ref_name }}" } else { "" }
+          $ver = if ($rawTag) { $rawTag.TrimStart("v") } else { "" }
+          $dateStr = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyy-MM-dd")
+          $jsonPath = "..\site\latest.json"
+          if (Test-Path $jsonPath) {
+            $meta = Get-Content -Raw -Encoding utf8 $jsonPath | ConvertFrom-Json
+            if ($ver) { $meta.version = $ver }
+            $meta.releasedAt = $dateStr
+            $meta.fileSizeBytes = $sizeBytes
+            $meta.fileSizeLabel = $sizeMB
+            $meta.sha256 = $hash
+            $meta.sha256Note = "已由 GitHub Actions CI 自动回填（与同版本 SHA256SUMS-native.txt 一致）"
+            $meta | ConvertTo-Json -Depth 10 | Out-File -Encoding utf8 ..\dist-native\latest.json
+          }
 
       - name: Upload artifact
+        id: upload
         uses: actions/upload-artifact@v4
         with:
           name: tidydrive-native-glass-windows
           path: |
             dist-native\TidyDrive-Glass-win64.exe
             dist-native\SHA256SUMS-native.txt
+            dist-native\latest.json
+
+      # Optional SignPath Foundation step (enabled automatically once SIGNPATH_API_TOKEN is configured)
+      - name: Submit signing request to SignPath Foundation
+        if: ${{ env.SIGNPATH_API_TOKEN != '' && startsWith(github.ref, 'refs/tags/v2.') }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: tidydrive
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-native\signed
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v2.')
@@ -53,3 +87,23 @@ jobs:
           files: |
             dist-native\TidyDrive-Glass-win64.exe
             dist-native\SHA256SUMS-native.txt
+            dist-native\latest.json
+
+      - name: Sync site/latest.json back to main
+        if: startsWith(github.ref, 'refs/tags/v2.')
+        continue-on-error: true
+        shell: pwsh
+        working-directory: .
+        run: |
+          if (-not (Test-Path "dist-native\latest.json")) { exit 0 }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main FETCH_HEAD
+          Copy-Item -Force dist-native\latest.json site\latest.json
+          git add site\latest.json
+          $diff = git diff --cached --name-only
+          if ($diff) {
+            git commit -m "chore(site): update latest.json for ${{ github.ref_name }}"
+            git push origin main
+          }

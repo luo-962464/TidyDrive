@@ -17,7 +17,8 @@
     "checksumUrl": "https://github.com/luo-962464/TidyDrive/releases/latest/download/SHA256SUMS-native.txt",
     "repoUrl": "https://github.com/luo-962464/TidyDrive",
     "securityUrl": "https://github.com/luo-962464/TidyDrive/blob/main/SECURITY.md",
-    "backupPan": ""
+    "backupPan": "",
+    "demoVideo": "./assets/demo-v2.3.mp4"
   },
   "changelog": [
     "纯 Rust + wgpu 原生 GPU 液态玻璃界面（约 5.20 MB 单文件，零运行库依赖）",
