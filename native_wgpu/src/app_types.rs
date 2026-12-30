@@ -80,7 +80,8 @@ pub(crate) enum BgMsg {
         ledger_entries: Vec<extras::LedgerEntry>,
         mig_history: Vec<migrator::MigHistoryEntry>,
         cached_apps: Vec<AppFootprint>,
-        interrupted_migs: usize,
+        interrupted_migs: Vec<migrator::InterruptedMigration>,
+        healed_hardlinks: usize,
     },
 }
 
@@ -260,6 +261,7 @@ pub(crate) enum HitAction {
     SelectEmptyRbDrive(Option<String>),
     CleanupHistoryBackup { id: String, label: String },
     RollbackHistoryMig { id: String, src: String },
+    RecoverInterruptedMig { src: String, recovery_path: String, kind: &'static str },
 }
 
 pub(crate) struct HitBox {

@@ -490,6 +490,27 @@ impl App {
 
             let mut yc = list_top - snap_scroll;
             let mut total_h = 0.0_f32;
+            if !self.interrupted_migs.is_empty() {
+                total_h += 28.0;
+                if yc + 28.0 >= list_top - 4.0 && yc <= list_bot + 4.0 {
+                    sc.text(true, i18n::tr(l, "检测到上次中断的搬家/搬回事务（备份完整，可一键恢复原位）", "Interrupted migrations detected (intact backup ready to recover)"), px, yc + 8.0, pw, 11.8, true, sc.t.red_u, false);
+                }
+                yc += 28.0;
+                for im in &self.interrupted_migs {
+                    total_h += 56.0;
+                    let ry = sc.snap(yc);
+                    if ry + 56.0 >= list_top - 4.0 && ry <= list_bot + 4.0 {
+                        sc.pill(true, px, ry + 11.0, 66.0, 21.0, i18n::tr(l, "待恢复", "Recover"), sc.t.red_u, rgba(255, 59, 48, 0.16), [0.0; 4]);
+                        sc.text(true, ellipsize_head(&im.src, 52), px + 76.0, ry + 9.0, pw - 290.0, 12.6, true, sc.t.fg1, false);
+                        sc.text(true, ellipsize_head(&im.recovery_path, 70), px + 76.0, ry + 31.0, pw - 290.0, 10.6, false, sc.t.fg3, false);
+                        let bx_end = c2[0] + c2[2] - 28.0;
+                        sc.btn(true, [bx_end - 110.0, ry + 14.0, 110.0, 28.0], i18n::tr(l, "一键恢复原位", "Recover Now"), 1, false, HitAction::RecoverInterruptedMig { src: im.src.clone(), recovery_path: im.recovery_path.clone(), kind: im.kind });
+                    }
+                    yc += 56.0;
+                }
+                yc += 8.0;
+                total_h += 8.0;
+            }
             total_h += 28.0;
             if yc + 28.0 >= list_top - 4.0 && yc <= list_bot + 4.0 {
                 sc.text(true, i18n::tr(l, "安全保留的原位置备份（确认软件在新盘正常后可清理释放 C 盘）", "Safe original backups (delete after confirming moved apps work)"), px, yc + 8.0, pw, 11.8, true, sc.t.blue_u, false);
@@ -554,6 +575,8 @@ impl App {
                         let (st_lbl, st_fg, st_bg) = match h.status.as_str() {
                             "rolled_back" => (i18n::tr_mig_status(l, "rolled_back"), sc.t.blue_u, rgba(0, 122, 255, 0.14)),
                             "completed_backup_cleaned" => (i18n::tr_mig_status(l, "completed_backup_cleaned"), sc.t.green_u, rgba(52, 199, 89, 0.16)),
+                            "migrating_pending" | "restoring_pending" => (i18n::tr(l, "未完成中断", "Interrupted"), sc.t.red_u, rgba(255, 59, 48, 0.16)),
+                            "recovered_from_crash" => (i18n::tr(l, "已恢复", "Recovered"), sc.t.green_u, rgba(52, 199, 89, 0.16)),
                             _ => (i18n::tr_mig_status(l, "active_with_backup"), sc.t.amber_u, rgba(255, 159, 10, 0.18)),
                         };
                         let has_active_bak = h.status == "active_with_backup";

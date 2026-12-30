@@ -834,15 +834,28 @@ pub(crate) fn migrate_folder_junction_inner(
         return Err(format!("逐文件字节完整性校验失败（{ver_err}），原目录完好未动"));
     }
 
-    // Step 3: Atomic backup rename (never deletes original!)
+    // Step 3: Write pending WAL history entry BEFORE renaming source so even a first-time
+    // migration interrupted by power loss is auto-detected on next startup (W1).
     let backup = unique_backup_path(src);
+    record_mig_history_full(
+        &src.to_string_lossy(),
+        &dst.to_string_lossy(),
+        &backup.to_string_lossy(),
+        dst_m.total_bytes,
+        "无损搬家",
+        "migrating_pending",
+    );
     fs::rename(src, &backup)
-        .map_err(|e| format!("无法重命名源目录（可能有程序正在占用内部文件）: {e}"))?;
+        .map_err(|e| {
+            record_mig_history_full(&src.to_string_lossy(), &dst.to_string_lossy(), "", dst_m.total_bytes, "搬家失败", "rolled_back");
+            format!("无法重命名源目录（可能有程序正在占用内部文件）: {e}")
+        })?;
 
     // Step 4: Create NTFS Junction directly in-process via FSCTL_SET_REPARSE_POINT (no cmd.exe flash)
     if create_ntfs_junction_native(src, dst).is_err() {
         let _ = fs::remove_dir(src);
         let _ = fs::rename(&backup, src);
+        record_mig_history_full(&src.to_string_lossy(), &dst.to_string_lossy(), "", dst_m.total_bytes, "搬家回滚", "rolled_back");
         return Err("创建 NTFS Junction 联接失败，已自动回滚恢复原目录".into());
     }
 
@@ -900,6 +913,15 @@ pub fn restore_junction_migration(src_raw: &str) -> Result<String, String> {
         let _ = fs::remove_dir_all(&staging);
         return Err("复制回原位或完整性校验失败，原 Junction 保持完好未动".into());
     }
+    // WAL: persist pending restore BEFORE removing Junction link (W2).
+    record_mig_history_full(
+        src_raw,
+        &target.to_string_lossy(),
+        &staging.to_string_lossy(),
+        tgt_m.total_bytes,
+        "搬回原位",
+        "restoring_pending",
+    );
     // Now swap cleanly: remove ONLY the link, then rename staging -> src
     fs::remove_dir(&src).map_err(|e| {
         let _ = fs::remove_dir_all(&staging);
@@ -1362,17 +1384,29 @@ pub struct InterruptedMigration {
 /// temporarily vanished after rename/unlink while a complete `.bak`/`.restoring_*` still exists.
 pub fn scan_interrupted_migrations() -> Vec<InterruptedMigration> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let hist = load_mig_history(80);
     for h in hist {
+        let key = h.src.trim_end_matches('\\').to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
         let src_p = Path::new(&h.src);
         if src_p.exists() || is_reparse_point(src_p) {
             continue;
         }
         if !h.backup.is_empty() && Path::new(&h.backup).is_dir() {
-            out.push(InterruptedMigration { src: h.src, recovery_path: h.backup, kind: "backup" });
+            let kind = if h.status == "restoring_pending" || h.backup.to_lowercase().contains(".restoring_") {
+                "restoring"
+            } else {
+                "backup"
+            };
+            out.push(InterruptedMigration { src: h.src, recovery_path: h.backup, kind });
             continue;
         }
-        if let Some(bak) = find_backup_dirs_for(&h.src).into_iter().next() {
+        let mut baks = find_backup_dirs_for(&h.src);
+        baks.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        if let Some(bak) = baks.into_iter().next() {
             out.push(InterruptedMigration { src: h.src, recovery_path: bak.to_string_lossy().into_owned(), kind: "backup" });
             continue;
         }
@@ -1388,6 +1422,26 @@ pub fn scan_interrupted_migrations() -> Vec<InterruptedMigration> {
         }
     }
     out
+}
+
+/// One-click recovery for W1/W2 power-loss interruptions: restores an intact `.bak` or `.restoring_*`
+/// folder back to `src` without overwriting any existing directory or link.
+pub fn recover_interrupted_migration(src_raw: &str, recovery_raw: &str, kind: &str) -> Result<String, String> {
+    let src = validate_abs_non_dot(src_raw)?;
+    let rec = validate_abs_non_dot(recovery_raw)?;
+    if src.exists() || is_reparse_point(&src) {
+        return Err("原位置已存在文件夹或联接点，为防覆盖已取消恢复".into());
+    }
+    if !rec.is_dir() || is_reparse_point(&rec) {
+        return Err("恢复源备份目录不存在或不是普通文件夹".into());
+    }
+    let sz = win_native::measure_dir_fast(&rec, 20_000).total_bytes;
+    crate::atomic_io::rename_path_with_retry(&rec, &src, 6)
+        .map_err(|e| format!("恢复重命名失败（可能有程序占用）: {e}"))?;
+    let note = if kind == "restoring" { "从中断的搬回暂存目录恢复" } else { "从中断的搬家备份目录恢复" };
+    crate::extras::append_ledger("中断恢复", src_raw, sz, note);
+    record_mig_history_full(src_raw, "", "", sz, "中断恢复", "recovered_from_crash");
+    Ok(src_raw.to_string())
 }
 
 #[cfg(test)]
@@ -1486,11 +1540,25 @@ mod tests {
         let _ = fs::remove_dir(&src);
 
         // Verify scan_interrupted_migrations detects missing src with intact .__td_bak_ directory
+        // AND recover_interrupted_migration restores src cleanly for both W1 (backup) & W2 (restoring).
         let interrupted = scan_interrupted_migrations();
         let src_s = src.to_string_lossy().to_string();
+        let found = interrupted
+            .iter()
+            .find(|im| im.src.eq_ignore_ascii_case(&src_s))
+            .expect("must detect interrupted migration when src is missing and backup survives");
+        recover_interrupted_migration(&found.src, &found.recovery_path, found.kind).expect("recover W1 ok");
         assert!(
-            interrupted.iter().any(|im| im.src.eq_ignore_ascii_case(&src_s)),
-            "must detect interrupted migration when src is missing and backup survives"
+            src.is_dir() && (src.join("diff.txt").is_file() || src.join("hello.txt").is_file()),
+            "W1 backup must be restored back to src"
+        );
+
+        let staging_sim = base.join("src.restoring_sim");
+        fs::rename(&src, &staging_sim).unwrap();
+        recover_interrupted_migration(&src_s, &staging_sim.to_string_lossy(), "restoring").expect("recover W2 ok");
+        assert!(
+            src.is_dir() && (src.join("diff.txt").is_file() || src.join("hello.txt").is_file()),
+            "W2 restoring dir must be restored back to src"
         );
 
         let _ = fs::remove_dir_all(&base);

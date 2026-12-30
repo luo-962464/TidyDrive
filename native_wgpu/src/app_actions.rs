@@ -943,6 +943,19 @@ impl App {
                 self.toast(format!("正在按记录搬回原位：{src}…"), false);
                 self.spawn_rollback_mig(id);
             }
+            HitAction::RecoverInterruptedMig { src, recovery_path, kind } => {
+                match migrator::recover_interrupted_migration(&src, &recovery_path, kind) {
+                    Ok(p) => {
+                        self.spawn_mig_history();
+                        self.drill_cache.clear();
+                        self.toast(
+                            if self.lang == "en" { format!("Recovered original folder: {p}") } else { format!("已恢复中断的目录：{p}") },
+                            false,
+                        );
+                    }
+                    Err(e) => self.toast(e, true),
+                }
+            }
             HitAction::CancelModal => { self.modal = None; }
             HitAction::SetExpRoot(r) => {
                 self.exp_root = r.clone();

@@ -445,17 +445,37 @@ impl App {
                     let ry = sc.snap(list_top + vi as f32 * row_h - snap_scroll);
                     if ry + row_h < list_top - 4.0 || ry > list_bot + 4.0 { continue; }
                     if vi > 0 { sc.divider(true, px, ry, pw); }
+                    let is_purging = it.status == "purging";
                     let days = quarantine::remaining_days(it);
-                    let dlbl = if days <= 0 { i18n::tr(l, "已到期", "Expired").to_string() } else { format!("{} {days}d", i18n::tr(l, "剩", "Left")) };
-                    let (fg, bg) = if days <= 0 { (sc.t.red_u, rgba(255, 59, 48, 0.16)) } else { (sc.t.green_u, rgba(52, 199, 89, 0.14)) };
+                    let dlbl = if is_purging {
+                        i18n::tr(l, "清空中断", "Half-Del").to_string()
+                    } else if days <= 0 {
+                        i18n::tr(l, "已到期", "Expired").to_string()
+                    } else {
+                        format!("{} {days}d", i18n::tr(l, "剩", "Left"))
+                    };
+                    let (fg, bg) = if is_purging {
+                        (sc.t.amber_u, rgba(255, 159, 10, 0.20))
+                    } else if days <= 0 {
+                        (sc.t.red_u, rgba(255, 59, 48, 0.16))
+                    } else {
+                        (sc.t.green_u, rgba(52, 199, 89, 0.14))
+                    };
                     sc.pill(true, px, ry + 11.0, 62.0, 20.0, &dlbl, fg, bg, [0.0; 4]);
                     let tw = (pw - 350.0).max(140.0);
+                    let sub_txt = if is_purging {
+                        i18n::tr(l, "上次清空被中断（可能已半删），请继续彻底删除，勿恢复", "Previous purge interrupted — finish purging, do not restore")
+                    } else {
+                        &it.reason
+                    };
                     sc.text(true, fit_single_line(&it.orig_path, tw, 12.5, false), px + 70.0, ry + 9.0, tw, 12.5, false, sc.t.fg1, false);
-                    sc.text(true, fit_single_line(&it.reason, tw, 11.5, false), px + 70.0, ry + 32.0, tw, 11.5, false, sc.t.fg3, false);
+                    sc.text(true, fit_single_line(sub_txt, tw, 11.5, false), px + 70.0, ry + 32.0, tw, 11.5, false, if is_purging { sc.t.amber_u } else { sc.t.fg3 }, false);
                     sc.row_ctx([px, ry, pw, row_h], it.orig_path.clone(), Path::new(&it.orig_path).file_name().and_then(|s| s.to_str()).unwrap_or(&it.orig_path).to_string(), Some(it.reason.clone()), false);
                     let bx_end = c2[0] + c2[2] - 28.0;
                     sc.text(true, engine::fmt_bytes(it.bytes), bx_end - 270.0, ry + 20.0, 82.0, 12.2, true, sc.t.fg1, true);
-                    sc.btn(true, [bx_end - 182.0, ry + 15.0, 90.0, 28.0], i18n::tr(l, "一键放回", "Restore"), 1, false, HitAction::RestoreVault(it.id.clone()));
+                    if !is_purging {
+                        sc.btn(true, [bx_end - 182.0, ry + 15.0, 90.0, 28.0], i18n::tr(l, "一键放回", "Restore"), 1, false, HitAction::RestoreVault(it.id.clone()));
+                    }
                     sc.btn(true, [bx_end - 86.0, ry + 15.0, 86.0, 28.0], i18n::tr(l, "彻底删除", "Purge"), 3, false, HitAction::AskConfirm {
                         title: i18n::tr(l, "确认彻底删除这一项", "Permanently Delete Item").into(),
                         line1: it.orig_path.clone(),

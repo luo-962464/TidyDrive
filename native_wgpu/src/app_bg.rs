@@ -538,7 +538,8 @@ impl App {
             let ledger_entries = extras::load_ledger(30);
             let mig_history = migrator::load_mig_history(30);
             let cached_apps = store::load_apps_cache().unwrap_or_default();
-            let interrupted_migs = migrator::scan_interrupted_migrations().len();
+            let healed_hardlinks = extras::recover_interrupted_hardlinks();
+            let interrupted_migs = migrator::scan_interrupted_migrations();
             let _ = tx.send(BgMsg::StartupHydrate {
                 arena,
                 index_summary,
@@ -552,6 +553,7 @@ impl App {
                 mig_history,
                 cached_apps,
                 interrupted_migs,
+                healed_hardlinks,
             });
         });
     }
@@ -777,6 +779,7 @@ impl App {
     pub(crate) fn spawn_mig_history(&mut self) {
         self.mig_backups_busy = true;
         self.mig_history = migrator::load_mig_history(40);
+        self.interrupted_migs = migrator::scan_interrupted_migrations();
         let mut origins: Vec<String> = self.mig_history.iter().map(|h| h.src.clone()).collect();
         origins.extend(self.mig_items.iter().map(|c| c.path.clone()));
         let tx = self.tx.clone();
@@ -1275,14 +1278,26 @@ impl App {
                     mig_history,
                     cached_apps,
                     interrupted_migs,
+                    healed_hardlinks,
                 } => {
                     self.hydrate_busy = false;
-                    if interrupted_migs > 0 {
+                    let im_cnt = interrupted_migs.len();
+                    self.interrupted_migs = interrupted_migs;
+                    if healed_hardlinks > 0 {
                         self.toast(
                             if self.lang == "en" {
-                                format!("Detected {interrupted_migs} interrupted migration(s) with intact backup — check Migration › History")
+                                format!("Auto-healed {healed_hardlinks} interrupted hardlink swap(s) safely")
                             } else {
-                                format!("检测到 {interrupted_migs} 个上次中断的搬家事务（备份完整），请到「无损搬家 › 记录/备份」查看恢复")
+                                format!("已自动修复 {healed_hardlinks} 个上次中断的硬链接合并，文件已完整复原")
+                            },
+                            false,
+                        );
+                    } else if im_cnt > 0 {
+                        self.toast(
+                            if self.lang == "en" {
+                                format!("Detected {im_cnt} interrupted migration(s) with intact backup — open Migration › History to recover")
+                            } else {
+                                format!("检测到 {im_cnt} 个上次中断的搬家事务（备份完整），请到「无损搬家 › 记录/备份」一键恢复")
                             },
                             true,
                         );

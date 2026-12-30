@@ -55,6 +55,65 @@ fn to_wide(s: &str) -> Vec<u16> {
 // ─── 1. Same-volume NTFS Zero-Loss Hardlink Deduplication ───
 
 #[allow(dead_code)]
+fn hardlink_journal_path() -> Option<PathBuf> {
+    let base = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?).join("TidyDrive");
+    let _ = fs::create_dir_all(&base);
+    Some(base.join("hardlink_txn.tsv"))
+}
+
+fn write_hardlink_txn(journal: &Path, dup: &str, tmp_bak: &str, tmp_link: &str) {
+    let line = format!(
+        "{}\t{}\t{}\n",
+        dup.replace(['\t', '\r', '\n'], " "),
+        tmp_bak.replace(['\t', '\r', '\n'], " "),
+        tmp_link.replace(['\t', '\r', '\n'], " ")
+    );
+    let _ = crate::atomic_io::write_text_atomic(journal, &line);
+}
+
+fn clear_hardlink_txn(journal: &Path) {
+    let _ = fs::remove_file(journal);
+}
+
+/// Self-heals interrupted hardlink swaps recorded in `hardlink_txn.tsv` (W3):
+/// if power failed after `rename(dup, tmp_bak)` and before `rename(tmp_link, dup)`, restores `dup`.
+pub fn recover_interrupted_hardlinks_at(journal: &Path) -> usize {
+    let Ok(txt) = fs::read_to_string(journal) else { return 0; };
+    let mut healed = 0usize;
+    let mut unresolved = String::new();
+    for line in txt.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 3 { continue; }
+        let dup = Path::new(cols[0]);
+        let bak = Path::new(cols[1]);
+        let tmp = Path::new(cols[2]);
+        if !dup.exists() && bak.is_file() {
+            if crate::atomic_io::rename_path_with_retry(bak, dup, 5).is_ok() {
+                healed += 1;
+                if tmp.is_file() { let _ = fs::remove_file(tmp); }
+            } else {
+                unresolved.push_str(line);
+                unresolved.push('\n');
+            }
+        } else {
+            if tmp.is_file() { let _ = fs::remove_file(tmp); }
+            if dup.exists() && bak.is_file() { let _ = fs::remove_file(bak); }
+        }
+    }
+    if unresolved.is_empty() {
+        let _ = fs::remove_file(journal);
+    } else {
+        let _ = crate::atomic_io::write_text_atomic(journal, &unresolved);
+    }
+    healed
+}
+
+pub fn recover_interrupted_hardlinks() -> usize {
+    hardlink_journal_path()
+        .map(|p| recover_interrupted_hardlinks_at(&p))
+        .unwrap_or(0)
+}
+
 pub fn merge_duplicate_hardlink_opts(keep_path: &str, dup_path: &str, exclusions: &[String], dry_run: bool) -> Result<u64, String> {
     let keep = Path::new(keep_path);
     let dup = Path::new(dup_path);
@@ -126,17 +185,24 @@ pub fn merge_duplicate_hardlink(keep_path: &str, dup_path: &str) -> Result<u64, 
         return Err("CreateHardLinkW 失败（可能非 NTFS 卷或无权限）".into());
     }
 
-    // Move original duplicate aside, swap hardlink in, then remove backup only after verifying
+    // Move original duplicate aside, record durable WAL journal (W3), swap hardlink in, then clear.
+    let jpath = hardlink_journal_path();
+    if let Some(jp) = &jpath {
+        write_hardlink_txn(jp, dup_path, &tmp_bak.to_string_lossy(), &tmp_link.to_string_lossy());
+    }
     if let Err(e) = crate::atomic_io::rename_path_with_retry(dup, &tmp_bak, 6) {
+        if let Some(jp) = &jpath { clear_hardlink_txn(jp); }
         let _ = fs::remove_file(&tmp_link);
         return Err(format!("无法替换副本（可能被占用）: {e}"));
     }
     if let Err(e) = crate::atomic_io::rename_path_with_retry(&tmp_link, dup, 6) {
         let _ = crate::atomic_io::rename_path_with_retry(&tmp_bak, dup, 6);
         let _ = fs::remove_file(&tmp_link);
+        if let Some(jp) = &jpath { clear_hardlink_txn(jp); }
         return Err(format!("硬链接原子切换失败，已回滚: {e}"));
     }
     let _ = fs::remove_file(&tmp_bak);
+    if let Some(jp) = &jpath { clear_hardlink_txn(jp); }
     let _ = dm.file_attributes();
     append_ledger("硬链合体", dup_path, saved, "同盘 NTFS 零损合并（SHA-256 已校验）");
     Ok(saved)
@@ -769,5 +835,24 @@ mod tests {
         assert_eq!(res.len(), 1, "unchanged Program Files must NOT be flagged as growing from 0");
         assert_eq!(res[0].0, r"C:\Users");
         assert_eq!(res[0].3, 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn hardlink_journal_auto_heals_interrupted_swap() {
+        let base = std::env::temp_dir().join(format!("tidydrive_hl_wal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let dup = base.join("dup.bin");
+        let bak = base.join(".td_hl_bak_123");
+        let tmp = base.join(".td_hl_tmp_123");
+        let journal = base.join("hardlink_txn.tsv");
+        fs::write(&bak, b"original-payload").unwrap();
+        fs::write(&tmp, b"partial-link").unwrap();
+        write_hardlink_txn(&journal, &dup.to_string_lossy(), &bak.to_string_lossy(), &tmp.to_string_lossy());
+
+        assert_eq!(recover_interrupted_hardlinks_at(&journal), 1);
+        assert_eq!(fs::read(&dup).unwrap(), b"original-payload");
+        assert!(!bak.exists() && !tmp.exists() && !journal.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

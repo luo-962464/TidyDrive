@@ -218,11 +218,6 @@ pub fn quarantine_path(
     fs::create_dir_all(&slot_dir).map_err(|e| format!("创建隔离仓失败: {e}"))?;
     let payload = slot_dir.join("payload");
 
-    if let Err(e) = atomic_io::rename_path_with_retry(src, &payload, 5) {
-        let _ = fs::remove_dir_all(&slot_dir);
-        return Err(format!("同盘隔离失败（可能有软件正在占用文件，请先关闭后重试）: {e}"));
-    }
-
     let item = QuarantineItem {
         id: id.clone(),
         orig_path: src.to_string_lossy().into_owned(),
@@ -233,11 +228,18 @@ pub fn quarantine_path(
         reason: reason.to_string(),
         status: "quarantined".into(),
     };
+    // Write meta.txt BEFORE rename() so there is zero microsecond window where a power loss
+    // leaves an unidentifiable payload inside `.TidyDrive_Quarantine` (W4).
     let meta_txt = format!(
         "id={}\norig={}\nbytes={}\ncreated={}\nexpires={}\nreason={}\n",
         item.id, item.orig_path, item.bytes, item.created_ts, item.expires_ts, item.reason
     );
     let _ = atomic_io::write_text_atomic(&slot_dir.join("meta.txt"), &meta_txt);
+
+    if let Err(e) = atomic_io::rename_path_with_retry(src, &payload, 5) {
+        let _ = fs::remove_dir_all(&slot_dir);
+        return Err(format!("同盘隔离失败（可能有软件正在占用文件，请先关闭后重试）: {e}"));
+    }
 
     if let Some(fp) = index_file_path() {
         let mut all = load_all_from(&fp);
