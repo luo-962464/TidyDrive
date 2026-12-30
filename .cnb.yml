@@ -1,0 +1,31 @@
+# CNB (cnb.cool) 国内 Release 镜像流水线
+# 触发条件：向 CNB 仓库推送 v2.* Tag 时自动创建 Release，并尝试拉取同版本 GitHub Release 产物后上传为 CNB 附件。
+# 注：若 CNB 云端容器侧访问 GitHub 下载慢/超时，可改为在 CNB Release 页面手动补传 TidyDrive-Glass-win64.exe 与 SHA256SUMS-native.txt。
+
+v2.*:
+  tag_push:
+    - docker:
+        image: alpine:3.20
+      stages:
+        - name: create git release
+          type: git:release
+          options:
+            tag: $CNB_BRANCH
+            description: "TidyDrive $CNB_BRANCH 国内镜像发布（源码同步自 GitHub: luo-962464/TidyDrive）"
+
+        - name: fetch windows release assets from github
+          script: |
+            apk add --no-cache curl coreutils
+            mkdir -p dist-cnb
+            BASE="https://github.com/luo-962464/TidyDrive/releases/download/${CNB_BRANCH}"
+            curl -fL --retry 3 --connect-timeout 15 -o dist-cnb/TidyDrive-Glass-win64.exe "${BASE}/TidyDrive-Glass-win64.exe"
+            curl -fL --retry 3 --connect-timeout 15 -o dist-cnb/SHA256SUMS-native.txt "${BASE}/SHA256SUMS-native.txt"
+            (cd dist-cnb && sha256sum -c SHA256SUMS-native.txt)
+            ls -lh dist-cnb
+
+        - name: upload release attachments
+          image: cnbcool/attachments:latest
+          settings:
+            attachments:
+              - dist-cnb/TidyDrive-Glass-win64.exe
+              - dist-cnb/SHA256SUMS-native.txt

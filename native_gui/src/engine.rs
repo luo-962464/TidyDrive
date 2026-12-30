@@ -2024,10 +2024,10 @@ pub fn scan_caches_full_opts(
     } else {
         u64::MAX
     };
-    let resolved: Vec<(&native_cleanup::CacheSpec, PathBuf)> = native_cleanup::CACHE_SPECS
-        .iter()
+    let resolved: Vec<(native_cleanup::DynamicCacheSpec, PathBuf)> = native_cleanup::effective_cache_specs()
+        .into_iter()
         .filter_map(|spec| {
-            let p = native_cleanup::resolve_cache_spec_path(spec)?;
+            let p = native_cleanup::resolve_dynamic_cache_spec_path(&spec)?;
             let exists_ok = if spec.action == "inspect_only" { p.exists() } else { p.is_dir() };
             if !exists_ok {
                 return None;
@@ -2078,12 +2078,12 @@ pub fn scan_caches_full_opts(
                         if idx >= res_ref.len() {
                             break;
                         }
-                        let (spec, ref p) = res_ref[idx];
+                        let (spec, ref p) = &res_ref[idx];
                         let is_hardlink_heavy = {
                             let idl = spec.id.to_lowercase();
                             idl.contains("uv") || idl.contains("pnpm") || idl.contains("npm")
                         };
-                        let r = match spec.action {
+                        let r = match spec.action.as_str() {
                             "clean_old_installers" => {
                                 let mut bytes = 0u64;
                                 let mut files = 0u64;
@@ -2207,12 +2207,12 @@ pub fn scan_caches_full_opts(
         let name = if spec.action == "clean_old_installers" && include_old_installers {
             format!("下载目录超 7 天旧安装包/压缩包 ({fc} 个)")
         } else {
-            spec.name.to_string()
+            spec.name.clone()
         };
         let reason = if spec.action == "clean_children" && min_age_days > 0 {
             format!("{}（筛选 ≥{} 天前旧缓存）", spec.reason, min_age_days)
         } else {
-            spec.reason.to_string()
+            spec.reason.clone()
         };
         let selected = spec.risk == "L1" && spec.action == "clean_children";
         out.push(CacheEntry {
@@ -3306,6 +3306,65 @@ pub fn scan_migration_candidates() -> (Vec<MigrationCandidate>, f64) {
     (out, t0.elapsed().as_secs_f64() * 1000.0)
 }
 
+/// Measures user-pinned migration folders and merges them into the main recommended list
+/// (deduplicated against built-in paths, pinned entries prioritized at top, then by size desc).
+pub fn merge_custom_mig_pins(items: &mut Vec<MigrationCandidate>, pins: &[(String, String)]) {
+    if pins.is_empty() {
+        return;
+    }
+    let mut existing: HashSet<String> = items
+        .iter()
+        .map(|c| fold_path_ascii(&c.path).trim_end_matches('\\').to_string())
+        .collect();
+    let mut to_add = Vec::new();
+    for (name, path) in pins {
+        let trimmed = path.trim();
+        let p = Path::new(trimmed);
+        if trimmed.is_empty() || !p.is_dir() {
+            continue;
+        }
+        let norm = fold_path_ascii(trimmed).trim_end_matches('\\').to_string();
+        if existing.contains(&norm) {
+            if let Some(hit) = items
+                .iter_mut()
+                .find(|c| fold_path_ascii(&c.path).trim_end_matches('\\') == norm)
+            {
+                hit.suggested_rel = "Pinned";
+            }
+            continue;
+        }
+        existing.insert(norm);
+        let m = win_native::measure_dir_fast(p, 8_000);
+        let disp = if name.trim().is_empty() {
+            p.file_name().and_then(|s| s.to_str()).unwrap_or("自定义目录").to_string()
+        } else {
+            name.trim().to_string()
+        };
+        to_add.push(MigrationCandidate {
+            name: disp,
+            path: trimmed.to_string(),
+            suggested_rel: "Pinned",
+            size_bytes: m.total_bytes,
+            file_count: m.file_count,
+            safety_note: "用户置顶关注目录，迁前请确认已退出相关软件",
+        });
+    }
+    items.extend(to_add);
+    items.sort_by(|a, b| {
+        let ap = a.suggested_rel == "Pinned";
+        let bp = b.suggested_rel == "Pinned";
+        bp.cmp(&ap).then_with(|| b.size_bytes.cmp(&a.size_bytes))
+    });
+}
+
+#[allow(dead_code)]
+pub fn scan_migration_candidates_with_pins(pins: &[(String, String)]) -> (Vec<MigrationCandidate>, f64) {
+    let t0 = Instant::now();
+    let (mut items, _) = scan_migration_candidates();
+    merge_custom_mig_pins(&mut items, pins);
+    (items, t0.elapsed().as_secs_f64() * 1000.0)
+}
+
 #[allow(dead_code)]
 pub fn scan_uninstall_orphans() -> (Vec<CacheEntry>, f64) {
     scan_uninstall_orphans_opts(&[], None)
@@ -4118,5 +4177,37 @@ mod tests {
         assert!(canc.is_empty());
         let _ = fs::remove_dir_all(&d_sh);
         let _ = fs::remove_dir_all(&ref_test);
+    }
+
+    #[test]
+    fn merge_custom_mig_pins_measures_dedups_and_sorts() {
+        let base = std::env::temp_dir().join(format!("tidydrive_pin_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let pin_dir = base.join("MyBigPin");
+        let built_dir = base.join("Existing");
+        fs::create_dir_all(&pin_dir).unwrap();
+        fs::create_dir_all(&built_dir).unwrap();
+        fs::write(pin_dir.join("data.bin"), vec![7u8; 8192]).unwrap();
+        let mut items = vec![MigrationCandidate {
+            name: "Existing".into(),
+            path: built_dir.to_string_lossy().into_owned(),
+            suggested_rel: "AppData\\Existing",
+            size_bytes: 999_999,
+            file_count: 1,
+            safety_note: "builtin",
+        }];
+        let pins = vec![
+            ("Custom Pin".into(), pin_dir.to_string_lossy().into_owned()),
+            ("Dup Builtin".into(), built_dir.to_string_lossy().into_owned()),
+            ("Missing Dir".into(), base.join("DoesNotExist").to_string_lossy().into_owned()),
+        ];
+        merge_custom_mig_pins(&mut items, &pins);
+        assert_eq!(items.len(), 2, "must add valid pin, dedup existing, skip missing");
+        assert_eq!(items[0].suggested_rel, "Pinned");
+        assert_eq!(items[1].suggested_rel, "Pinned");
+        assert_eq!(items[0].name, "Existing");
+        assert_eq!(items[1].name, "Custom Pin");
+        assert_eq!(items[1].size_bytes, 8192);
+        let _ = fs::remove_dir_all(&base);
     }
 }

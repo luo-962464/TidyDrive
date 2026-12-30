@@ -1,0 +1,262 @@
+(() => {
+  const root = document.documentElement;
+  const themeBtns = document.querySelectorAll('[data-set-theme]');
+  const themedImgs = document.querySelectorAll('img[data-light][data-dark]');
+  const lightbox = document.getElementById('lightbox');
+  const lightboxImg = document.getElementById('lightbox-img');
+  const toastEl = document.getElementById('toast');
+  let toastTimer = null;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+  }
+
+  async function copyText(text, successMsg) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      showToast(successMsg || '已复制');
+    } catch {
+      showToast('复制失败，请手动选中复制');
+    }
+  }
+
+  function applyTheme(theme, persist = false) {
+    const mode = theme === 'dark' ? 'dark' : 'light';
+    root.setAttribute('data-theme', mode);
+    themeBtns.forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.setTheme === mode));
+    });
+    themedImgs.forEach((img) => {
+      const target = mode === 'dark' ? img.dataset.dark : img.dataset.light;
+      if (target && img.getAttribute('src') !== target) {
+        img.setAttribute('src', target);
+      }
+      if (img.id === 'hero-shot') {
+        img.setAttribute('alt', mode === 'dark' ? 'TidyDrive 深色模式实机主界面' : 'TidyDrive 浅色模式实机主界面');
+      }
+    });
+    if (persist) {
+      try { localStorage.setItem('tidydrive_theme', mode); } catch {}
+    }
+  }
+
+  const savedTheme = (() => {
+    try { return localStorage.getItem('tidydrive_theme'); } catch { return null; }
+  })();
+  // Default to clean crisp light mode unless the user explicitly toggled or prefers dark
+  const initialTheme = savedTheme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  applyTheme(initialTheme, false);
+
+  themeBtns.forEach((btn) => {
+    btn.addEventListener('click', () => applyTheme(btn.dataset.setTheme, true));
+  });
+
+  // Click any real app screenshot to zoom
+  document.querySelectorAll('.app-window img, .feature-media img').forEach((img) => {
+    img.addEventListener('click', () => {
+      if (!lightbox || !lightboxImg) return;
+      lightboxImg.src = img.currentSrc || img.src;
+      lightboxImg.alt = img.alt;
+      lightbox.hidden = false;
+    });
+  });
+  if (lightbox) {
+    lightbox.addEventListener('click', () => { lightbox.hidden = true; });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !lightbox.hidden) lightbox.hidden = true;
+    });
+  }
+
+  // WeChat/QQ & Mobile hints
+  const ua = navigator.userAgent || '';
+  const qp = new URLSearchParams(window.location.search);
+  const isWeChatOrQQ = /MicroMessenger|MQQBrowser|\bQQ\//i.test(ua) || qp.get('preview') === 'wechat';
+  const isMobile = /Android|iPhone|iPad|iPod|HarmonyOS/i.test(ua) || qp.get('preview') === 'mobile';
+  const wechatBanner = document.getElementById('wechat-banner');
+  const mobileBanner = document.getElementById('mobile-banner');
+  if (isWeChatOrQQ && wechatBanner) wechatBanner.hidden = false;
+  else if (isMobile && mobileBanner) mobileBanner.hidden = false;
+
+  document.querySelectorAll('[data-copy-page]').forEach((btn) => {
+    btn.addEventListener('click', () => copyText(window.location.href, '已复制链接，请在电脑浏览器打开'));
+  });
+
+  document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = document.getElementById(btn.dataset.copyTarget);
+      if (target) copyText(target.textContent.trim(), btn.dataset.copyMsg || '已复制');
+    });
+  });
+
+  const appendSafeLink = (parent, href, text) => {
+    if (!href || !/^https?:\/\//i.test(href)) return false;
+    const a = document.createElement('a');
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = text;
+    parent.appendChild(a);
+    return true;
+  };
+
+  function applyRelease(data) {
+    if (!data || typeof data !== 'object') return;
+    const ver = data.version ? `v${String(data.version).replace(/^v/, '')}` : '';
+    const size = data.fileSizeLabel || '';
+    const bytes = Number.isFinite(data.fileSizeBytes) ? data.fileSizeBytes.toLocaleString('en-US') : '';
+    const date = data.releasedAt || '';
+    const dl = data.downloads || {};
+    const site = data.site || {};
+
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && val) el.textContent = val;
+    };
+    const setHref = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && val && /^https?:\/\//i.test(val)) el.setAttribute('href', val);
+    };
+
+    if (ver && date) setText('hero-badge', `${ver} · ${date} · MIT 开源免费`);
+    if (ver) {
+      setText('spec-version', ver);
+      setText('tbl-version', date ? `${ver}（发布于 ${date}）` : ver);
+    }
+    if (size) {
+      setText('spec-size', size);
+      setText('tbl-size', bytes ? `${size}（${bytes} 字节）` : size);
+    }
+    if (data.fileName) setText('tbl-file', data.fileName);
+    if (data.systemReq) setText('tbl-sys', `${data.systemReq}，零运行库依赖`);
+    if (data.fileName && size && data.systemReq) {
+      setText('meta-line', `${data.fileName} · ${size} · ${data.systemReq} · 免安装`);
+    }
+
+    const useCn = dl.cnMirror && /^https?:\/\//i.test(dl.cnMirror);
+    const primaryUrl = useCn ? dl.cnMirror : dl.githubRelease;
+    if (primaryUrl && /^https?:\/\//i.test(primaryUrl)) {
+      ['primary-download', 'nav-download', 'dl-primary-btn'].forEach((id) => setHref(id, primaryUrl));
+    }
+
+    if (useCn) {
+      setText('primary-download-label', dl.cnMirrorLabel || '国内高速下载 Windows 版');
+      setText('dl-primary-label', dl.cnMirrorLabel || '国内高速下载');
+      setText('dl-source-desc', '主按钮直连国内 CNB 镜像；若异常可改用下方 GitHub 备用直链。');
+      const meta = document.getElementById('hero-meta');
+      if (meta) {
+        meta.textContent = '';
+        const span = document.createElement('span');
+        span.textContent = `${data.fileName || 'TidyDrive-Glass-win64.exe'} · ${size || '5.20 MB'} · 免安装`;
+        meta.appendChild(span);
+        appendSafeLink(meta, dl.githubRelease, 'GitHub 备链');
+        if (dl.backupPan) appendSafeLink(meta, dl.backupPan, '网盘备用');
+        appendSafeLink(meta, dl.githubReleasePage, '全部版本');
+      }
+      setHref('dl-alt-btn', dl.githubRelease);
+      setText('dl-alt-btn', 'GitHub 备链');
+    } else {
+      setHref('dl-alt-btn', dl.githubReleasePage);
+    }
+
+    setHref('releases-link', dl.githubReleasePage);
+    setHref('repo-link', dl.repoUrl);
+    setHref('nav-repo', dl.repoUrl);
+    setHref('band-star-link', dl.repoUrl);
+    setHref('nudge-star-link', dl.repoUrl);
+    setHref('footer-repo', dl.repoUrl);
+    setHref('footer-security', dl.securityUrl);
+    setHref('checksum-link', dl.checksumUrl);
+    setHref('home-link', site.homeUrl);
+    setText('home-link', site.homeLabel);
+
+    if (data.sha256) setText('sha256-value', data.sha256);
+    if (data.sha256Note) setText('sha256-note', data.sha256Note);
+
+    const clList = document.getElementById('changelog-list');
+    if (clList && Array.isArray(data.changelog) && data.changelog.length > 0) {
+      clList.textContent = '';
+      data.changelog.forEach((item) => {
+        const li = document.createElement('li');
+        li.textContent = item;
+        clList.appendChild(li);
+      });
+    }
+
+    const icpRow = document.getElementById('icp-row');
+    if (icpRow) {
+      icpRow.textContent = '';
+      let hasItem = false;
+      if (site.icpNumber) {
+        appendSafeLink(icpRow, 'https://beian.miit.gov.cn/', site.icpNumber);
+        hasItem = true;
+      } else if (site.icpStatusText) {
+        const span = document.createElement('span');
+        span.textContent = site.icpStatusText;
+        icpRow.appendChild(span);
+        hasItem = true;
+      }
+      if (site.mpsNumber && site.mpsCode) {
+        if (hasItem) {
+          const sep = document.createElement('span');
+          sep.textContent = '·';
+          icpRow.appendChild(sep);
+        }
+        appendSafeLink(
+          icpRow,
+          `https://beian.mps.gov.cn/#/query/webSearch?code=${encodeURIComponent(site.mpsCode)}`,
+          site.mpsNumber
+        );
+      }
+    }
+  }
+
+  // Non-blocking post-download GitHub Star nudge
+  const starNudge = document.getElementById('star-nudge');
+  const closeNudge = () => { if (starNudge) starNudge.hidden = true; };
+  document.getElementById('star-nudge-close')?.addEventListener('click', closeNudge);
+  document.getElementById('star-nudge-later')?.addEventListener('click', closeNudge);
+  ['primary-download', 'nav-download', 'dl-primary-btn'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('click', () => {
+      if (starNudge) starNudge.hidden = false;
+    });
+  });
+
+  // Optional live GitHub star count (3s timeout; silently omitted if unreachable in China)
+  if (window.location.protocol !== 'file:') {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
+    fetch('https://api.github.com/repos/luo-962464/TidyDrive', ctrl ? { signal: ctrl.signal } : {})
+      .then((res) => (res.ok ? res.json() : null))
+      .then((repo) => {
+        if (repo && typeof repo.stargazers_count === 'number' && repo.stargazers_count > 0) {
+          document.querySelectorAll('[data-star-count]').forEach((el) => {
+            el.textContent = repo.stargazers_count.toLocaleString('en-US');
+            el.hidden = false;
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => { if (timer) clearTimeout(timer); });
+  }
+
+  if (window.location.protocol !== 'file:') {
+    fetch('./latest.json', { cache: 'no-cache' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(applyRelease)
+      .catch(() => {});
+  }
+})();

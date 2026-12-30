@@ -1001,6 +1001,7 @@ impl App {
                 if idx < self.custom_mig_pins.len() {
                     self.custom_mig_pins.remove(idx);
                     let _ = store::save_custom_mig_presets(&self.custom_mig_pins);
+                    if self.mig_loaded { self.spawn_mig(); }
                 }
             }
             HitAction::StartCustomMig => {

@@ -106,8 +106,14 @@ impl App {
             sc.divider(false, px, list_top - 1.0, pw);
             if self.mig_busy { sc.shimmer(px, list_top - 2.0, pw, time); }
 
+            let unmerged_pins: Vec<(usize, &CustomMigPreset)> = self
+                .custom_mig_pins
+                .iter()
+                .enumerate()
+                .filter(|(_, pin)| !self.mig_items.iter().any(|it| it.path.eq_ignore_ascii_case(&pin.path)))
+                .collect();
             let safety_h = if self.mig_safety.is_empty() { 0.0 } else { 24.0 };
-            let pins_h = if self.custom_mig_pins.is_empty() { 0.0 } else { self.custom_mig_pins.len() as f32 * 56.0 + 10.0 };
+            let pins_h = if unmerged_pins.is_empty() { 0.0 } else { unmerged_pins.len() as f32 * 56.0 + 10.0 };
             let row_h = 74.0;
             self.scroll_max = (safety_h + pins_h + self.mig_items.len() as f32 * row_h - sc.list_clip[3]).max(0.0);
 
@@ -120,33 +126,46 @@ impl App {
                 }
                 yc += 24.0;
             }
-            for (pi, pin) in self.custom_mig_pins.iter().enumerate() {
+            for (di, (pi, pin)) in unmerged_pins.iter().enumerate() {
                 let ry = sc.snap(yc);
                 if ry + 56.0 >= list_top - 4.0 && ry <= list_bot + 4.0 {
-                    if pi > 0 { sc.divider(true, px, ry, pw); }
-                    sc.pill(true, px, ry + 11.0, 56.0, 20.0, i18n::tr(l, "已置顶", "Pinned"), sc.t.blue_u, rgba(0, 122, 255, 0.14), [0.0; 4]);
+                    if di > 0 { sc.divider(true, px, ry, pw); }
+                    sc.pill(true, px, ry + 11.0, 56.0, 20.0, i18n::tr(l, "待测算", "Pinned"), sc.t.blue_u, rgba(0, 122, 255, 0.14), [0.0; 4]);
                     sc.text(true, pin.name.clone(), px + 66.0, ry + 9.0, pw - 330.0, 13.0, true, sc.t.fg1, false);
                     sc.text(true, pin.path.clone(), px, ry + 33.0, pw - 260.0, 11.0, false, sc.t.fg3, false);
                     let bx_end = c2[0] + c2[2] - 28.0;
-                    sc.btn(true, [bx_end - 56.0, ry + 14.0, 56.0, 28.0], i18n::tr(l, "移除", "Del"), 3, false, HitAction::RemoveMigPin(pi));
+                    sc.btn(true, [bx_end - 56.0, ry + 14.0, 56.0, 28.0], i18n::tr(l, "移除", "Del"), 3, false, HitAction::RemoveMigPin(*pi));
                     sc.btn(true, [bx_end - 134.0, ry + 14.0, 72.0, 28.0], i18n::tr(l, "填入搬家", "Use Dir"), 1, false, HitAction::SelectAppForMig { name: pin.name.clone(), path: pin.path.clone() });
                 }
                 yc += 56.0;
             }
-            if !self.custom_mig_pins.is_empty() { yc += 10.0; }
+            if !unmerged_pins.is_empty() { yc += 10.0; }
 
             for (i, c) in self.mig_items.iter().enumerate() {
                 let ry = sc.snap(yc + i as f32 * row_h);
                 if ry + row_h < list_top - 4.0 || ry > list_bot + 4.0 { continue; }
-                if i > 0 || !self.custom_mig_pins.is_empty() { sc.divider(true, px, ry, pw); }
+                if i > 0 || !unmerged_pins.is_empty() { sc.divider(true, px, ry, pw); }
                 let already_junc = migrator::is_reparse_point(Path::new(&c.path));
                 let safe = native_cleanup::is_safe_for_migration(Path::new(&c.path))
                     && !native_cleanup::hits_user_exclusions(Path::new(&c.path), &self.exclusions);
-                let dst = format!("{}\\TidyDrive\\{}", self.mig_target, c.suggested_rel);
+                let is_pinned = c.suggested_rel == "Pinned";
+                let dst = if is_pinned {
+                    let leaf = Path::new(&c.path).file_name().and_then(|s| s.to_str()).unwrap_or("Pinned");
+                    format!("{}\\TidyDrive\\Pinned\\{leaf}", self.mig_target)
+                } else {
+                    format!("{}\\TidyDrive\\{}", self.mig_target, c.suggested_rel)
+                };
                 let baks = migrator::find_backup_dirs_for(&c.path);
 
                 let tw = (pw - 320.0).max(160.0);
-                sc.text(true, fit_single_line(&c.name, tw, 13.5, false), px, ry + 10.0, tw, 13.5, true, sc.t.fg1, false);
+                let name_x = if is_pinned {
+                    sc.pill(true, px, ry + 10.0, 48.0, 18.0, i18n::tr(l, "置顶", "Pin"), sc.t.blue_u, rgba(0, 122, 255, 0.14), [0.0; 4]);
+                    px + 54.0
+                } else {
+                    px
+                };
+                let name_w = (tw - (name_x - px)).max(120.0);
+                sc.text(true, fit_single_line(&c.name, name_w, 13.5, false), name_x, ry + 10.0, name_w, 13.5, true, sc.t.fg1, false);
                 sc.text(true, fit_single_line(&c.path, tw, 11.0, false), px, ry + 31.0, tw, 11.0, false, sc.t.fg3, false);
                 sc.text(true, fit_single_line(&format!("{}{dst} · {}", i18n::tr(l, "目标：", "Target: "), c.safety_note), (pw - 290.0).max(180.0), 11.0, false), px, ry + 50.0, (pw - 290.0).max(180.0), 11.0, false, sc.t.fg2, false);
                 let bx_end = c2[0] + c2[2] - 28.0;

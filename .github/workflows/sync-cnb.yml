@@ -1,0 +1,38 @@
+name: Mirror to CNB (cnb.cool)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v2.*" ]
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    env:
+      CNB_REPO_URL: ${{ vars.CNB_REPO_URL }}
+      CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+    steps:
+      - name: Check CNB configuration
+        id: check
+        run: |
+          if [ -z "$CNB_REPO_URL" ] || [ -z "$CNB_TOKEN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping CNB mirror: set repo variable CNB_REPO_URL and secret CNB_TOKEN to enable."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout full history & tags
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push branch and tags to CNB
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          CLEAN_URL="${CNB_REPO_URL#https://}"
+          git remote add cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}" || git remote set-url cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}"
+          git push cnb HEAD:refs/heads/main --force
+          git push cnb --tags --force

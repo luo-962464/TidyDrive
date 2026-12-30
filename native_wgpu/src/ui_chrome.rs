@@ -278,10 +278,20 @@ impl App {
                 let all_lines: Vec<&str> = self.report_preview_md.lines().collect();
                 let max_off = all_lines.len().saturating_sub(15);
                 let off = self.report_scroll.min(max_off);
-                let snippet: String = all_lines.iter().skip(off).take(15).copied().collect::<Vec<_>>().join("\n");
-                sc.ov_t.push(TextItem { text: snippet, x: box_r[0] + 14.0, y: box_r[1] + 10.0, max_w: box_r[2] - 28.0, size: 10.8, line_h: 15.0, bold: false, color: sc.t.fg1, align_right: false });
+                for (li, line) in all_lines.iter().skip(off).take(15).enumerate() {
+                    let lr = [box_r[0] + 6.0, box_r[1] + 8.0 + li as f32 * 15.6, box_r[2] - 12.0, 15.6];
+                    if in_rect(self.mx, self.my, lr) && !line.trim().is_empty() {
+                        sc.ov_i.push(GlassInstance { rect: lr, radii: [4.0; 4], fill: rgba(0, 122, 255, if self.dark_mode { 0.22 } else { 0.12 }), border: [0.0; 4], glass: [0.0; 4], meta: [0.0; 4] });
+                    }
+                    sc.ov_t.push(TextItem { text: fit_single_line(line, box_r[2] - 28.0, 10.8, false), x: box_r[0] + 14.0, y: lr[1] + 1.0, max_w: box_r[2] - 28.0, size: 10.8, line_h: 14.5, bold: false, color: sc.t.fg1, align_right: false });
+                    if !line.trim().is_empty() {
+                        sc.hits.push(HitBox { rect: lr, action: HitAction::CopyText((*line).to_string()) });
+                    }
+                }
                 if all_lines.len() > 15 {
-                    sc.ov_t.push(TextItem { text: format!("{} {}-{} / {}", i18n::tr(&self.lang, "行", "Lines"), off + 1, (off + 15).min(all_lines.len()), all_lines.len()), x: box_r[0] + box_r[2] - 124.0, y: box_r[1] + box_r[3] - 22.0, max_w: 112.0, size: 10.2, line_h: 14.0, bold: false, color: sc.t.fg3, align_right: true });
+                    sc.ov_t.push(TextItem { text: format!("{} {}-{} / {} · {}", i18n::tr(&self.lang, "行", "Lines"), off + 1, (off + 15).min(all_lines.len()), all_lines.len(), i18n::tr(&self.lang, "点行可复制", "click line to copy")), x: box_r[0] + box_r[2] - 236.0, y: box_r[1] + box_r[3] - 20.0, max_w: 224.0, size: 10.0, line_h: 14.0, bold: false, color: sc.t.fg3, align_right: true });
+                } else {
+                    sc.ov_t.push(TextItem { text: i18n::tr(&self.lang, "点击任意一行可复制该行", "Click any line to copy").into(), x: box_r[0] + box_r[2] - 180.0, y: box_r[1] + box_r[3] - 20.0, max_w: 168.0, size: 10.0, line_h: 14.0, bold: false, color: sc.t.fg3, align_right: true });
                 }
                 let copy_r = [mr[0] + 24.0, mr[1] + mh2 - 52.0, 118.0, 32.0];
                 sc.ov_i.push(GlassInstance { rect: copy_r, radii: [9.5; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0; 4], meta: [0.0; 4] });

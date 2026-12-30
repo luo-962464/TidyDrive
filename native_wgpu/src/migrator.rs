@@ -792,7 +792,7 @@ pub fn migrate_folder_junction(src_raw: &str, dst_raw: &str) -> Result<Migration
     migrate_folder_junction_inner(Path::new(src_raw), Path::new(dst_raw), false)
 }
 
-fn migrate_folder_junction_inner(
+pub(crate) fn migrate_folder_junction_inner(
     src: &Path,
     dst: &Path,
     allow_same_drive_for_test: bool,

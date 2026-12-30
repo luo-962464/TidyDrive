@@ -634,11 +634,16 @@ impl App {
         self.mig_busy = true;
         self.mig_loaded = true;
         self.reset_scroll(0.0);
+        let pins: Vec<(String, String)> = self
+            .custom_mig_pins
+            .iter()
+            .map(|p| (p.name.clone(), p.path.clone()))
+            .collect();
         let cancel = self.cancel_flag.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             if cancel.load(Ordering::Relaxed) { return; }
-            let (items, elapsed_ms) = engine::scan_migration_candidates();
+            let (items, elapsed_ms) = engine::scan_migration_candidates_with_pins(&pins);
             if !cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(BgMsg::Migration { items, elapsed_ms });
             }
@@ -1658,7 +1663,8 @@ impl App {
             self.custom_mig_pins.push(CustomMigPreset { id, name, path, hint: "用户置顶关注目录".into() });
             let _ = store::save_custom_mig_presets(&self.custom_mig_pins);
             self.mig_pin_name.clear();
-            self.toast(i18n::tr(&self.lang, "已置顶固定到无损搬家列表", "Pinned to migration list"), false);
+            if self.mig_loaded { self.spawn_mig(); }
+            self.toast(i18n::tr(&self.lang, "已置顶并合并到推荐列表测算大小", "Pinned & merged into list"), false);
         }
     }
 

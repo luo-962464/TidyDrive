@@ -1604,10 +1604,10 @@ pub fn scan_caches_json(include_old_installers: bool) -> String {
     let mut l2_bytes = 0u64;
     let mut l2_count = 0usize;
 
-    let resolved: Vec<(&CacheSpec, PathBuf)> = CACHE_SPECS
-        .iter()
+    let resolved: Vec<(DynamicCacheSpec, PathBuf)> = effective_cache_specs()
+        .into_iter()
         .filter_map(|spec| {
-            let p = resolve_cache_spec_path(spec)?;
+            let p = resolve_dynamic_cache_spec_path(&spec)?;
             if p.exists() { Some((spec, p)) } else { None }
         })
         .collect();
@@ -1619,7 +1619,7 @@ pub fn scan_caches_json(include_old_installers: bool) -> String {
             .map(|(spec, p)| {
                 scope.spawn(move || {
                     let m = win_native::measure_dir_fast(p, 15_000);
-                    (*spec, p.clone(), m)
+                    (spec.clone(), p.clone(), m)
                 })
             })
             .collect();
@@ -1688,7 +1688,7 @@ pub fn scan_caches_json(include_old_installers: bool) -> String {
         } else {
             "C:".to_string()
         };
-        let cleanable = !matches!(spec.action, "inspect_only" | "migrate_candidate");
+        let cleanable = !matches!(spec.action.as_str(), "inspect_only" | "migrate_candidate");
         if cleanable {
             reclaimable += m.total_bytes;
             if spec.risk == "L1" {
@@ -1701,18 +1701,18 @@ pub fn scan_caches_json(include_old_installers: bool) -> String {
         }
         items_json.push(format!(
             "{{\"rule_id\":\"{id}\",\"module\":\"system_app_cache\",\"category\":\"{cat}\",\"name\":\"{n}\",\"path\":\"{p}\",\"drive\":\"{d}\",\"risk\":\"{r}\",\"action\":\"{act}\",\"size_bytes\":{sz},\"size_mb\":{mb},\"file_count\":{fc},\"truncated\":false,\"cleanable\":{cl},\"reason\":\"{rsn}\"}}",
-            id = spec.id,
-            cat = spec.category,
-            n = json_esc(spec.name),
+            id = json_esc(&spec.id),
+            cat = json_esc(&spec.category),
+            n = json_esc(&spec.name),
             p = json_esc(&pstr),
             d = drv,
-            r = spec.risk,
-            act = spec.action,
+            r = json_esc(&spec.risk),
+            act = json_esc(&spec.action),
             sz = m.total_bytes,
             mb = ((m.total_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
             fc = m.file_count,
             cl = cleanable,
-            rsn = json_esc(spec.reason),
+            rsn = json_esc(&spec.reason),
         ));
     }
 
@@ -1749,9 +1749,216 @@ pub fn build_redacted_report_json() -> String {
     )
 }
 
+#[derive(Debug, Clone)]
+pub struct DynamicCacheSpec {
+    pub id: String,
+    pub category: String,
+    pub name: String,
+    pub env_base: String,
+    pub rel: String,
+    pub risk: String,
+    pub action: String,
+    pub reason: String,
+    pub enabled: bool,
+}
+
+impl DynamicCacheSpec {
+    pub fn from_static(s: &CacheSpec) -> Self {
+        Self {
+            id: s.id.to_string(),
+            category: s.category.to_string(),
+            name: s.name.to_string(),
+            env_base: s.env_base.to_string(),
+            rel: s.rel.to_string(),
+            risk: s.risk.to_string(),
+            action: s.action.to_string(),
+            reason: s.reason.to_string(),
+            enabled: true,
+        }
+    }
+}
+
+pub fn resolve_dynamic_cache_spec_path(spec: &DynamicCacheSpec) -> Option<PathBuf> {
+    if spec.env_base == "NONE" {
+        Some(PathBuf::from(&spec.rel))
+    } else {
+        std::env::var(&spec.env_base).ok().map(|b| PathBuf::from(b).join(&spec.rel))
+    }
+}
+
+fn mini_json_str(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let bytes = obj.as_bytes();
+    let mut i = pos + needle.len();
+    while i < bytes.len() && (bytes[i] == b':' || bytes[i].is_ascii_whitespace()) { i += 1; }
+    if i >= bytes.len() || bytes[i] != b'"' { return None; }
+    i += 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let nxt = bytes[i + 1];
+            match nxt {
+                b'\\' => out.push('\\'),
+                b'"' => out.push('"'),
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                _ => out.push(nxt as char),
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'"' { break; }
+        let ch = obj[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+fn mini_json_bool(obj: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let bytes = obj.as_bytes();
+    let mut i = pos + needle.len();
+    while i < bytes.len() && (bytes[i] == b':' || bytes[i].is_ascii_whitespace()) { i += 1; }
+    if obj[i..].starts_with("true") { Some(true) }
+    else if obj[i..].starts_with("false") { Some(false) }
+    else { None }
+}
+
+/// Parses optional external `rules_windows.json` cache rule overrides/additions.
+/// Security invariant: rejects `..` traversal, unknown `env_base`, and clamps new/overridden
+/// cleanable risk to `"L2"` so external files can never silently auto-check or weaken `"L3"` guards.
+pub fn parse_rules_windows_json(text: &str) -> Result<Vec<DynamicCacheSpec>, String> {
+    let arr_start = text.find('[').ok_or("rules_windows.json 缺少规则数组 '['")?;
+    let tail = &text[arr_start..];
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    while let Some(rel_s) = tail[cur..].find('{') {
+        let s = cur + rel_s;
+        let Some(rel_e) = tail[s..].find('}') else { break; };
+        let obj = &tail[s..=s + rel_e];
+        cur = s + rel_e + 1;
+        let Some(id) = mini_json_str(obj, "id").map(|x| x.trim().to_string()).filter(|x| !x.is_empty()) else {
+            continue;
+        };
+        let enabled = mini_json_bool(obj, "enabled").unwrap_or(true);
+        let env_base = mini_json_str(obj, "env_base").unwrap_or_else(|| "LOCALAPPDATA".into()).trim().to_uppercase();
+        if !matches!(env_base.as_str(), "LOCALAPPDATA" | "APPDATA" | "USERPROFILE" | "PROGRAMDATA" | "TEMP" | "NONE") {
+            continue;
+        }
+        let rel = mini_json_str(obj, "rel").unwrap_or_default().trim().to_string();
+        if enabled && (rel.is_empty() || rel.contains("..")) {
+            continue;
+        }
+        if enabled && env_base != "NONE" && (rel.contains(':') || rel.starts_with('\\') || rel.starts_with('/')) {
+            continue;
+        }
+        if enabled && env_base == "NONE" && !is_safe_to_recycle(Path::new(&rel)) {
+            continue;
+        }
+        let raw_action = mini_json_str(obj, "action").unwrap_or_else(|| "inspect_only".into());
+        let action = if matches!(raw_action.as_str(), "clean_children" | "clean_file" | "inspect_only" | "migrate_candidate") {
+            raw_action
+        } else {
+            "inspect_only".to_string()
+        };
+        let category = mini_json_str(obj, "category").unwrap_or_else(|| "app".into());
+        let name = mini_json_str(obj, "name").unwrap_or_else(|| id.clone());
+        let reason = mini_json_str(obj, "reason").unwrap_or_else(|| "来自 rules_windows.json 外部规则（默认保守 L2）".into());
+        let risk = match mini_json_str(obj, "risk").as_deref() {
+            Some("L3") => "L3".to_string(),
+            _ => "L2".to_string(),
+        };
+        out.push(DynamicCacheSpec { id, category, name, env_base, rel, risk, action, reason, enabled });
+    }
+    Ok(out)
+}
+
+pub fn rules_windows_file_path() -> Option<PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local).join("TidyDrive").join("rules_windows.json");
+        if p.is_file() { return Some(p); }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("rules_windows.json");
+            if p.is_file() { return Some(p); }
+        }
+    }
+    None
+}
+
+pub fn load_rules_windows_overrides() -> Vec<DynamicCacheSpec> {
+    rules_windows_file_path()
+        .and_then(|fp| std::fs::read_to_string(fp).ok())
+        .and_then(|txt| parse_rules_windows_json(&txt).ok())
+        .unwrap_or_default()
+}
+
+pub fn effective_cache_specs_with(overrides: &[DynamicCacheSpec]) -> Vec<DynamicCacheSpec> {
+    let mut specs: Vec<DynamicCacheSpec> = CACHE_SPECS.iter().map(DynamicCacheSpec::from_static).collect();
+    for ov in overrides {
+        if let Some(existing) = specs.iter_mut().find(|s| s.id == ov.id) {
+            // Immutable safety invariant: built-in L3 protection rules can never be disabled or weakened.
+            if existing.risk == "L3" {
+                continue;
+            }
+            if !ov.enabled {
+                existing.enabled = false;
+            } else {
+                existing.category = ov.category.clone();
+                existing.name = ov.name.clone();
+                existing.env_base = ov.env_base.clone();
+                existing.rel = ov.rel.clone();
+                existing.action = ov.action.clone();
+                existing.reason = ov.reason.clone();
+                existing.risk = ov.risk.clone(); // clamped to L2/L3 by parser
+                existing.enabled = true;
+            }
+        } else if ov.enabled {
+            specs.push(ov.clone());
+        }
+    }
+    specs.into_iter().filter(|s| s.enabled).collect()
+}
+
+pub fn effective_cache_specs() -> Vec<DynamicCacheSpec> {
+    let ovs = load_rules_windows_overrides();
+    effective_cache_specs_with(&ovs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_windows_overrides_merge_clamp_and_protect_l3() {
+        let l3_id = CACHE_SPECS.iter().find(|s| s.risk == "L3").map(|s| s.id).unwrap_or("");
+        let sample = format!(
+            r#"[
+              {{ "id": "win_user_temp", "enabled": false, "env_base": "LOCALAPPDATA", "rel": "Temp" }},
+              {{ "id": "{l3_id}", "enabled": false, "env_base": "LOCALAPPDATA", "rel": "Foo" }},
+              {{ "id": "custom_demo_cache", "name": "Demo App Cache", "env_base": "LOCALAPPDATA", "rel": "DemoApp\\Cache", "risk": "L1", "action": "clean_children", "enabled": true }},
+              {{ "id": "bad_escape", "env_base": "LOCALAPPDATA", "rel": "..\\Windows\\System32", "enabled": true }},
+              {{ "id": "bad_sys32", "env_base": "NONE", "rel": "C:\\Windows\\System32", "enabled": true }}
+            ]"#
+        );
+        let parsed = parse_rules_windows_json(&sample).expect("parse ok");
+        assert!(!parsed.iter().any(|s| s.id == "bad_escape"));
+        assert!(!parsed.iter().any(|s| s.id == "bad_sys32"));
+        let demo = parsed.iter().find(|s| s.id == "custom_demo_cache").expect("demo added");
+        assert_eq!(demo.risk, "L2", "external rules must clamp L1 -> L2");
+
+        let merged = effective_cache_specs_with(&parsed);
+        assert!(!merged.iter().any(|s| s.id == "win_user_temp"));
+        if !l3_id.is_empty() {
+            assert!(merged.iter().any(|s| s.id == l3_id), "L3 rule must stay protected");
+        }
+        assert!(merged.iter().any(|s| s.id == "custom_demo_cache"));
+    }
 
     #[test]
     fn guardrails_block_system_and_user_roots() {
