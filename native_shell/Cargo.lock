@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "tidydrive-native"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "tao",
  "windows-sys 0.59.0",

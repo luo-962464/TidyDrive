@@ -37,7 +37,24 @@ jobs:
           CLEAN_URL="${CNB_REPO_URL#https://}"
           git remote add cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}" || git remote set-url cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}"
           if [ "${{ github.event_name }}" = "release" ] && [ -n "$RELEASE_TAG" ]; then
-            # Trigger CNB release pipeline only after GitHub Release assets already exist
+            # Wait for release-native.yml assets before triggering CNB tag_push (prevents 404 race)
+            ASSET_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/TidyDrive-Glass-win64.exe"
+            HASH_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/SHA256SUMS-native.txt"
+            if [[ "$RELEASE_TAG" == v2.* ]]; then
+              READY=0
+              for i in $(seq 1 45); do
+                if curl -fsIL "$ASSET_URL" >/dev/null 2>&1 && curl -fsIL "$HASH_URL" >/dev/null 2>&1; then
+                  READY=1
+                  echo "Native release assets ready on attempt ${i}."
+                  break
+                fi
+                sleep 15
+              done
+              if [ "$READY" -ne 1 ]; then
+                echo "Timed out waiting for native release assets."
+                exit 1
+              fi
+            fi
             git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force
             git push cnb "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force
           else
