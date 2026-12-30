@@ -48,7 +48,13 @@ jobs:
           $jsonPath = "..\site\latest.json"
           if (Test-Path $jsonPath) {
             $meta = Get-Content -Raw -Encoding utf8 $jsonPath | ConvertFrom-Json
-            if ($ver) { $meta.version = $ver }
+            if ($ver) {
+              $meta.version = $ver
+              if ($meta.downloads) {
+                $meta.downloads.cnMirror = "https://cnb.cool/luo-962464/TidyDrive/-/releases/download/$rawTag/TidyDrive-Glass-win64.exe"
+                $meta.downloads.checksumUrl = "https://cnb.cool/luo-962464/TidyDrive/-/releases/download/$rawTag/SHA256SUMS-native.txt"
+              }
+            }
             $meta.releasedAt = $dateStr
             $meta.fileSizeBytes = $sizeBytes
             $meta.fileSizeLabel = $sizeMB
