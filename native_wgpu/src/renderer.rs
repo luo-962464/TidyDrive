@@ -271,9 +271,16 @@ impl GlassRenderer {
             .create_surface(window)
             .map_err(|e| format!("无法创建图形渲染窗口表面（请检查显卡驱动或远程桌面环境）：{e}"))?;
         // Strictly enumerate DX12 first so hybrid laptops never wake the dGPU Vulkan ICD!
-        let mut all_adapters = instance.enumerate_adapters(wgpu::Backends::DX12);
+        // Optional diagnostic override: TIDYDRIVE_GPU_BACKEND=vulkan|dx12
+        let force_backend = std::env::var("TIDYDRIVE_GPU_BACKEND").unwrap_or_default().to_lowercase();
+        let mut all_adapters = if force_backend == "vulkan" {
+            instance.enumerate_adapters(wgpu::Backends::VULKAN)
+        } else {
+            instance.enumerate_adapters(wgpu::Backends::DX12)
+        };
         if !all_adapters.iter().any(|a| a.is_surface_supported(&surface)) {
-            all_adapters.extend(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+            let fallback = if force_backend == "vulkan" { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN };
+            all_adapters.extend(instance.enumerate_adapters(fallback));
         }
         let adapter = all_adapters
             .iter()

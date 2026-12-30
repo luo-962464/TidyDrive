@@ -2,6 +2,29 @@
 
 use super::*;
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+/// Prevents Windows auto-sleep while long migration or cleanup threads are active.
+/// Automatically restores normal power policy on drop (even if returning early).
+struct SleepGuard;
+impl SleepGuard {
+    fn acquire() -> Self {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); }
+        Self
+    }
+}
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS); }
+    }
+}
+
 impl App {
     pub(crate) fn spawn_overview_refresh(&self) {
         let tx = self.tx.clone();
@@ -515,6 +538,7 @@ impl App {
             let ledger_entries = extras::load_ledger(30);
             let mig_history = migrator::load_mig_history(30);
             let cached_apps = store::load_apps_cache().unwrap_or_default();
+            let interrupted_migs = migrator::scan_interrupted_migrations().len();
             let _ = tx.send(BgMsg::StartupHydrate {
                 arena,
                 index_summary,
@@ -527,6 +551,7 @@ impl App {
                 ledger_entries,
                 mig_history,
                 cached_apps,
+                interrupted_migs,
             });
         });
     }
@@ -656,6 +681,7 @@ impl App {
         let dry = self.app_cfg.dry_run;
         let tx = self.tx.clone();
         thread::spawn(move || {
+            let _sleep_guard = SleepGuard::acquire();
             let mut gated = Vec::new();
             let mut blocked = Vec::new();
             for it in items {
@@ -707,14 +733,20 @@ impl App {
         if self.block_if_readonly() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || { let _ = tx.send(BgMsg::MigrationDone(migrator::migrate_folder_junction(&src, &dst))); });
+        thread::spawn(move || {
+            let _sleep_guard = SleepGuard::acquire();
+            let _ = tx.send(BgMsg::MigrationDone(migrator::migrate_folder_junction(&src, &dst)));
+        });
     }
 
     pub(crate) fn spawn_restore(&mut self, src: String) {
         if self.block_if_readonly() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || { let _ = tx.send(BgMsg::RestoreDone(migrator::restore_junction_migration(&src))); });
+        thread::spawn(move || {
+            let _sleep_guard = SleepGuard::acquire();
+            let _ = tx.send(BgMsg::RestoreDone(migrator::restore_junction_migration(&src)));
+        });
     }
 
     pub(crate) fn spawn_unmount_junction(&mut self, path: String) {
@@ -1238,8 +1270,19 @@ impl App {
                     ledger_entries,
                     mig_history,
                     cached_apps,
+                    interrupted_migs,
                 } => {
                     self.hydrate_busy = false;
+                    if interrupted_migs > 0 {
+                        self.toast(
+                            if self.lang == "en" {
+                                format!("Detected {interrupted_migs} interrupted migration(s) with intact backup — check Migration › History")
+                            } else {
+                                format!("检测到 {interrupted_migs} 个上次中断的搬家事务（备份完整），请到「无损搬家 › 记录/备份」查看恢复")
+                            },
+                            true,
+                        );
+                    }
                     if let Some(a) = arena {
                         self.arena = Some(a);
                         self.file_index.clear();

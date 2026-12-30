@@ -1350,6 +1350,45 @@ pub fn scan_software_migration_catalog(apps: &[crate::engine::AppFootprint], exc
     cards
 }
 
+#[derive(Debug, Clone)]
+pub struct InterruptedMigration {
+    pub src: String,
+    pub recovery_path: String,
+    pub kind: &'static str, // "backup" | "restoring"
+}
+
+/// Scans migration history (read-only) for two-step power-loss interruptions where `src`
+/// temporarily vanished after rename/unlink while a complete `.bak`/`.restoring_*` still exists.
+pub fn scan_interrupted_migrations() -> Vec<InterruptedMigration> {
+    let mut out = Vec::new();
+    let hist = load_mig_history(80);
+    for h in hist {
+        let src_p = Path::new(&h.src);
+        if src_p.exists() || is_reparse_point(src_p) {
+            continue;
+        }
+        if !h.backup.is_empty() && Path::new(&h.backup).is_dir() {
+            out.push(InterruptedMigration { src: h.src, recovery_path: h.backup, kind: "backup" });
+            continue;
+        }
+        if let Some(bak) = find_backup_dirs_for(&h.src).into_iter().next() {
+            out.push(InterruptedMigration { src: h.src, recovery_path: bak.to_string_lossy().into_owned(), kind: "backup" });
+            continue;
+        }
+        if let Some(parent) = src_p.parent() {
+            let stem = src_p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+            if let Ok(rd) = fs::read_dir(parent) {
+                if let Some(rs) = rd.flatten().map(|e| e.path()).find(|p| {
+                    p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|nm| nm.to_lowercase().starts_with(&format!("{stem}.restoring_")))
+                }) {
+                    out.push(InterruptedMigration { src: h.src, recovery_path: rs.to_string_lossy().into_owned(), kind: "restoring" });
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1444,6 +1483,14 @@ mod tests {
         let has_conflict_copy = fs::read_dir(&dst).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".conflict_from_c_"));
         assert!(has_conflict_copy, "conflict_from_c backup copy must exist");
         let _ = fs::remove_dir(&src);
+
+        // Verify scan_interrupted_migrations detects missing src with intact .__td_bak_ directory
+        let interrupted = scan_interrupted_migrations();
+        let src_s = src.to_string_lossy().to_string();
+        assert!(
+            interrupted.iter().any(|im| im.src.eq_ignore_ascii_case(&src_s)),
+            "must detect interrupted migration when src is missing and backup survives"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

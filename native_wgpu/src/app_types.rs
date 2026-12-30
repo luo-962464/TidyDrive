@@ -80,6 +80,7 @@ pub(crate) enum BgMsg {
         ledger_entries: Vec<extras::LedgerEntry>,
         mig_history: Vec<migrator::MigHistoryEntry>,
         cached_apps: Vec<AppFootprint>,
+        interrupted_migs: usize,
     },
 }
 

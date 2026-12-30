@@ -88,12 +88,77 @@ fn save_all_to(fp: &Path, items: &[QuarantineItem]) -> Result<(), String> {
 
 pub fn load_active_quarantine() -> Vec<QuarantineItem> {
     let Some(fp) = index_file_path() else { return Vec::new(); };
-    let mut items: Vec<QuarantineItem> = load_all_from(&fp)
+    let mut all = load_all_from(&fp);
+    if recover_orphan_slots_into(&mut all) {
+        let _ = save_all_to(&fp, &all);
+    }
+    let mut items: Vec<QuarantineItem> = all
         .into_iter()
-        .filter(|it| it.status == "quarantined" && Path::new(&it.quar_path).exists())
+        .filter(|it| (it.status == "quarantined" || it.status == "purging") && Path::new(&it.quar_path).exists())
         .collect();
     items.sort_by(|a, b| b.created_ts.cmp(&a.created_ts));
     items
+}
+
+fn parse_meta_txt(meta_p: &Path, payload_p: &Path) -> Option<QuarantineItem> {
+    let txt = fs::read_to_string(meta_p).ok()?;
+    let mut id = String::new();
+    let mut orig = String::new();
+    let mut bytes = 0u64;
+    let mut created = 0u64;
+    let mut expires = 0u64;
+    let mut reason = String::new();
+    for line in txt.lines() {
+        if let Some(v) = line.strip_prefix("id=") { id = v.trim().to_string(); }
+        else if let Some(v) = line.strip_prefix("orig=") { orig = v.trim().to_string(); }
+        else if let Some(v) = line.strip_prefix("bytes=") { bytes = v.trim().parse().unwrap_or(0); }
+        else if let Some(v) = line.strip_prefix("created=") { created = v.trim().parse().unwrap_or(0); }
+        else if let Some(v) = line.strip_prefix("expires=") { expires = v.trim().parse().unwrap_or(0); }
+        else if let Some(v) = line.strip_prefix("reason=") { reason = v.trim().to_string(); }
+    }
+    if id.is_empty() || orig.is_empty() { return None; }
+    Some(QuarantineItem {
+        id,
+        orig_path: orig,
+        quar_path: payload_p.to_string_lossy().into_owned(),
+        bytes,
+        created_ts: created,
+        expires_ts: expires,
+        reason: if reason.is_empty() { "断电/中断后自动找回的隔离项".into() } else { reason },
+        status: "quarantined".into(),
+    })
+}
+
+/// Scans `<Drive>:\.TidyDrive_Quarantine\q_*` for payloads missing from the TSV index
+/// (e.g. if power failed between `rename(src, payload)` and saving `native_quarantine.tsv`).
+pub(crate) fn recover_orphan_slots_in_drive(drive_root: &Path, all: &mut Vec<QuarantineItem>) -> bool {
+    let vdir = drive_root.join(VAULT_DIR_NAME);
+    let Ok(rd) = fs::read_dir(&vdir) else { return false; };
+    let mut changed = false;
+    for ent in rd.flatten() {
+        let slot = ent.path();
+        if !slot.is_dir() || native_cleanup::is_reparse_point_path(&slot) { continue; }
+        let payload = slot.join("payload");
+        let meta = slot.join("meta.txt");
+        if !payload.exists() || !meta.is_file() { continue; }
+        if let Some(item) = parse_meta_txt(&meta, &payload) {
+            if !all.iter().any(|x| x.id == item.id) {
+                all.push(item);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn recover_orphan_slots_into(all: &mut Vec<QuarantineItem>) -> bool {
+    let mut changed = false;
+    for drv in win_native::list_fixed_drives() {
+        if recover_orphan_slots_in_drive(Path::new(&format!("{drv}\\")), all) {
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn remaining_days(it: &QuarantineItem) -> i64 {
@@ -188,7 +253,13 @@ pub fn restore_quarantine_item(id: &str) -> Result<String, String> {
     let fp = index_file_path().ok_or("未找到 LOCALAPPDATA")?;
     let mut all = load_all_from(&fp);
     let pos = all.iter().position(|it| it.id == id && it.status == "quarantined")
-        .ok_or("未找到对应的隔离记录")?;
+        .ok_or_else(|| {
+            if all.iter().any(|it| it.id == id && it.status == "purging") {
+                "该隔离项上次清空时被中断（可能已半删），已禁止恢复；请点「彻底删除」清理残骸".to_string()
+            } else {
+                "未找到对应的隔离记录".to_string()
+            }
+        })?;
     let qp = PathBuf::from(&all[pos].quar_path);
     let op = PathBuf::from(&all[pos].orig_path);
     if !qp.exists() || !is_strictly_inside_vault(&qp) {
@@ -222,10 +293,12 @@ pub fn restore_quarantine_item(id: &str) -> Result<String, String> {
 }
 
 /// Permanently deletes ONE quarantined payload after strict vault-boundary verification.
+/// Uses a two-phase WAL status (`"purging"`) before physical deletion so interrupted purges
+/// are never mistakenly restored as half-deleted wreckage.
 pub fn purge_quarantine_item(id: &str) -> Result<u64, String> {
     let fp = index_file_path().ok_or("未找到 LOCALAPPDATA")?;
     let mut all = load_all_from(&fp);
-    let pos = all.iter().position(|it| it.id == id && it.status == "quarantined")
+    let pos = all.iter().position(|it| it.id == id && (it.status == "quarantined" || it.status == "purging"))
         .ok_or("未找到对应的隔离记录")?;
     let qp = PathBuf::from(&all[pos].quar_path);
     if !is_strictly_inside_vault(&qp) {
@@ -233,6 +306,10 @@ pub fn purge_quarantine_item(id: &str) -> Result<u64, String> {
     }
     let bytes = all[pos].bytes;
     let orig = all[pos].orig_path.clone();
+    // Phase 1 (WAL): mark as "purging" on disk BEFORE any irreversible delete.
+    all[pos].status = "purging".into();
+    let _ = save_all_to(&fp, &all);
+
     if qp.is_dir() {
         fs::remove_dir_all(&qp).map_err(|e| format!("彻底删除失败: {e}"))?;
     } else if qp.is_file() {
@@ -241,6 +318,7 @@ pub fn purge_quarantine_item(id: &str) -> Result<u64, String> {
     if let Some(slot_dir) = qp.parent() {
         let _ = fs::remove_dir_all(slot_dir);
     }
+    // Phase 2 (commit): finalize as "purged".
     all[pos].status = "purged".into();
     let _ = save_all_to(&fp, &all);
     extras::append_ledger("隔离仓清空", &orig, bytes, "到期/确认彻底释放物理空间");
@@ -303,5 +381,31 @@ mod tests {
         if let Some(fp) = index_file_path() {
             let _ = fs::remove_file(fp);
         }
+    }
+
+    #[test]
+    fn wal_purging_blocks_restore_and_orphan_meta_recovers() {
+        let fp = index_file_path().expect("idx");
+        let base = std::env::temp_dir().join(format!("tidydrive_quar_wal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let slot = base.join(VAULT_DIR_NAME).join("q_orphan_test");
+        let payload = slot.join("payload");
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("x.bin"), vec![1u8; 64]).unwrap();
+        fs::write(slot.join("meta.txt"), "id=q_orphan_test\norig=D:\\Fake\\Orphan\nbytes=64\ncreated=1\nexpires=9999999999\nreason=crash test\n").unwrap();
+
+        let mut all = Vec::new();
+        assert!(recover_orphan_slots_in_drive(&base, &mut all));
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "q_orphan_test");
+        assert!(!recover_orphan_slots_in_drive(&base, &mut all), "idempotent recovery");
+
+        all[0].status = "purging".into();
+        save_all_to(&fp, &all).unwrap();
+        let err = restore_quarantine_item("q_orphan_test").expect_err("purging must block restore");
+        assert!(err.contains("禁止恢复"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_file(fp);
     }
 }
