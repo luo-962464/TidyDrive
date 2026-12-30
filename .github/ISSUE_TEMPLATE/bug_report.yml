@@ -1,0 +1,59 @@
+name: Bug Report / 问题反馈
+description: Report a bug, crash, or false positive in TidyDrive / 反馈闪退、报错或误报问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先在软件 **「系统设置 → 导出脱敏诊断日志」** 导出一份日志（会自动隐去用户名和私人路径），**切勿上传个人隐私文件或聊天记录**。
+        Thanks for reporting! Use **Settings → Export Diag Log** for a redacted log. Please do not upload personal paths or private files.
+
+  - type: input
+    id: version
+    attributes:
+      label: TidyDrive Version / 软件版本
+      placeholder: e.g. v2.3.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Issue Type / 问题类型
+      options:
+        - Crash / App won't open (闪退 / 打不开)
+        - False positive / Guard issue (误报 / 不该出现)
+        - Cleanup or Move failed (清理或搬家失败)
+        - UI / Translation glitch (界面错位 / 翻译问题)
+        - Other (其他)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened & steps to reproduce / 发生了什么 & 复现步骤
+      placeholder: |
+        1. 打开「智能瘦身」
+        2. 点击「...」
+        3. 出现报错 / 闪退
+    validations:
+      required: true
+
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment & Redacted Diagnostic Log / 环境信息与脱敏日志（点「反馈问题」会自动复制环境信息）
+      placeholder: "粘贴 TidyDrive Env / tidydrive_diag_*.txt / tidydrive_glass_panic.log 内容（确认无隐私）"
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshots / 截图（可直接拖拽图片到此处）
+      placeholder: Drag and drop screenshots here if helpful.
+    validations:
+      required: false

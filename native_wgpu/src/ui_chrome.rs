@@ -245,7 +245,8 @@ impl App {
             let is_bento = matches!(m.kind, ModalKind::BentoStudio);
             let is_ai_quick = matches!(m.kind, ModalKind::AiQuick);
             let is_rb = matches!(m.kind, ModalKind::EmptyRecycleBin(_));
-            let is_report = matches!(m.kind, ModalKind::ReportPreview);
+            let is_report = matches!(m.kind, ModalKind::ReportPreview | ModalKind::PanicNotice);
+            let is_panic = matches!(m.kind, ModalKind::PanicNotice);
             let is_orphan = matches!(m.kind, ModalKind::OrphanRelink(_));
             let is_repair = matches!(m.kind, ModalKind::RepairJunction { .. });
             let is_rp = matches!(m.kind, ModalKind::RulepackSync);
@@ -295,9 +296,15 @@ impl App {
                 }
                 let copy_r = [mr[0] + 24.0, mr[1] + mh2 - 52.0, 118.0, 32.0];
                 sc.ov_i.push(GlassInstance { rect: copy_r, radii: [9.5; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0; 4], meta: [0.0; 4] });
-                let clbl = i18n::tr(&self.lang, "复制全文", "Copy Markdown");
+                let clbl = if is_panic { i18n::tr(&self.lang, "复制报错", "Copy Error") } else { i18n::tr(&self.lang, "复制全文", "Copy Markdown") };
                 sc.ov_t.push(TextItem { text: clbl.into(), x: copy_r[0] + 14.0, y: copy_r[1] + 7.5, max_w: 96.0, size: 11.8, line_h: 17.0, bold: false, color: sc.t.fg1, align_right: false });
                 sc.hits.push(HitBox { rect: copy_r, action: HitAction::CopyText(self.report_preview_md.clone()) });
+                if is_panic {
+                    let fb_r = [mr[0] + 150.0, mr[1] + mh2 - 52.0, 108.0, 32.0];
+                    sc.ov_i.push(GlassInstance { rect: fb_r, radii: [9.5; 4], fill: sc.t.blue_f, border: rgba(255, 255, 255, 0.25), glass: [0.0; 4], meta: [0.0; 4] });
+                    sc.ov_t.push(TextItem { text: i18n::tr(&self.lang, "反馈问题", "Report Bug").into(), x: fb_r[0] + 24.0, y: fb_r[1] + 7.5, max_w: 88.0, size: 11.8, line_h: 17.0, bold: true, color: sc.t.white_u, align_right: false });
+                    sc.hits.push(HitBox { rect: fb_r, action: HitAction::ReportBug });
+                }
             } else if is_rp {
                 let u_r = [mr[0] + 24.0, mr[1] + 126.0, mw2 - 48.0, 32.0];
                 let u_foc = self.input.focused == Some(FocusField::RulepackUrl);

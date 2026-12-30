@@ -148,6 +148,87 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Optional Feishu / Tencent Survey feedback URL for everyday Chinese users (no GitHub account needed).
+/// When empty, `active_feedback_url()` falls back to the bilingual GitHub Bug Report template.
+pub const FEEDBACK_FORM_URL: &str = "";
+pub const GITHUB_BUG_REPORT_URL: &str =
+    "https://github.com/luo-962464/TidyDrive/issues/new?template=bug_report.yml";
+
+pub fn active_feedback_url() -> &'static str {
+    let custom = FEEDBACK_FORM_URL.trim();
+    if custom.starts_with("https://") || custom.starts_with("http://") {
+        custom
+    } else {
+        GITHUB_BUG_REPORT_URL
+    }
+}
+
+/// Concise, privacy-safe environment snippet copied to clipboard when clicking "Report Bug".
+/// Never uploads anything automatically — user chooses what to paste into the form/issue.
+pub fn format_bug_env_summary(
+    version: &str,
+    adapter_name: &str,
+    startup_ms: f64,
+    self_mem_mb: f64,
+    is_elevated: bool,
+) -> String {
+    format!(
+        "TidyDrive v{version}\nGPU: {adapter_name}\nStartup: {startup_ms:.0} ms | RAM: {self_mem_mb:.1} MB | Admin: {is_elevated}\nArch: {} | OS: windows",
+        std::env::consts::ARCH
+    )
+}
+
+fn panic_log_path() -> PathBuf {
+    std::env::temp_dir().join("tidydrive_glass_panic.log")
+}
+
+pub fn read_previous_panic_redacted_at(fp: &std::path::Path) -> Option<String> {
+    let txt = fs::read_to_string(fp).ok()?;
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(ai_client::redact_prompt_for_ai(trimmed, false))
+}
+
+pub fn read_previous_panic_redacted() -> Option<String> {
+    read_previous_panic_redacted_at(&panic_log_path())
+}
+
+pub fn archive_previous_panic_log() {
+    let fp = panic_log_path();
+    if fp.is_file() {
+        let old = fp.with_extension("log.old");
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(&fp, &old);
+    }
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut core::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+/// Safely opens an `http(s)` feedback URL in the user's default browser via `ShellExecuteW`.
+pub fn open_feedback_browser() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let url = active_feedback_url();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false;
+    }
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +240,18 @@ mod tests {
         assert!(!is_newer_version("2.2.0", "v2.2.0"));
         assert!(!is_newer_version("2.2.0", "v2.1.9"));
         assert_eq!(extract_json_str("{\"tag_name\":\"v2.3.0\"}", "tag_name"), Some("v2.3.0".into()));
+    }
+
+    #[test]
+    fn bug_env_summary_and_panic_redaction_work() {
+        let s = format_bug_env_summary("2.3.1", "RTX 4060 (Dx12)", 1200.4, 168.2, false);
+        assert!(s.contains("TidyDrive v2.3.1"));
+        assert!(s.contains("RTX 4060 (Dx12)"));
+        assert_eq!(active_feedback_url(), GITHUB_BUG_REPORT_URL);
+        let tmp = std::env::temp_dir().join(format!("tidydrive_panic_unit_{}.log", std::process::id()));
+        fs::write(&tmp, r"PANIC: C:\Users\Alice\Desktop\demo.txt failed").unwrap();
+        let red = read_previous_panic_redacted_at(&tmp).expect("must read");
+        assert!(!red.contains("Alice"), "must redact username: {red}");
+        let _ = fs::remove_file(&tmp);
     }
 }

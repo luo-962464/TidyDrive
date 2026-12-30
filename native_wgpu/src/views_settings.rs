@@ -160,10 +160,11 @@ impl App {
             }
             let r2 = y + 40.0;
             sc.btn(true, [px, r2, 134.0, 27.0], i18n::tr(l, "导出脱敏诊断日志", "Export Diag Log"), 0, false, HitAction::ExportDiagLog);
-            sc.btn(true, [px + 142.0, r2, 118.0, 27.0], i18n::tr(l, "导出账本 CSV", "Export CSV"), 0, false, HitAction::ExportLedgerCsv);
-            sc.btn(true, [px + 268.0, r2, 112.0, 27.0], if self.update_checking { "..." } else { i18n::tr(l, "检查新版本", "Check Updates") }, 0, false, HitAction::CheckUpdates);
+            sc.btn(true, [px + 142.0, r2, 114.0, 27.0], i18n::tr(l, "导出账本 CSV", "Export CSV"), 0, false, HitAction::ExportLedgerCsv);
+            sc.btn(true, [px + 264.0, r2, 108.0, 27.0], if self.update_checking { "..." } else { i18n::tr(l, "检查新版本", "Check Updates") }, 0, false, HitAction::CheckUpdates);
+            sc.btn(true, [px + 380.0, r2, 92.0, 27.0], i18n::tr(l, "反馈问题", "Report Bug"), 1, false, HitAction::ReportBug);
             if let Some(ref msg) = self.update_status {
-                sc.text(true, fit_single_line(msg, (pw - 392.0).max(120.0), 11.2, false), px + 390.0, r2 + 6.0, (pw - 392.0).max(120.0), 11.2, false, sc.t.blue_u, false);
+                sc.text(true, fit_single_line(msg, (pw - 484.0).max(100.0), 11.2, false), px + 482.0, r2 + 6.0, (pw - 484.0).max(100.0), 11.2, false, sc.t.blue_u, false);
             }
         }
         y += 76.0;

@@ -886,6 +886,7 @@ impl App {
                         ModalKind::BentoStudio => self.handle_action(HitAction::ExportBentoCard, event_loop),
                         ModalKind::AiQuick => self.handle_action(HitAction::JumpAiFullPage, event_loop),
                         ModalKind::ReportPreview => self.handle_action(HitAction::SaveExportReport, event_loop),
+                        ModalKind::PanicNotice => { tools::archive_previous_panic_log(); }
                         ModalKind::ActionConfirm(inner) => self.handle_action(*inner, event_loop),
                         ModalKind::SafetyNotice => {
                             self.app_cfg.disclaimer_accepted = true;
@@ -1183,6 +1184,24 @@ impl App {
                     }
                     Err(e) => self.toast(i18n::friendly_error(&self.lang, &e), true),
                 }
+            }
+            HitAction::ReportBug => {
+                let adapter = self.renderer.as_ref().map(|r| r.adapter_name().to_string()).unwrap_or_else(|| "GPU".into());
+                let summary = tools::format_bug_env_summary(env!("CARGO_PKG_VERSION"), &adapter, self.startup_ms, self.self_mem_mb, self.is_elevated);
+                let _ = data::write_clipboard_text(&summary);
+                let opened = tools::open_feedback_browser();
+                self.toast(
+                    if opened {
+                        i18n::tr(&self.lang, "已复制脱敏环境信息并打开反馈页（可粘贴附上诊断日志）", "Copied redacted env info & opened feedback page")
+                    } else {
+                        i18n::tr(&self.lang, "已复制脱敏环境信息，可手动打开反馈页粘贴", "Copied redacted env info to clipboard")
+                    },
+                    !opened,
+                );
+            }
+            HitAction::AckPanicLog => {
+                tools::archive_previous_panic_log();
+                self.modal = None;
             }
             HitAction::CheckUpdates => {
                 if !self.update_checking {

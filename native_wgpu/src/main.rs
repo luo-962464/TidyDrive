@@ -1029,6 +1029,19 @@ impl App {
                 is_danger: false,
                 kind: ModalKind::SafetyNotice,
             });
+        } else if app.smoke_shot.is_none() {
+            if let Some(panic_txt) = tools::read_previous_panic_redacted() {
+                app.report_preview_md = panic_txt;
+                app.report_scroll = 0;
+                app.modal = Some(PendingModal {
+                    title: i18n::tr(&app.lang, "上次运行意外退出（未自动上传）", "Previous Run Crashed (Local Only)").into(),
+                    line1: i18n::tr(&app.lang, "检测到本地崩溃记录（已自动隐去用户名）。你可以复制报错发给作者排查，或点「不再提醒」归档。", "Found a local redacted crash log. Copy & share it to help fix the bug, or dismiss to archive.").into(),
+                    line2: String::new(),
+                    confirm_label: i18n::tr(&app.lang, "不再提醒", "Dismiss").into(),
+                    is_danger: false,
+                    kind: ModalKind::PanicNotice,
+                });
+            }
         }
         if nav == 0 && ov_sub == OvSub::Apps && !app.apps_loaded { app.spawn_apps(); }
         if nav == 0 && ov_sub == OvSub::Snapshots { app.spawn_suspects(); }
