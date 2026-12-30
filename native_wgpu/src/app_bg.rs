@@ -678,17 +678,21 @@ impl App {
     pub(crate) fn spawn_cleanup(&mut self, items: Vec<native_cleanup::CleanupItem>, tag: &'static str) {
         if self.block_if_readonly() { return; }
         let excl = self.exclusions.clone();
+        let app_roots = self.installed_app_roots.clone();
         let dry = self.app_cfg.dry_run;
         let tx = self.tx.clone();
+        let check_app_guard = !matches!(tag, "caches" | "orphans" | "mig_bak");
         thread::spawn(move || {
             let _sleep_guard = SleepGuard::acquire();
             let mut gated = Vec::new();
             let mut blocked = Vec::new();
             for it in items {
-                if native_cleanup::is_safe_cache_entry(Path::new(&it.path), &it.action, &excl) {
-                    gated.push(it);
-                } else {
+                if !native_cleanup::is_safe_cache_entry(Path::new(&it.path), &it.action, &excl) {
                     blocked.push((it.path, "命中保护名单或用户白名单，已拦截".into()));
+                } else if check_app_guard && !engine::classify_file_safety(&it.path, &app_roots).allow_recycle {
+                    blocked.push((it.path, "命中游戏/已安装软件保护，已硬阻断回收".into()));
+                } else {
+                    gated.push(it);
                 }
             }
             let mut out = native_cleanup::execute_cleanup_items_with_exclusions(&gated, &excl, dry);

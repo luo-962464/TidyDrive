@@ -1351,6 +1351,7 @@ pub fn scan_software_migration_catalog(apps: &[crate::engine::AppFootprint], exc
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct InterruptedMigration {
     pub src: String,
     pub recovery_path: String,

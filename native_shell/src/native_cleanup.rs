@@ -30,11 +30,98 @@ struct ShFileOpStructW {
     lpsz_progress_title: *const u16,
 }
 
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const ComGuid,
+        p_unk_outer: *mut core::ffi::c_void,
+        dw_cls_context: u32,
+        riid: *const ComGuid,
+        ppv: *mut *mut core::ffi::c_void,
+    ) -> i32;
+}
+
 #[link(name = "shell32")]
 extern "system" {
     fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
     fn SHEmptyRecycleBinW(hwnd: *mut core::ffi::c_void, psz_root_path: *const u16, dw_flags: u32) -> i32;
+    fn SHCreateItemFromParsingName(
+        psz_path: *const u16,
+        pbc: *mut core::ffi::c_void,
+        riid: *const ComGuid,
+        ppv: *mut *mut core::ffi::c_void,
+    ) -> i32;
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ComGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// {3ad05575-8857-4850-9277-11b85bdb8e09}
+const CLSID_FILE_OPERATION: ComGuid = ComGuid {
+    data1: 0x3ad05575,
+    data2: 0x8857,
+    data3: 0x4850,
+    data4: [0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09],
+};
+// {947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8}
+const IID_IFILE_OPERATION: ComGuid = ComGuid {
+    data1: 0x947aab5f,
+    data2: 0x0a5c,
+    data3: 0x4c13,
+    data4: [0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8],
+};
+// {43826d1e-e718-42ee-bc55-a1e261c37bfe}
+const IID_ISHELL_ITEM: ComGuid = ComGuid {
+    data1: 0x43826d1e,
+    data2: 0xe718,
+    data3: 0x42ee,
+    data4: [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe],
+};
+
+#[repr(C)]
+struct IFileOperationVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    advise: usize,
+    unadvise: usize,
+    set_operation_flags: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> i32,
+    _slots_6_to_17: [usize; 12],
+    delete_item: unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut core::ffi::c_void) -> i32,
+    delete_items: usize,
+    new_item: usize,
+    perform_operations: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+    get_any_operations_aborted: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> i32,
+}
+
+#[repr(C)]
+struct IShellItemVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+}
+
+#[repr(C)]
+struct ComInterface {
+    vtbl: *const IFileOperationVtbl,
+}
+
+#[repr(C)]
+struct ShellItemInterface {
+    vtbl: *const IShellItemVtbl,
+}
+
+const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
+const FOFX_EARLYFAILURE: u32 = 0x0010_0000;
+const FOFX_ADDUNDORECORD: u32 = 0x2000_0000;
 
 #[repr(C)]
 struct ByHandleFileInfo {
@@ -1153,6 +1240,127 @@ fn check_recycle_policy_capacity(raw: &str, est_bytes: u64) -> Result<(), String
     Ok(())
 }
 
+/// Execution-layer hard guard blocking Recycle deletion of game libraries, Unity/Unreal asset packs,
+/// WindowsApps, and per-user Program dirs (kept separate from `is_safe_to_recycle` so lossless migration
+/// of Steam/app folders remains allowed).
+pub fn is_game_or_program_asset_blocked(path: &Path) -> bool {
+    let low = normalize_win_path_strict(path);
+    const TOKENS: &[&str] = &[
+        "\\steamlibrary\\",
+        "\\steamapps\\common\\",
+        "\\epic games\\",
+        "\\wegameapps\\",
+        "\\wegame\\",
+        "\\riot games\\",
+        "\\battle.net\\",
+        "\\ubisoft game launcher\\",
+        "\\gog galaxy\\games\\",
+        "\\origin games\\",
+        "\\ea games\\",
+        "\\xboxgames\\",
+        "_data\\streamingassets\\",
+        "_data\\resources",
+        "\\windowsapps\\",
+        "\\appdata\\local\\programs\\",
+    ];
+    TOKENS.iter().any(|t| low.contains(t))
+}
+
+/// Checks if COM `IFileOperation` can be instantiated on this thread (zero filesystem mutation).
+#[cfg(test)]
+fn probe_ifileoperation_available() -> bool {
+    unsafe {
+        let hr_co = CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4);
+        let need_uninit = hr_co == 0 || hr_co == 1;
+        let mut p_op: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(&CLSID_FILE_OPERATION, std::ptr::null_mut(), 23, &IID_IFILE_OPERATION, &mut p_op);
+        let ok = hr >= 0 && !p_op.is_null();
+        if ok {
+            let vtbl = (*(p_op as *const ComInterface)).vtbl;
+            ((*vtbl).release)(p_op);
+        }
+        if need_uninit { CoUninitialize(); }
+        ok
+    }
+}
+
+/// Modern Windows 8+ COM Recycle Bin deletion via `IFileOperation` + `FOFX_RECYCLEONDELETE`
+/// (strict Recycle semantics, better long-path & error handling than legacy `SHFileOperationW`).
+/// Returns `None` if COM `IFileOperation` is unavailable so caller can safely fall back.
+fn try_recycle_via_ifileoperation(clean_raw: &str) -> Option<Result<(), String>> {
+    unsafe {
+        let hr_co = CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4); // STA | DISABLE_OLE1DDE
+        let need_uninit = hr_co == 0 || hr_co == 1;
+        struct CoGuard(bool);
+        impl Drop for CoGuard {
+            fn drop(&mut self) {
+                if self.0 { unsafe { CoUninitialize(); } }
+            }
+        }
+        let _co = CoGuard(need_uninit);
+
+        let mut p_op: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr_inst = CoCreateInstance(&CLSID_FILE_OPERATION, std::ptr::null_mut(), 23, &IID_IFILE_OPERATION, &mut p_op);
+        if hr_inst < 0 || p_op.is_null() {
+            return None; // COM unavailable -> fallback to SHFileOperationW
+        }
+        struct OpGuard(*mut core::ffi::c_void);
+        impl Drop for OpGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let vtbl = (*(self.0 as *const ComInterface)).vtbl;
+                        ((*vtbl).release)(self.0);
+                    }
+                }
+            }
+        }
+        let op = OpGuard(p_op);
+        let vtbl = (*(op.0 as *const ComInterface)).vtbl;
+
+        let flags: u32 = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u32
+            | FOFX_RECYCLEONDELETE
+            | FOFX_ADDUNDORECORD
+            | FOFX_EARLYFAILURE;
+        let hr_fl = ((*vtbl).set_operation_flags)(op.0, flags);
+        if hr_fl < 0 {
+            return Some(Err(format!("设置回收站操作标志失败 (hr=0x{hr_fl:08x})")));
+        }
+
+        let wide: Vec<u16> = OsStr::new(clean_raw).encode_wide().chain(std::iter::once(0)).collect();
+        let mut p_item: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr_it = SHCreateItemFromParsingName(wide.as_ptr(), std::ptr::null_mut(), &IID_ISHELL_ITEM, &mut p_item);
+        if hr_it < 0 || p_item.is_null() {
+            return Some(Err(format!("无法定位待回收项目 (hr=0x{hr_it:08x})")));
+        }
+        struct ItemGuard(*mut core::ffi::c_void);
+        impl Drop for ItemGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let ivtbl = (*(self.0 as *const ShellItemInterface)).vtbl;
+                        ((*ivtbl).release)(self.0);
+                    }
+                }
+            }
+        }
+        let item = ItemGuard(p_item);
+
+        let hr_del = ((*vtbl).delete_item)(op.0, item.0, std::ptr::null_mut());
+        if hr_del < 0 {
+            return Some(Err(format!("加入回收队列失败 (hr=0x{hr_del:08x})")));
+        }
+        let hr_perf = ((*vtbl).perform_operations)(op.0);
+        let mut aborted: i32 = 0;
+        let _ = ((*vtbl).get_any_operations_aborted)(op.0, &mut aborted);
+        if hr_perf >= 0 && aborted == 0 {
+            Some(Ok(()))
+        } else {
+            Some(Err(format!("文件被占用、无权限或已中止 (hr=0x{hr_perf:08x}, aborted={aborted})")))
+        }
+    }
+}
+
 fn recycle_one_path(raw: &str) -> Result<u64, String> {
     let clean_raw = prepare_recycle_path(raw);
     let p = PathBuf::from(&clean_raw);
@@ -1165,11 +1373,18 @@ fn recycle_one_path(raw: &str) -> Result<u64, String> {
     if is_cloud_placeholder(&p) {
         return Err("OneDrive/云盘未下载占位文件，已跳过防误删".to_string());
     }
+    if is_game_or_program_asset_blocked(&p) {
+        return Err("命中游戏库/已安装软件保护，已硬阻断回收".to_string());
+    }
     if !is_safe_to_recycle(&p) {
         return Err("命中安全保护名单，已硬阻断".to_string());
     }
     let est_bytes = measure_target_bytes(&p);
     check_recycle_policy_capacity(&clean_raw, est_bytes)?;
+    if let Some(res) = try_recycle_via_ifileoperation(&clean_raw) {
+        return res.map(|()| est_bytes);
+    }
+    // Legacy fallback only when COM IFileOperation cannot be instantiated.
     let mut wide: Vec<u16> = OsStr::new(&clean_raw).encode_wide().collect();
     wide.push(0);
     wide.push(0); // double-null terminated
@@ -1451,8 +1666,8 @@ pub fn execute_cleanup_items_with_exclusions(items: &[CleanupItem], exclusions: 
             item.action.as_str(),
             "clean_old_installers" | "clean_old_installers_7" | "clean_glob"
         );
-        if !is_constrained_child && !is_safe_to_recycle(&p) {
-            skipped.push((item.path.clone(), "命中安全保护名单，已硬阻断".to_string()));
+        if !is_constrained_child && (!is_safe_to_recycle(&p) || is_game_or_program_asset_blocked(&p)) {
+            skipped.push((item.path.clone(), "命中安全/游戏/软件保护名单，已硬阻断".to_string()));
             continue;
         }
 
@@ -1933,6 +2148,16 @@ pub fn effective_cache_specs() -> Vec<DynamicCacheSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_and_program_paths_blocked_and_ifileoperation_ready() {
+        assert!(is_game_or_program_asset_blocked(Path::new(r"F:\SteamLibrary\steamapps\common\Game\pack.pak")));
+        assert!(is_game_or_program_asset_blocked(Path::new(r"F:\Naraka\NarakaBladepoint_Data\StreamingAssets\a.bin")));
+        assert!(is_game_or_program_asset_blocked(Path::new(r"C:\Users\Demo\AppData\Local\Programs\VSCode\code.exe")));
+        assert!(!is_game_or_program_asset_blocked(Path::new(r"C:\Users\Demo\AppData\Local\Temp\x.tmp")));
+        assert!(!is_game_or_program_asset_blocked(Path::new(r"D:\Videos\clip.mp4")));
+        assert!(probe_ifileoperation_available(), "COM IFileOperation must instantiate cleanly on Windows");
+    }
 
     #[test]
     fn rules_windows_overrides_merge_clamp_and_protect_l3() {
