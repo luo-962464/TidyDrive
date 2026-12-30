@@ -59,7 +59,7 @@ jobs:
             $meta.fileSizeBytes = $sizeBytes
             $meta.fileSizeLabel = $sizeMB
             $meta.sha256 = $hash
-            $meta.sha256Note = "已由 GitHub Actions CI 自动回填（与同版本 SHA256SUMS-native.txt 一致）"
+            $meta.sha256Note = "每次发版自动生成，与发布页校验文件一致"
             $meta | ConvertTo-Json -Depth 10 | Out-File -Encoding utf8 ..\dist-native\latest.json
           }
 

@@ -430,7 +430,7 @@
       setText('tbl-size', bytes ? `${size}（${bytes} 字节）` : size);
     }
     if (data.fileName) setText('tbl-file', data.fileName);
-    if (data.systemReq) setText('tbl-sys', `${data.systemReq}，零运行库依赖`);
+    if (data.systemReq) setText('tbl-sys', `${data.systemReq.replace(/\(x64\)/i, '(64 位)')}，双击即用`);
     if (data.fileName && size && data.systemReq) {
       setText('meta-line', `${data.fileName} · ${size} · ${data.systemReq} · 免安装`);
     }
@@ -444,7 +444,7 @@
     if (useCn) {
       setText('primary-download-label', dl.cnMirrorLabel || '国内高速下载 Windows 版');
       setText('dl-primary-label', dl.cnMirrorLabel || '国内高速下载');
-      setText('dl-source-desc', '主按钮直连国内 CNB 镜像；若异常可改用下方 GitHub 备用直链。');
+      setText('dl-source-desc', '默认走国内高速下载；如果打不开，可以换用旁边的 GitHub 备用链接。');
       setText('meta-line', `${data.fileName || 'TidyDrive-Glass-win64.exe'} · ${size || '5.41 MB'} · 免安装`);
       const metaLinks = document.getElementById('hero-meta-links');
       if (metaLinks) {

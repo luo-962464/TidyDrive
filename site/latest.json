@@ -8,7 +8,7 @@
   "fileSizeLabel": "5.41 MB",
   "systemReq": "Windows 10 / 11 (x64)",
   "sha256": "B8EBB170C96BEAF8A2FBFFF8DAEBD73A0656F32BF51285D9EE6D54480333E60B",
-  "sha256Note": "已由 GitHub Actions CI 自动回填（与同版本 SHA256SUMS-native.txt 一致）",
+  "sha256Note": "每次发版自动生成，与发布页校验文件一致",
   "downloads": {
     "cnMirror": "https://cnb.cool/luo-962464/TidyDrive/-/releases/download/v2.3.1/TidyDrive-Glass-win64.exe",
     "cnMirrorLabel": "国内高速下载（CNB 镜像）",
@@ -21,10 +21,10 @@
     "demoVideo": "./assets/demo-v2.3.mp4"
   },
   "changelog": [
-    "纯 Rust + wgpu 原生 GPU 液态玻璃界面（约 5.41 MB 单文件，零运行库依赖）",
+    "原生液态玻璃界面（约 5.41 MB 单文件，双击即用）",
     "新增「7 天暂存箱」：不确定的大缓存可先观察 7 天，随时放回原位",
     "首页一键体检清理，所有常规清理默认先送入 Windows 回收站",
-    "同盘重复文件支持硬链接合并，大文件夹搬家内置 5 项安全检查与一键搬回"
+    "重复文件支持无损合并，大文件夹搬家内置 5 项安全检查与一键搬回"
   ],
   "site": {
     "homeUrl": "https://aililuo.xyz",

@@ -153,7 +153,7 @@
               </div>
             </div>
             <figcaption class="stage-caption">
-              <span>实机截图 · 原生 GPU 液态玻璃界面（浅色 / 深色双主题）</span>
+              <span>实机截图 · 浅色 / 深色双主题</span>
               <div class="stage-controls">
                 <button type="button" class="video-link-btn" data-open-video="0">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
@@ -173,7 +173,7 @@
             </div>
             <div class="spec-item">
               <strong>纯 Rust</strong>
-              <span>零运行库依赖</span>
+              <span>原生轻量免环境</span>
             </div>
             <div class="spec-item">
               <strong data-count-to="100" data-count-decimals="0" data-count-suffix="%">100%</strong>
@@ -220,9 +220,9 @@
             <div class="feature-copy">
               <div class="feature-eyebrow">安全边界清楚</div>
               <h3>重要目录硬保护，陌生项先点识别</h3>
-              <p><code>Windows</code>、<code>Program Files</code>、<code>.git</code>、<code>.ssh</code> 等核心位置直接标成灰色「受保护」，后端硬阻断删除。拿不准的陌生文件夹，点一下「识别」先弄清用途。</p>
+              <p><code>Windows</code>、<code>Program Files</code>、<code>.git</code>、<code>.ssh</code> 等核心位置直接标成灰色「受保护」，程序内置保护防止误删。拿不准的陌生文件夹，点一下「识别」先弄清用途。</p>
               <ul class="feature-points">
-                <li>默认完全离线特征识别，零文件上传</li>
+                <li>默认本地离线识别，不上传任何文件</li>
                 <li>按需接入 DeepSeek / 通义千问 / Gemini / Kimi / 智谱 / Ollama</li>
               </ul>
             </div>
@@ -235,10 +235,10 @@
             <div class="feature-copy">
               <div class="feature-eyebrow">轻量原生体验</div>
               <h3>多盘余量常驻侧栏，浅色深色随心切</h3>
-              <p>不需要安装 Python、Node.js 或 WebView2，直接调用 Windows DirectX 12 渲染。左侧常驻全部盘符余量，查盘、瘦身、整理、搬家一步到位。</p>
+              <p>不用额外装任何运行环境，双击就能打开。左侧常驻全部盘符余量，查盘、瘦身、整理、搬家一步到位。</p>
               <ul class="feature-points">
-                <li>纯单文件绿色运行，不写流氓自启、不常驻后台</li>
-                <li>退出后零残留进程，平时用完随手关掉即可</li>
+                <li>单文件绿色运行，不添加开机自启、不常驻后台</li>
+                <li>关掉就彻底退出，不占电脑内存</li>
               </ul>
             </div>
             <div class="feature-media sidebar-stage">
@@ -258,12 +258,12 @@
           <div class="mini-item bento-tile spotlight">
             <span class="num">02</span>
             <h3>重复文件合并</h3>
-            <p>逐字节核对完全一致后再归组，标出绿色「建议保留」；同盘支持硬链接合并，只占一份磁盘。</p>
+            <p>逐字节核对完全一致后再归组，标出绿色「建议保留」；同一块盘还能无损合并，只占一份空间。</p>
           </div>
           <div class="mini-item bento-tile spotlight">
             <span class="num">03</span>
             <h3>5 项安检无损搬家</h3>
-            <p>把占 C 盘的大文件夹挪去 D/E 盘，搬前校验字节数一致，原软件照常打开，随时可搬回。</p>
+            <p>把占 C 盘的大文件夹挪去 D/E 盘，搬前核对文件完整，搬完原软件照常打开，随时可搬回。</p>
           </div>
         </div>
       </div>
@@ -274,7 +274,7 @@
       <div class="container">
         <div class="section-header">
           <h2>没下载也能先试一把手感</h2>
-          <p>纯前端示意动画，不读取你的电脑文件，体验一下清理和「先存 7 天」的流程。</p>
+          <p>这里只是交互演示，不会读取你的电脑文件——点一下先体验清理和「先存 7 天」。</p>
         </div>
 
         <div class="sim-card spotlight" id="sim-card">
@@ -335,7 +335,7 @@
       <div class="container">
         <div class="section-header">
           <h2>42 秒看懂全部功能</h2>
-          <p>按需点击播放（仅 3.2 MB，不拖慢首屏加载），也可直接跳到想看的章节。</p>
+          <p>点开就能看，也可以直接跳到你关心的功能片段。</p>
         </div>
 
         <div class="video-showcase">
@@ -345,7 +345,7 @@
               <span class="play-circle">
                 <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" class="play-icon-offset"><path d="M8 5v14l11-7z"/></svg>
               </span>
-              <span class="play-label">播放 42 秒中文演示（含音效）· 3.2 MB</span>
+              <span class="play-label">播放 42 秒演示视频（含音效）</span>
             </span>
           </button>
 
@@ -365,14 +365,14 @@
       <div class="container">
         <div class="section-header">
           <h2>下载与安全说明</h2>
-          <p>下载前核对文件指纹，首次打开遇到蓝色提示按右图两步即可。</p>
+          <p>单文件双击即用；首次打开若弹出蓝色提示，按下方说明两步即可。</p>
         </div>
 
         <div class="dl-grid">
           <!-- Download panel -->
           <article class="panel spotlight">
             <h3>Windows 绿色免安装版</h3>
-            <p class="panel-desc" id="dl-source-desc">主按钮直连国内 CNB 镜像；若异常可改用下方 GitHub 备用直链。</p>
+            <p class="panel-desc" id="dl-source-desc">默认走国内高速下载；如果打不开，可以换用旁边的 GitHub 备用链接。</p>
 
             <table class="file-table">
               <tbody>
@@ -390,7 +390,7 @@
                 </tr>
                 <tr>
                   <th>适用系统</th>
-                  <td id="tbl-sys">Windows 10 / 11 (x64)，零运行库依赖</td>
+                  <td id="tbl-sys">Windows 10 / 11 (64 位)，双击即用</td>
                 </tr>
               </tbody>
             </table>
@@ -409,17 +409,17 @@
               <button type="button" class="copy-btn" data-copy-target="sha256-value" data-copy-msg="SHA-256 校验码已复制">复制 SHA-256</button>
             </div>
             <p class="muted-note">
-              <span id="sha256-note">已由 GitHub Actions CI 自动回填（与同版本 SHA256SUMS-native.txt 一致）</span> ·
+              <span id="sha256-note">每次发版自动生成，与发布页校验文件一致</span> ·
               <a id="checksum-link" href="https://cnb.cool/luo-962464/TidyDrive/-/releases/download/v2.3.1/SHA256SUMS-native.txt" target="_blank" rel="noopener">查看 Release 校验文件</a>
             </p>
 
             <div class="changelog">
               <h4>本版更新要点</h4>
               <ul id="changelog-list">
-                <li>纯 Rust + wgpu 原生 GPU 液态玻璃界面（约 5.41 MB 单文件，零运行库依赖）</li>
+                <li>原生液态玻璃界面（约 5.41 MB 单文件，双击即用）</li>
                 <li>新增「7 天暂存箱」：不确定的大缓存可先观察 7 天，随时放回原位</li>
                 <li>首页一键体检清理，所有常规清理默认先送入 Windows 回收站</li>
-                <li>同盘重复文件支持硬链接合并，大文件夹搬家内置 5 项安全检查与一键搬回</li>
+                <li>重复文件支持无损合并，大文件夹搬家内置 5 项安全检查与一键搬回</li>
               </ul>
             </div>
           </article>
@@ -440,17 +440,17 @@
               </div>
             </div>
 
-            <p class="muted-note">验证方法：在下载目录打开 PowerShell 运行下面命令，核对输出与左侧校验码一致即可放心运行：</p>
+            <p class="muted-note">想自己确认文件没被改动？在下载目录打开 PowerShell 运行下面命令，核对输出与左侧校验码一致即可：</p>
             <div class="ps-cmd-box">
               <code id="ps-hash-cmd">Get-FileHash .\TidyDrive-Glass-win64.exe -Algorithm SHA256</code>
               <button type="button" class="copy-btn" data-copy-target="ps-hash-cmd" data-copy-msg="校验命令已复制">复制命令</button>
             </div>
 
             <ul class="trust-list">
-              <li>常规清理默认一律送入系统回收站，目标盘禁用回收站或超容量会自动拦截</li>
-              <li>系统核心目录、<code>.git</code>、<code>.ssh</code> 与 OneDrive 未下载云端文件均为硬保护</li>
-              <li>在线 AI 问诊默认隐去 Windows 用户名，API Key 仅本机 DPAPI 加密保存</li>
-              <li>无广告、无捆绑、无数据遥测，全部源码 MIT 开源可自行 <code>cargo build --release</code></li>
+              <li>常规清理默认先送入系统回收站，目标盘没开回收站或装不下时会自动拦住</li>
+              <li>系统核心目录、<code>.git</code>、<code>.ssh</code> 与未下载到本地的云盘文件均为硬保护</li>
+              <li>在线 AI 问诊默认隐去你的用户名，密钥仅在本机加密保存</li>
+              <li>无广告、无捆绑、不收集隐私数据，源码 MIT 开源公开，随时可查可审</li>
             </ul>
           </article>
         </div>
@@ -467,19 +467,19 @@
         <div class="faq-wrap">
           <details class="faq-item">
             <summary>会不会误删微信聊天记录、照片或重要文档？</summary>
-            <p>不会。首页一键体检只勾选确认可安全清理的缓存；聊天记录、桌面/文档/照片、系统目录、<code>.git</code>/<code>.ssh</code> 及 OneDrive 占位文件均受保护，常规删除一律先入 Windows 回收站。</p>
+            <p>不会。首页一键体检只勾选确认可安全清理的缓存；聊天记录、桌面/文档/照片、系统目录、<code>.git</code>/<code>.ssh</code> 及未下载到本地的云盘文件均受保护，常规删除一律先入 Windows 回收站。</p>
           </details>
           <details class="faq-item">
             <summary>为什么 360 / 火绒 / Defender 有时会误报拦截？</summary>
-            <p>未购买商业签名证书的开源工具在执行目录联接搬家或扫描索引时，容易触发杀软启发式提示。全部源码公开可审，确认 SHA-256 与 Release 一致后加入信任即可。</p>
+            <p>免费开源软件没有花钱买商业签名证书，又涉及扫描和移动文件夹，部分杀毒软件可能会提醒一下。源码全部公开，核对 SHA-256 与发布页一致后放心放行即可。</p>
           </details>
           <details class="faq-item">
             <summary>搬家后的软件还能打开吗？后悔了怎么办？</summary>
-            <p>搬家使用 NTFS 目录联接保留原路径兼容性，搬前自动做 5 项安全检查并核对字节数一致。请先关闭对应软件再搬家；确认运行正常前可随时一键搬回原位。</p>
+            <p>搬家后会保留原路径跳转，让原来的软件照常打开；搬前自动做 5 项安全检查并核对文件完整。请先关闭对应软件再搬家，确认运行正常前可随时一键搬回原位。</p>
           </details>
           <details class="faq-item">
             <summary>以后怎么更新？国内访问 GitHub 慢怎么办？</summary>
-            <p>直接下载新版本覆盖运行即可（单文件绿色版，无需卸载）。中国内地镜像（CNB Release）接入后，本页主按钮会自动切换为国内高速下载源，GitHub 保留为备用链接。</p>
+            <p>直接下载新版本覆盖运行即可（单文件绿色版，无需卸载）。国内访问直接点页面上的下载按钮即可（已走国内高速镜像），备用下载见 GitHub 全部版本页。</p>
           </details>
         </div>
 
