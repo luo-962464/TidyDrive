@@ -1339,6 +1339,7 @@ impl App {
             }
             HitAction::ScanSimilarPhotos => self.spawn_similar_photos(),
             HitAction::ScanHygiene => self.spawn_hygiene(),
+            HitAction::ToggleMigGuide => { self.mig_guide_open = !self.mig_guide_open; }
             HitAction::PreviewWinappRules => {
                 let mut md = String::new();
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {

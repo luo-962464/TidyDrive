@@ -1542,15 +1542,39 @@ fn measure_users_root_categorized(users_root: &Path) -> CatDirMeasure {
             }
             let cname = cent.file_name().to_string_lossy().to_lowercase();
             if cname == "appdata" {
-                // Split AppData\Local & Roaming so Temp, JianyingPro, LarkShell, browser cache don't starve each other.
+                // Split AppData\Local & Roaming one level deeper per app so one huge cache never starves others.
                 if let Ok(ap_ents) = fs::read_dir(&cpath) {
                     for aent in ap_ents.flatten() {
                         let ap = aent.path();
                         let Ok(ameta) = fs::symlink_metadata(&ap) else { continue; };
                         if crate::native_cleanup::is_reparse_point_path(&ap) || !ameta.is_dir() { continue; }
                         let aname = aent.file_name().to_string_lossy().to_lowercase();
-                        let b = if aname == "local" || aname == "roaming" { 10_000 } else { 2_500 };
-                        sub_targets.push((ap, b));
+                        if aname == "local" || aname == "roaming" {
+                            if let Ok(app_dirs) = fs::read_dir(&ap) {
+                                let mut app_count = 0usize;
+                                for dent in app_dirs.flatten() {
+                                    let dp = dent.path();
+                                    let Ok(dmeta) = fs::symlink_metadata(&dp) else { continue; };
+                                    if crate::native_cleanup::is_reparse_point_path(&dp) { continue; }
+                                    if dmeta.is_file() {
+                                        let sz = dmeta.len();
+                                        let pstr = dp.to_string_lossy().into_owned();
+                                        direct_bytes = direct_bytes.saturating_add(sz);
+                                        direct_files += 1;
+                                        if let Some(ci) = cat_index(classify_file_with_size(&pstr, sz)) {
+                                            direct_cats[ci] = direct_cats[ci].saturating_add(sz);
+                                        }
+                                    } else if dmeta.is_dir() && app_count < 160 {
+                                        app_count += 1;
+                                        sub_targets.push((dp, 3_000));
+                                    }
+                                }
+                            } else {
+                                sub_targets.push((ap, 10_000));
+                            }
+                        } else {
+                            sub_targets.push((ap, 2_500));
+                        }
                     }
                 }
             } else {
@@ -1747,7 +1771,10 @@ fn list_children_categorized_opts(
                             for i in 0..6 {
                                 loc_cats[i] = loc_cats[i].saturating_add(m.cat_sums[i]);
                             }
-                            let (cat, hint) = pick_dominant_category(classify_name(&pstr), infer_short_hint(&pstr), &m);
+                            let (cat, mut hint) = pick_dominant_category(classify_name(&pstr), infer_short_hint(&pstr), &m);
+                            if name.eq_ignore_ascii_case(".tidydrive_quarantine") {
+                                hint = "TidyDrive 7天暂存箱（未删文件暂存此处，可随时恢复）";
+                            }
                             local.push(BreakdownItem {
                                 name: name.clone(),
                                 path: pstr,
@@ -1838,7 +1865,7 @@ pub fn scan_drive_breakdown(drive: &str) -> DriveBreakdown {
         used_pct: 0.0,
     });
     let root = PathBuf::from(format!("{}\\", vol.drive));
-    let (items, sums, elapsed_ms) = list_children_categorized(&root, 14_000, 30, true);
+    let (items, sums, elapsed_ms) = list_children_categorized(&root, 28_000, 30, true);
     let known: u64 = sums.iter().sum();
     let other_used = vol.used_bytes.saturating_sub(known);
     let total_f = vol.total_bytes.max(1) as f64;
@@ -1855,7 +1882,7 @@ pub fn scan_drive_breakdown(drive: &str) -> DriveBreakdown {
         seg("media_video", "视频音频图片", sums[3]),
         seg("docs_office", "文档与下载", sums[4]),
         seg("cache_temp", "缓存与临时", sums[5]),
-        seg("other_used", "其它已用空间", other_used),
+        seg("other_used", "未测完/其它", other_used),
         seg("free", "可用空间", vol.free_bytes),
     ];
 

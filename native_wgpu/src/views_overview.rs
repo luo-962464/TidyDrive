@@ -253,13 +253,48 @@ impl App {
                     }
                     return;
                 }
+                let info_banner_h = if self.bd_cat_filter == Some("other_used") {
+                    if let Some(bd) = &self.breakdown {
+                        let other_b = bd.segments.iter().find(|s| s.id == "other_used").map(|s| s.bytes).unwrap_or(0);
+                        let measured_b = bd.volume.used_bytes.saturating_sub(other_b);
+                        let bh = 46.0_f32;
+                        let br = [px, list_top + 6.0, pw, bh];
+                        sc.list_i.push(GlassInstance {
+                            rect: br,
+                            radii: [11.0; 4],
+                            fill: if sc.t.dark { rgba(255, 159, 10, 0.14) } else { rgba(255, 159, 10, 0.10) },
+                            border: rgba(255, 159, 10, 0.34),
+                            glass: [0.0; 4],
+                            meta: [0.0; 4],
+                        });
+                        let msg = if i18n::is_en(l) {
+                            format!(
+                                "Why isn't {} all here? Fast scan sampled {} on disk; {} sits in deep folders, OS-protected zones, or hibernation/pagefile. Open Disk Health or elevate for a fuller scan.",
+                                engine::fmt_bytes(bd.volume.used_bytes),
+                                engine::fmt_bytes(measured_b),
+                                engine::fmt_bytes(other_b)
+                            )
+                        } else {
+                            format!(
+                                "不是文件丢了：本盘已用 {}，快速抽样先测出 {}，其余 {} 分布在深层目录、系统保护区或休眠/虚拟内存里（未全部列出）。点右侧看系统大户，或切管理员模式扫得更全。",
+                                engine::fmt_bytes(bd.volume.used_bytes),
+                                engine::fmt_bytes(measured_b),
+                                engine::fmt_bytes(other_b)
+                            )
+                        };
+                        sc.text(true, fit_single_line(&msg, (pw - 134.0).max(160.0), 11.2, false), br[0] + 14.0, br[1] + 14.5, (pw - 134.0).max(160.0), 11.2, false, sc.t.fg1, false);
+                        sc.btn(true, [br[0] + br[2] - 114.0, br[1] + 9.0, 102.0, 28.0], i18n::tr(l, "看硬盘状态 ›", "Disk Health ›"), 0, false, HitAction::OvSub(OvSub::Health));
+                        56.0
+                    } else { 0.0 }
+                } else { 0.0 };
+                let row_y0 = list_top + info_banner_h;
                 let row_h = 62.0;
-                self.scroll_max = (filtered.len() as f32 * row_h - sc.list_clip[3]).max(0.0);
+                self.scroll_max = (info_banner_h + filtered.len() as f32 * row_h - sc.list_clip[3]).max(0.0);
                 let max_sz = filtered.first().map(|i| i.size_bytes).unwrap_or(1).max(1);
                 let off_x = px + slide_x;
                 let has_data_drv = self.drives.iter().any(|d| d.drive != "C:");
                 for (i, it) in filtered.iter().enumerate() {
-                    let ry = sc.snap(list_top + i as f32 * row_h - snap_scroll);
+                    let ry = sc.snap(row_y0 + i as f32 * row_h - snap_scroll);
                     if ry + row_h < list_top - 4.0 || ry > list_bot + 4.0 { continue; }
                     if i > 0 { sc.divider(true, off_x, ry, pw); }
                     let rr = [c2[0] + 10.0 + slide_x, ry + 3.0, c2[2] - 28.0, row_h - 6.0];

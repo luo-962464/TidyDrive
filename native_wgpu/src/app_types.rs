@@ -286,6 +286,7 @@ pub(crate) enum HitAction {
     ScanSimilarPhotos,
     ScanHygiene,
     PreviewWinappRules,
+    ToggleMigGuide,
     SelectEmptyRbDrive(Option<String>),
     CleanupHistoryBackup { id: String, label: String },
     RollbackHistoryMig { id: String, src: String },

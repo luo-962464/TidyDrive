@@ -23,7 +23,7 @@ pub fn tr_seg<'a>(lang: &str, id: &str, zh_fallback: &'a str) -> &'a str {
         "docs_office" => "Docs & Downloads",
         "cache_temp" => "Cache & Temp",
         "free" => "Free Space",
-        _ => "Other Used",
+        _ => "Other / Unscanned",
     }
 }
 

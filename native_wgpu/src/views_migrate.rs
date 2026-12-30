@@ -48,39 +48,75 @@ impl App {
         let has_other_drive = self.mig_target != "C:" && !targets.is_empty();
 
         if self.mig_sub == MigSub::Folders {
+            let bx_r = c2[0] + c2[2] - 20.0;
+            let guide_h = if self.mig_guide_open { 72.0 } else { 0.0 };
+            let gbtn_lbl = if self.mig_guide_open { i18n::tr(l, "收起说明 ▴", "Hide Guide ▴") } else { i18n::tr(l, "怎么用？▾", "How it works ▾") };
+            let gbtn_w = est_text_w(gbtn_lbl, 10.8) + 18.0;
             sc.text(false, i18n::tr(l, "自定义源目录 / 目标路径", "Custom Source / Target Path"), px, c2[1] + 13.0, 200.0, 12.0, true, sc.t.fg1, false);
+            sc.btn(false, [bx_r - gbtn_w, c2[1] + 9.0, gbtn_w, 22.0], gbtn_lbl, 0, self.mig_guide_open, HitAction::ToggleMigGuide);
             let fail_reason = self.mig_safety.iter().find(|c| !c.ok).map(|c| format!("⚠ {}：{}", c.label, c.detail));
             if let Some(fr) = fail_reason {
-                sc.text(false, fr, px + 170.0, c2[1] + 13.0, pw - 260.0, 11.2, false, sc.t.red_u, false);
+                sc.text(false, fit_single_line(&fr, (pw - 200.0 - gbtn_w).max(120.0), 11.2, false), px + 170.0, c2[1] + 13.0, (pw - 200.0 - gbtn_w).max(120.0), 11.2, false, sc.t.red_u, false);
             }
-            let bx_r = c2[0] + c2[2] - 20.0;
+            if self.mig_guide_open {
+                let gr = [px, c2[1] + 35.0, pw, 62.0];
+                sc.base_i.push(GlassInstance {
+                    rect: gr,
+                    radii: [12.0; 4],
+                    fill: if sc.t.dark { rgba(10, 132, 255, 0.14) } else { rgba(0, 122, 255, 0.08) },
+                    border: rgba(0, 122, 255, if sc.t.dark { 0.34 } else { 0.22 }),
+                    glass: [0.0; 4],
+                    meta: [0.0; 4],
+                });
+                let g1 = if pw < 780.0 && i18n::is_en(l) {
+                    "Moves big folders to D:/E: and leaves an invisible doorway in C: so apps keep working."
+                } else {
+                    i18n::tr(
+                        l,
+                        "💡 一句话看懂：把 C 盘大文件夹「真身」搬去 D/E 盘，并在原位留一扇隐形入口——桌面图标、微信、游戏和软件照常打开，C 盘立刻腾空。",
+                        "How it works: Moves the real folder to D:/E: and leaves an invisible doorway in C: — apps & shortcuts keep working normally while C: gets freed.",
+                    )
+                };
+                let g2 = if pw < 780.0 && i18n::is_en(l) {
+                    "1. Pick target drive  ·  2. Close app & click Move  ·  3. Backup kept — Restore anytime"
+                } else {
+                    i18n::tr(
+                        l,
+                        "三步用法：① 上方先选目标盘（如 → D:）   ② 先关掉对应软件，点下方「开始搬家」   ③ 搬完自动留备份，后悔随时点「搬回原位」（不删任何文件）",
+                        "3 steps: 1. Pick a target drive (e.g. → D:)  ·  2. Close the app & click Move  ·  3. Backup kept automatically — click Restore anytime",
+                    )
+                };
+                sc.text(false, fit_single_line(g1, pw - 26.0, 11.4, false), gr[0] + 13.0, gr[1] + 10.0, pw - 26.0, 11.4, true, sc.t.blue_u, false);
+                sc.text(false, fit_single_line(g2, pw - 26.0, 11.0, false), gr[0] + 13.0, gr[1] + 34.0, pw - 26.0, 11.0, false, sc.t.fg2, false);
+            }
+            let form_y = c2[1] + 34.0 + guide_h;
             let compact_mig = pw < 780.0;
             let (pill_y, list_top) = if compact_mig {
                 let hw = ((pw - 86.0) * 0.5).max(120.0);
-                sc.text_input(false, [px, c2[1] + 34.0, hw, 30.0], FocusField::MigSrc, &self.mig_custom_src, i18n::tr(l, "源路径", "Source path"), false, self.input.caret_bytes);
-                sc.btn(false, [px + hw + 6.0, c2[1] + 34.0, 56.0, 30.0], i18n::tr(l, "浏览", "Browse"), 0, false, HitAction::BrowseInto(FocusField::MigSrc));
-                sc.text(false, "→", px + hw + 68.0, c2[1] + 39.0, 16.0, 13.0, true, sc.t.fg3, false);
-                sc.text_input(false, [px + hw + 86.0, c2[1] + 34.0, hw, 30.0], FocusField::MigDst, &self.mig_custom_dst, i18n::tr(l, "目标路径", "Target path"), false, self.input.caret_bytes);
-                sc.text_input(false, [px, c2[1] + 70.0, (pw - 404.0).max(110.0), 28.0], FocusField::MigPinName, &self.mig_pin_name, i18n::tr(l, "置顶别名", "Pin alias"), false, self.input.caret_bytes);
-                sc.btn(false, [bx_r - 86.0, c2[1] + 70.0, 86.0, 28.0], i18n::tr(l, "自定义搬家", "Migrate"), 1, false, HitAction::StartCustomMig);
-                sc.btn(false, [bx_r - 152.0, c2[1] + 70.0, 60.0, 28.0], i18n::tr(l, "安检", "Check"), 0, false, HitAction::InspectCustomMig);
-                sc.btn(false, [bx_r - 228.0, c2[1] + 70.0, 70.0, 28.0], i18n::tr(l, "置顶关注", "Pin Dir"), 0, false, HitAction::PinCustomMig);
-                sc.btn(false, [bx_r - 306.0, c2[1] + 70.0, 72.0, 28.0], i18n::tr(l, "恢复默认", "Reset"), 0, false, HitAction::ResetMigDst);
-                sc.btn(false, [bx_r - 392.0, c2[1] + 70.0, 80.0, 28.0], if self.mig_busy { "..." } else { i18n::tr(l, "重扫大户", "Rescan") }, 0, false, HitAction::ScanMig);
-                (c2[1] + 105.0, c2[1] + 132.0)
+                sc.text_input(false, [px, form_y, hw, 30.0], FocusField::MigSrc, &self.mig_custom_src, i18n::tr(l, "源路径", "Source path"), false, self.input.caret_bytes);
+                sc.btn(false, [px + hw + 6.0, form_y, 56.0, 30.0], i18n::tr(l, "浏览", "Browse"), 0, false, HitAction::BrowseInto(FocusField::MigSrc));
+                sc.text(false, "→", px + hw + 68.0, form_y + 5.0, 16.0, 13.0, true, sc.t.fg3, false);
+                sc.text_input(false, [px + hw + 86.0, form_y, hw, 30.0], FocusField::MigDst, &self.mig_custom_dst, i18n::tr(l, "目标路径", "Target path"), false, self.input.caret_bytes);
+                sc.text_input(false, [px, form_y + 36.0, (pw - 404.0).max(110.0), 28.0], FocusField::MigPinName, &self.mig_pin_name, i18n::tr(l, "置顶别名", "Pin alias"), false, self.input.caret_bytes);
+                sc.btn(false, [bx_r - 86.0, form_y + 36.0, 86.0, 28.0], i18n::tr(l, "自定义搬家", "Migrate"), 1, false, HitAction::StartCustomMig);
+                sc.btn(false, [bx_r - 152.0, form_y + 36.0, 60.0, 28.0], i18n::tr(l, "安检", "Check"), 0, false, HitAction::InspectCustomMig);
+                sc.btn(false, [bx_r - 228.0, form_y + 36.0, 70.0, 28.0], i18n::tr(l, "置顶关注", "Pin Dir"), 0, false, HitAction::PinCustomMig);
+                sc.btn(false, [bx_r - 306.0, form_y + 36.0, 72.0, 28.0], i18n::tr(l, "恢复默认", "Reset"), 0, false, HitAction::ResetMigDst);
+                sc.btn(false, [bx_r - 392.0, form_y + 36.0, 80.0, 28.0], if self.mig_busy { "..." } else { i18n::tr(l, "重扫大户", "Rescan") }, 0, false, HitAction::ScanMig);
+                (form_y + 71.0, form_y + 98.0)
             } else {
                 let half_w = (pw - 360.0) * 0.47;
-                sc.text_input(false, [px, c2[1] + 34.0, half_w, 30.0], FocusField::MigSrc, &self.mig_custom_src, i18n::tr(l, "源路径", "Source path"), false, self.input.caret_bytes);
-                sc.btn(false, [px + half_w + 6.0, c2[1] + 34.0, 56.0, 30.0], i18n::tr(l, "浏览", "Browse"), 0, false, HitAction::BrowseInto(FocusField::MigSrc));
-                sc.text(false, "→", px + half_w + 68.0, c2[1] + 39.0, 16.0, 13.0, true, sc.t.fg3, false);
-                sc.text_input(false, [px + half_w + 86.0, c2[1] + 34.0, half_w, 30.0], FocusField::MigDst, &self.mig_custom_dst, i18n::tr(l, "目标路径", "Target path"), false, self.input.caret_bytes);
-                sc.btn(false, [bx_r - 86.0, c2[1] + 34.0, 86.0, 30.0], i18n::tr(l, "自定义搬家", "Migrate"), 1, false, HitAction::StartCustomMig);
-                sc.btn(false, [bx_r - 154.0, c2[1] + 34.0, 62.0, 30.0], i18n::tr(l, "安检", "Check"), 0, false, HitAction::InspectCustomMig);
-                sc.btn(false, [bx_r - 232.0, c2[1] + 34.0, 72.0, 30.0], i18n::tr(l, "置顶关注", "Pin Dir"), 0, false, HitAction::PinCustomMig);
-                sc.text_input(false, [bx_r - 288.0, c2[1] + 68.0, 118.0, 28.0], FocusField::MigPinName, &self.mig_pin_name, i18n::tr(l, "置顶别名", "Pin alias"), false, self.input.caret_bytes);
-                sc.btn(false, [bx_r - 162.0, c2[1] + 68.0, 74.0, 28.0], i18n::tr(l, "恢复默认", "Reset"), 0, false, HitAction::ResetMigDst);
-                sc.btn(false, [bx_r - 82.0, c2[1] + 68.0, 82.0, 28.0], if self.mig_busy { "..." } else { i18n::tr(l, "重扫大户", "Rescan") }, 0, false, HitAction::ScanMig);
-                (c2[1] + 72.0, c2[1] + 104.0)
+                sc.text_input(false, [px, form_y, half_w, 30.0], FocusField::MigSrc, &self.mig_custom_src, i18n::tr(l, "源路径", "Source path"), false, self.input.caret_bytes);
+                sc.btn(false, [px + half_w + 6.0, form_y, 56.0, 30.0], i18n::tr(l, "浏览", "Browse"), 0, false, HitAction::BrowseInto(FocusField::MigSrc));
+                sc.text(false, "→", px + half_w + 68.0, form_y + 5.0, 16.0, 13.0, true, sc.t.fg3, false);
+                sc.text_input(false, [px + half_w + 86.0, form_y, half_w, 30.0], FocusField::MigDst, &self.mig_custom_dst, i18n::tr(l, "目标路径", "Target path"), false, self.input.caret_bytes);
+                sc.btn(false, [bx_r - 86.0, form_y, 86.0, 30.0], i18n::tr(l, "自定义搬家", "Migrate"), 1, false, HitAction::StartCustomMig);
+                sc.btn(false, [bx_r - 154.0, form_y, 62.0, 30.0], i18n::tr(l, "安检", "Check"), 0, false, HitAction::InspectCustomMig);
+                sc.btn(false, [bx_r - 232.0, form_y, 72.0, 30.0], i18n::tr(l, "置顶关注", "Pin Dir"), 0, false, HitAction::PinCustomMig);
+                sc.text_input(false, [bx_r - 288.0, form_y + 34.0, 118.0, 28.0], FocusField::MigPinName, &self.mig_pin_name, i18n::tr(l, "置顶别名", "Pin alias"), false, self.input.caret_bytes);
+                sc.btn(false, [bx_r - 162.0, form_y + 34.0, 74.0, 28.0], i18n::tr(l, "恢复默认", "Reset"), 0, false, HitAction::ResetMigDst);
+                sc.btn(false, [bx_r - 82.0, form_y + 34.0, 82.0, 28.0], if self.mig_busy { "..." } else { i18n::tr(l, "重扫大户", "Rescan") }, 0, false, HitAction::ScanMig);
+                (form_y + 38.0, form_y + 70.0)
             };
 
             let mut sx = px;
