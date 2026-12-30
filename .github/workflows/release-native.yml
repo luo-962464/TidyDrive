@@ -107,3 +107,21 @@ jobs:
             git commit -m "chore(site): update latest.json for ${{ github.ref_name }}"
             git push origin main
           }
+
+      - name: Mirror release tag to CNB (cnb.cool)
+        if: startsWith(github.ref, 'refs/tags/v2.')
+        continue-on-error: true
+        shell: bash
+        working-directory: .
+        env:
+          CNB_REPO_URL: ${{ vars.CNB_REPO_URL }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_REPO_URL" ] || [ -z "$CNB_TOKEN" ]; then
+            echo "CNB not configured; skipping tag mirror."
+            exit 0
+          fi
+          CLEAN_URL="${CNB_REPO_URL#https://}"
+          git remote add cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}" || git remote set-url cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}"
+          git fetch origin "refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}" --force
+          git push cnb "refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}" --force

@@ -6,6 +6,11 @@ on:
   release:
     types: [ published ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional v2.* release tag to mirror to CNB (e.g. v2.3.1)"
+        required: false
+        type: string
 
 jobs:
   mirror:
@@ -13,7 +18,7 @@ jobs:
     env:
       CNB_REPO_URL: ${{ vars.CNB_REPO_URL }}
       CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
     steps:
       - name: Check CNB configuration
         id: check
@@ -36,7 +41,7 @@ jobs:
         run: |
           CLEAN_URL="${CNB_REPO_URL#https://}"
           git remote add cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}" || git remote set-url cnb "https://cnb:${CNB_TOKEN}@${CLEAN_URL}"
-          if [ "${{ github.event_name }}" = "release" ] && [ -n "$RELEASE_TAG" ]; then
+          if [ -n "$RELEASE_TAG" ]; then
             # Wait for release-native.yml assets before triggering CNB tag_push (prevents 404 race)
             ASSET_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/TidyDrive-Glass-win64.exe"
             HASH_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/SHA256SUMS-native.txt"
