@@ -52,6 +52,9 @@ impl App {
                     self.snapshots = engine::load_snapshots(&self.active_drive);
                     self.spawn_suspects();
                 }
+                if sub == OvSub::Health && (self.drive_health.is_empty() || self.hidden_space.is_empty()) {
+                    self.spawn_health_meta();
+                }
             }
             HitAction::DrillMode(m) => {
                 self.drill_mode = m;
@@ -127,6 +130,8 @@ impl App {
                     self.exp_sub = sub;
                     self.reset_scroll(0.0);
                     if sub == ExpSub::Large && self.large_files.is_empty() && !self.large_busy { self.spawn_large(); }
+                    if sub == ExpSub::Similar && self.sim_groups.is_empty() && !self.sim_busy { self.spawn_similar_photos(); }
+                    if sub == ExpSub::Hygiene && self.hygiene_items.is_empty() && !self.hygiene_busy { self.spawn_hygiene(); }
                 }
             }
             HitAction::MigSub(sub) => {
@@ -1202,6 +1207,171 @@ impl App {
             HitAction::AckPanicLog => {
                 tools::archive_previous_panic_log();
                 self.modal = None;
+            }
+            HitAction::SetLargeColdDays(days) => {
+                self.large_cold_days = days;
+                self.spawn_large();
+            }
+            HitAction::ToggleTreemapMode(on) => {
+                self.ov_treemap_mode = on;
+                self.reset_scroll(0.0);
+            }
+            HitAction::ExportDiagZip => {
+                let adapter = self.renderer.as_ref().map(|r| r.adapter_name().to_string()).unwrap_or_else(|| "GPU".into());
+                let drvs: Vec<(String, u64, u64)> = self.drives.iter().map(|d| (d.drive.clone(), d.used_bytes, d.total_bytes)).collect();
+                let nodes = self.arena.as_ref().map(|a| a.len()).unwrap_or(0);
+                match v24_features::export_diag_zip_bundle(env!("CARGO_PKG_VERSION"), &adapter, self.startup_ms, self.self_mem_mb, self.is_elevated, &drvs, nodes, &self.app_cfg) {
+                    Ok(p) => {
+                        let s = p.to_string_lossy().into_owned();
+                        self.toast(format!("已导出诊断 ZIP：{s}"), false);
+                        engine::open_path_in_explorer(&s);
+                    }
+                    Err(e) => self.toast(i18n::friendly_error(&self.lang, &e), true),
+                }
+            }
+            HitAction::ExportScanCsv => {
+                match v24_features::export_breakdown_csv(&self.drill_path, &self.drill_items) {
+                    Ok(p) => {
+                        let s = p.to_string_lossy().into_owned();
+                        self.toast(format!("已导出目录 CSV：{s}"), false);
+                        engine::open_path_in_explorer(&s);
+                    }
+                    Err(e) => self.toast(i18n::friendly_error(&self.lang, &e), true),
+                }
+            }
+            HitAction::ExportScanJson => {
+                match v24_features::export_breakdown_json(&self.drill_path, &self.drill_items) {
+                    Ok(p) => {
+                        let s = p.to_string_lossy().into_owned();
+                        self.toast(format!("已导出目录 JSON：{s}"), false);
+                        engine::open_path_in_explorer(&s);
+                    }
+                    Err(e) => self.toast(i18n::friendly_error(&self.lang, &e), true),
+                }
+            }
+            HitAction::AddToBasket { path, name, bytes, tag } => {
+                if let Some(pos) = self.basket.iter().position(|b| b.path.eq_ignore_ascii_case(&path)) {
+                    self.basket.remove(pos);
+                    self.toast(i18n::tr(&self.lang, "已从待处理篮子移除", "Removed from Basket"), false);
+                } else if !self.is_safe_ui(&path) || !engine::classify_file_safety(&path, &self.installed_app_roots).allow_recycle {
+                    self.toast(i18n::tr(&self.lang, "命中保护名单，不能放入篮子", "Protected path cannot be staged"), true);
+                } else {
+                    self.basket.push(BasketItem { path, name, bytes, tag });
+                    let total_b: u64 = self.basket.iter().map(|b| b.bytes).sum();
+                    self.toast(
+                        if i18n::is_en(&self.lang) {
+                            format!("Added to Basket ({} items · {})", self.basket.len(), engine::fmt_bytes(total_b))
+                        } else {
+                            format!("已加入待处理篮子（共 {} 项 · {}）", self.basket.len(), engine::fmt_bytes(total_b))
+                        },
+                        false,
+                    );
+                }
+            }
+            HitAction::RemoveBasket(idx) => {
+                if idx < self.basket.len() { self.basket.remove(idx); }
+            }
+            HitAction::ClearBasket => {
+                self.basket.clear();
+                self.toast(i18n::tr(&self.lang, "已清空待处理篮子", "Basket cleared"), false);
+            }
+            HitAction::BasketRecycleAll => {
+                if self.basket.is_empty() { return; }
+                let mut items = Vec::new();
+                let mut est = 0u64;
+                for b in &self.basket {
+                    let p = Path::new(&b.path);
+                    let action = if p.is_dir() && b.tag != "hygiene" {
+                        "clean_children"
+                    } else {
+                        "clean_file"
+                    };
+                    if native_cleanup::is_safe_cache_entry(p, action, &self.exclusions)
+                        && engine::classify_file_safety(&b.path, &self.installed_app_roots).allow_recycle
+                    {
+                        items.push(native_cleanup::CleanupItem { path: b.path.clone(), action: action.into() });
+                        est = est.saturating_add(b.bytes);
+                    }
+                }
+                if items.is_empty() {
+                    self.toast(i18n::tr(&self.lang, "篮子里没有可通过安全检查的项目", "No safe items left in Basket"), true);
+                    self.basket.clear();
+                } else {
+                    let sample = self.basket.iter().take(2).map(|b| b.name.as_str()).collect::<Vec<_>>().join("、");
+                    self.modal = Some(PendingModal {
+                        title: i18n::tr(&self.lang, "确认将篮子里全部项目移入回收站", "Move All Basket Items to Recycle Bin").into(),
+                        line1: format!("{} {} {} ({})", i18n::tr(&self.lang, "共", "Total"), items.len(), i18n::tr(&self.lang, "项，预计释放", "items, est."), engine::fmt_bytes(est)),
+                        line2: format!("{sample} · {}", i18n::tr(&self.lang, "仅移入 Windows 回收站，随时可恢复；受保护目录会自动跳过。", "Recycle Bin first (restorable); protected dirs are auto-skipped.")),
+                        confirm_label: i18n::tr(&self.lang, "全部回收", "Recycle All").into(),
+                        is_danger: true,
+                        kind: ModalKind::Recycle { items, tag: "basket" },
+                    });
+                }
+            }
+            HitAction::BasketHoldAll => {
+                if self.block_if_readonly() { return; }
+                if self.app_cfg.dry_run {
+                    self.toast(i18n::tr(&self.lang, "演练模式已开启：仅预览，未移入暂存箱", "Dry-Run active: nothing moved to Hold Box"), false);
+                    return;
+                }
+                let drained = std::mem::take(&mut self.basket);
+                let mut ok = 0usize;
+                let mut failed = 0usize;
+                for b in drained {
+                    match quarantine::quarantine_path(&b.path, "待处理篮子", &self.exclusions, 7) {
+                        Ok(_) => ok += 1,
+                        Err(_) => {
+                            failed += 1;
+                            self.basket.push(b);
+                        }
+                    }
+                }
+                self.vault_items = quarantine::load_active_quarantine();
+                self.ledger_entries = extras::load_ledger(40);
+                self.toast(
+                    if failed == 0 {
+                        format!("已把篮子里 {ok} 项安全移入 7 天暂存箱")
+                    } else {
+                        format!("移入 {ok} 项，跳过 {failed} 项（已留在篮子里）")
+                    },
+                    failed > 0,
+                );
+            }
+            HitAction::ScanSimilarPhotos => self.spawn_similar_photos(),
+            HitAction::ScanHygiene => self.spawn_hygiene(),
+            HitAction::PreviewWinappRules => {
+                let mut md = String::new();
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    let rp = PathBuf::from(local).join("TidyDrive").join("rules_windows.json");
+                    if let Ok(raw) = std::fs::read_to_string(&rp) {
+                        let rep = winapp_rules::validate_rules_windows_schema(&raw);
+                        md.push_str(&format!("## rules_windows.json 校验\n- 有效规则：{} 条\n", rep.valid_count));
+                        for rej in rep.rejected {
+                            md.push_str(&format!("- 安全过滤：{rej}\n"));
+                        }
+                        md.push('\n');
+                    } else {
+                        md.push_str("## rules_windows.json\n- 本机尚未配置覆盖文件（正使用内置规则）。\n\n");
+                    }
+                }
+                let clip_rules = data::read_clipboard_text()
+                    .filter(|s| s.contains('[') && s.to_lowercase().contains("filekey"))
+                    .map(|s| winapp_rules::parse_winapp2_safe_rules(&s))
+                    .unwrap_or_default();
+                if !clip_rules.is_empty() {
+                    md.push_str(&format!("已从剪贴板解析 {} 条安全 FileKey（全部强制 L2，已自动丢弃所有 RegKey/ExcludeKey/系统目录）：\n\n", clip_rules.len()));
+                }
+                md.push_str(&winapp_rules::preview_winapp_audit_markdown(&clip_rules));
+                self.report_preview_md = md;
+                self.report_scroll = 0;
+                self.modal = Some(PendingModal {
+                    title: i18n::tr(&self.lang, "声明式规则校验与 winapp2 只读预览", "Rule Schema Audit & winapp2 Preview").into(),
+                    line1: i18n::tr(&self.lang, "仅做安全语法校验与只读体积预览，不会修改注册表或删除任何文件。", "Read-only validation & preview; zero registry edits or deletions.").into(),
+                    line2: String::new(),
+                    confirm_label: i18n::tr(&self.lang, "知道了", "Close").into(),
+                    is_danger: false,
+                    kind: ModalKind::ReportPreview,
+                });
             }
             HitAction::CheckUpdates => {
                 if !self.update_checking {

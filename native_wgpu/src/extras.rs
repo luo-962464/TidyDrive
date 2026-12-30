@@ -114,6 +114,7 @@ pub fn recover_interrupted_hardlinks() -> usize {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
 pub fn merge_duplicate_hardlink_opts(keep_path: &str, dup_path: &str, exclusions: &[String], dry_run: bool) -> Result<u64, String> {
     let keep = Path::new(keep_path);
     let dup = Path::new(dup_path);

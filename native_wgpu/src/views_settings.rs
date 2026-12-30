@@ -118,7 +118,7 @@ impl App {
             if vis(y, 30.0) {
                 sc.divider(true, px, y, pw);
                 sc.text(true, k, px, y + 7.0, 180.0, 12.0, false, sc.t.fg2, false);
-                sc.text(true, v, px + 180.0, y + 7.0, pw - 180.0, 12.0, true, sc.t.fg1, true);
+                sc.text(true, fit_single_line(v, (pw - 188.0).max(160.0), 11.8, false), px + 180.0, y + 7.0, (pw - 188.0).max(160.0), 11.8, true, sc.t.fg1, true);
             }
             y += 30.0;
         }
@@ -131,7 +131,8 @@ impl App {
         y += 38.0;
 
         // 3a. Safety Modes (Dry-Run, Low-Space Alert, Read-Only Rescue) + Diagnostic & Update Tools
-        if vis(y, 76.0) {
+        let sec3a_h = if self.update_status.is_some() { 102.0 } else { 78.0 };
+        if vis(y, sec3a_h) {
             sc.divider(true, px, y, pw);
             let dry_lbl = if self.app_cfg.dry_run {
                 i18n::tr(l, "✓ 演练模式（只预览不删除）", "✓ Dry-Run (Preview Only)")
@@ -159,15 +160,23 @@ impl App {
                 tx += bw + 8.0;
             }
             let r2 = y + 40.0;
-            sc.btn(true, [px, r2, 134.0, 27.0], i18n::tr(l, "导出脱敏诊断日志", "Export Diag Log"), 0, false, HitAction::ExportDiagLog);
-            sc.btn(true, [px + 142.0, r2, 114.0, 27.0], i18n::tr(l, "导出账本 CSV", "Export CSV"), 0, false, HitAction::ExportLedgerCsv);
-            sc.btn(true, [px + 264.0, r2, 108.0, 27.0], if self.update_checking { "..." } else { i18n::tr(l, "检查新版本", "Check Updates") }, 0, false, HitAction::CheckUpdates);
-            sc.btn(true, [px + 380.0, r2, 92.0, 27.0], i18n::tr(l, "反馈问题", "Report Bug"), 1, false, HitAction::ReportBug);
+            let mut rx = px;
+            for (lbl, bw, style, act) in [
+                (i18n::tr(l, "导出诊断日志", "Diag Log"), 102.0, 0u8, HitAction::ExportDiagLog),
+                (i18n::tr(l, "导出诊断 ZIP", "Diag ZIP"), 104.0, 0, HitAction::ExportDiagZip),
+                (i18n::tr(l, "导出账本 CSV", "Ledger CSV"), 102.0, 0, HitAction::ExportLedgerCsv),
+                (i18n::tr(l, "规则审计", "Audit Rules"), 88.0, 0, HitAction::PreviewWinappRules),
+                (if self.update_checking { "..." } else { i18n::tr(l, "检查新版本", "Updates") }, 92.0, 0, HitAction::CheckUpdates),
+                (i18n::tr(l, "反馈问题", "Report Bug"), 86.0, 1, HitAction::ReportBug),
+            ] {
+                sc.btn(true, [rx, r2, bw, 27.0], lbl, style, false, act);
+                rx += bw + 6.0;
+            }
             if let Some(ref msg) = self.update_status {
-                sc.text(true, fit_single_line(msg, (pw - 484.0).max(100.0), 11.2, false), px + 482.0, r2 + 6.0, (pw - 484.0).max(100.0), 11.2, false, sc.t.blue_u, false);
+                sc.text(true, fit_single_line(msg, pw, 11.2, false), px, r2 + 34.0, pw, 11.2, false, sc.t.blue_u, false);
             }
         }
-        y += 76.0;
+        y += sec3a_h;
 
         // 3b. AI Privacy & Timeout Controls
         if vis(y, 44.0) {

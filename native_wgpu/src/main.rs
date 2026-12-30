@@ -38,6 +38,7 @@ mod heuristic;
 mod i18n;
 mod icons;
 mod input;
+mod media_sim;
 mod migrator;
 mod ntfs_mft;
 mod pro;
@@ -45,6 +46,8 @@ mod quarantine;
 mod renderer;
 mod rulepack;
 mod tools;
+mod v24_features;
+mod winapp_rules;
 mod views_overview;
 mod views_cleanup;
 mod views_explore;
@@ -636,6 +639,16 @@ struct App {
     exp_tree_ms: f64,
     exp_tree_busy: bool,
     large_min_mb: u64,
+    large_cold_days: u64,
+    ov_treemap_mode: bool,
+    basket: Vec<BasketItem>,
+    sim_groups: Vec<media_sim::SimilarPhotoGroup>,
+    sim_busy: bool,
+    sim_ms: f64,
+    hygiene_items: Vec<v24_features::HygieneItem>,
+    hygiene_busy: bool,
+    drive_health: Vec<v24_features::DriveHealthMeta>,
+    hidden_space: Vec<v24_features::HiddenSpaceRow>,
     large_files: Vec<LargeFileItem>,
     large_ms: f64,
     large_busy: bool,
@@ -780,7 +793,7 @@ impl App {
             (1, 4) => CleanSub::Vault,
             _ => CleanSub::Caches,
         };
-        let exp_sub = match (nav, sub) { (2, 1) => ExpSub::Large, (2, 2) => ExpSub::Dups, (2, 3) => ExpSub::Dups, (2, 4) => ExpSub::Search, _ => ExpSub::Large };
+        let exp_sub = match (nav, sub) { (2, 1) => ExpSub::Large, (2, 2) => ExpSub::Dups, (2, 3) => ExpSub::Dups, (2, 4) => ExpSub::Search, (2, 5) => ExpSub::Similar, (2, 6) => ExpSub::Hygiene, _ => ExpSub::Large };
         let mig_sub = match (nav, sub) { (3, 1) => MigSub::Software, (3, 2) => MigSub::Links, (3, 3) => MigSub::EnvVars, (3, 4) => MigSub::HotCold, (3, 5) => MigSub::History, _ => MigSub::Folders };
         let ai_sub = match (nav, sub) { (4, 1) => AiSub::Ask, _ => AiSub::Inspect };
         let ai_profiles = ai_client::load_ai_profiles();
@@ -944,6 +957,16 @@ impl App {
             exp_tree_ms: 0.0,
             exp_tree_busy: false,
             large_files: Vec::new(),
+            large_cold_days: 0,
+            ov_treemap_mode: false,
+            basket: Vec::new(),
+            sim_groups: Vec::new(),
+            sim_busy: false,
+            sim_ms: 0.0,
+            hygiene_items: Vec::new(),
+            hygiene_busy: false,
+            drive_health: Vec::new(),
+            hidden_space: Vec::new(),
             large_ms: 0.0,
             large_busy: false,
             dup_lock: String::new(),
@@ -1045,6 +1068,7 @@ impl App {
         }
         if nav == 0 && ov_sub == OvSub::Apps && !app.apps_loaded { app.spawn_apps(); }
         if nav == 0 && ov_sub == OvSub::Snapshots { app.spawn_suspects(); }
+        if nav == 0 && ov_sub == OvSub::Health { app.spawn_health_meta(); }
         if nav == 1 {
             if clean_sub == CleanSub::Orphans { app.spawn_orphans(); }
             else if clean_sub == CleanSub::Caches { app.spawn_caches(false); }
@@ -1055,6 +1079,8 @@ impl App {
             let p = app.exp_tree_path.clone();
             app.spawn_exp_tree(&p);
         }
+        if nav == 2 && exp_sub == ExpSub::Similar { app.spawn_similar_photos(); }
+        if nav == 2 && exp_sub == ExpSub::Hygiene { app.spawn_hygiene(); }
         if nav == 3 {
             app.spawn_mig();
             if mig_sub == MigSub::Software {
@@ -1771,6 +1797,7 @@ fn main() {
     let mut show_env = false;
     let mut show_hc = false;
     let mut show_search = false;
+    let mut show_treemap = false;
     let mut readonly_cli = false;
     let mut smoke_shot: Option<PathBuf> = None;
     let mut win_size: (f64, f64) = (1240.0, 820.0);
@@ -1791,6 +1818,7 @@ fn main() {
             "--env" => { nav = 3; show_env = true; }
             "--hotcold" => { nav = 3; show_hc = true; }
             "--search" => { nav = 2; show_search = true; }
+            "--treemap" => { nav = 0; sub = 0; show_treemap = true; }
             "--readonly" => { readonly_cli = true; }
             "--nav" if i + 1 < args.len() => { nav = args[i + 1].parse().unwrap_or(0); i += 1; }
             "--sub" if i + 1 < args.len() => { sub = args[i + 1].parse().unwrap_or(0); i += 1; }
@@ -1820,6 +1848,9 @@ fn main() {
     let mut app = App::new(start_instant, dark_cli, lang_cli, nav, sub, smoke_shot, singleton_mutex);
     app.init_win_size = win_size;
     app.readonly_mode = readonly_cli;
+    if show_treemap {
+        app.ov_treemap_mode = true;
+    }
     if show_env {
         app.mig_sub = MigSub::EnvVars;
     } else if show_hc {

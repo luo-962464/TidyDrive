@@ -244,12 +244,12 @@ impl App {
                     sc.checkbox(px, ry + 21.0, o.selected, HitAction::ToggleOrphan(i));
                     sc.pill(true, px + 26.0, ry + 19.0, 46.0, 22.0, i18n::tr(l, "先看", "Check"), sc.t.amber_u, rgba(255, 159, 10, 0.18), [0.0; 4]);
                     let disp_name = i18n::tr_rule_text_en(l, &o.name);
-                    let tw = (pw - 404.0).max(140.0);
+                    let tw = (pw - 438.0).max(120.0);
                     sc.text(true, fit_single_line(&disp_name, tw, 13.0, false), px + 78.0, ry + 10.0, tw, 13.0, true, sc.t.fg1, false);
-                    sc.text(true, fit_single_line(&format!("{} · {}", ellipsize_head(&o.path, 42), i18n::tr_rule_text_en(l, &o.reason)), tw, 11.0, false), px + 78.0, ry + 31.0, tw, 11.0, false, sc.t.fg3, false);
+                    sc.text(true, fit_single_line(&format!("{} · {}", ellipsize_head(&o.path, 38), i18n::tr_rule_text_en(l, &o.reason)), tw, 11.0, false), px + 78.0, ry + 31.0, tw, 11.0, false, sc.t.fg3, false);
                     sc.row_ctx([px, ry, pw, row_h], o.path.clone(), disp_name, None, true);
                     let bx_end = c2[0] + c2[2] - 28.0;
-                    sc.btn(true, [bx_end - 84.0, ry + 15.0, 84.0, 29.0], i18n::tr(l, "先存 7 天", "Hold 7d"), 1, false, HitAction::AskConfirm {
+                    sc.btn(true, [bx_end - 74.0, ry + 15.0, 74.0, 29.0], i18n::tr(l, "先存 7 天", "Hold 7d"), 1, false, HitAction::AskConfirm {
                         title: i18n::tr(l, "先移入 7 天暂存箱观察", "Move to 7-Day Hold Box").into(),
                         line1: o.path.clone(),
                         line2: i18n::tr(l, "不直接删除，观察 7 天确认软件无异常后再彻底清理，随时可放回。", "Reversible for 7 days; restore instantly if any app misses it.").into(),
@@ -257,9 +257,18 @@ impl App {
                         danger: false,
                         action: Box::new(HitAction::QuarantineNow { path: o.path.clone(), reason: o.reason.clone() }),
                     });
-                    sc.btn(true, [bx_end - 138.0, ry + 15.0, 48.0, 29.0], i18n::tr(l, "识别", "AI"), 0, false, HitAction::InspectAi(o.path.clone()));
-                    sc.btn(true, [bx_end - 194.0, ry + 15.0, 50.0, 29.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(o.path.clone()));
-                    sc.text(true, engine::fmt_bytes(o.size_bytes), bx_end - 290.0, ry + 21.0, 86.0, 13.0, true, sc.t.fg1, true);
+                    let keep_w = if i18n::is_en(l) { 46.0 } else { 64.0 };
+                    sc.btn(true, [bx_end - 80.0 - keep_w, ry + 15.0, keep_w, 29.0], i18n::tr(l, "我还在用", "Keep"), 0, false, HitAction::AskConfirm {
+                        title: i18n::tr(l, "加入永久保护名单（不再提示）", "Keep & Ignore Permanently").into(),
+                        line1: o.path.clone(),
+                        line2: i18n::tr(l, "标记为正在使用后，以后扫描与清理都会自动跳过。", "Added to whitelist so future scans skip it automatically.").into(),
+                        label: i18n::tr(l, "确认保留", "Keep").into(),
+                        danger: false,
+                        action: Box::new(HitAction::ExcludePathQuick(o.path.clone())),
+                    });
+                    sc.btn(true, [bx_end - 128.0 - keep_w, ry + 15.0, 42.0, 29.0], i18n::tr(l, "识别", "AI"), 0, false, HitAction::InspectAi(o.path.clone()));
+                    sc.btn(true, [bx_end - 178.0 - keep_w, ry + 15.0, 44.0, 29.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(o.path.clone()));
+                    sc.text(true, engine::fmt_bytes(o.size_bytes), bx_end - 266.0 - keep_w, ry + 21.0, 78.0, 12.6, true, sc.t.fg1, true);
                 }
             }
             CleanSub::Archive => {
@@ -351,7 +360,9 @@ impl App {
                 };
                 let rp_w = if mw < 780.0 { 88.0 } else { 108.0 };
                 let ds_w = if mw < 780.0 { 92.0 } else { 104.0 };
-                sc.text(false, fit_single_line(&format!("{df_head} ({cnt_all} · {tot_gb:.1} GB · {ms_s})"), (pw - rp_w - ds_w - 24.0).max(160.0), 12.0, false), px, c2[1] + 18.0, (pw - rp_w - ds_w - 24.0).max(160.0), 12.0, false, sc.t.fg2, false);
+                let wa_w = if mw < 780.0 { 74.0 } else { 88.0 };
+                sc.text(false, fit_single_line(&format!("{df_head} ({cnt_all} · {tot_gb:.1} GB · {ms_s})"), (pw - rp_w - ds_w - wa_w - 32.0).max(120.0), 12.0, false), px, c2[1] + 18.0, (pw - rp_w - ds_w - wa_w - 32.0).max(120.0), 12.0, false, sc.t.fg2, false);
+                sc.btn(false, [bx_r - rp_w - ds_w - wa_w - 16.0, c2[1] + 12.0, wa_w, 30.0], i18n::tr(l, "规则审计", "Audit"), 0, false, HitAction::PreviewWinappRules);
                 sc.btn(false, [bx_r - rp_w - ds_w - 8.0, c2[1] + 12.0, rp_w, 30.0], &rp_lbl, 0, false, HitAction::OpenRulepackModal);
                 sc.btn(false, [bx_r - ds_w, c2[1] + 12.0, ds_w, 30.0], if self.heur_busy { i18n::tr(l, "查找中...", "Scanning...") } else { i18n::tr(l, "开始深查", "Deep Scan") }, 1, false, HitAction::ScanHeuristic);
 
@@ -409,10 +420,13 @@ impl App {
                     sc.text(true, fit_single_line(&ev_disp, tw, 11.5, false), px + 48.0, ry + 32.0, tw, 11.5, false, sc.t.fg3, false);
                     sc.row_ctx([px, ry, pw, row_h], f.path.clone(), Path::new(&f.path).file_name().and_then(|s| s.to_str()).unwrap_or(&f.path).to_string(), Some(ev_disp.clone()), true);
                     let bx_end = c2[0] + c2[2] - 28.0;
-                    sc.text(true, engine::fmt_bytes(f.size_bytes), bx_end - 332.0, ry + 21.0, 80.0, 12.2, true, sc.t.fg1, true);
-                    sc.btn(true, [bx_end - 246.0, ry + 16.0, 50.0, 28.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(f.path.clone()));
-                    sc.btn(true, [bx_end - 190.0, ry + 16.0, 74.0, 28.0], i18n::tr(l, "帮我判断", "Ask AI"), 0, false, HitAction::JudgeHeuristic(*orig_i));
-                    sc.btn(true, [bx_end - 110.0, ry + 16.0, 110.0, 28.0], i18n::tr(l, "先存 7 天", "Hold 7d"), 1, false, HitAction::AskConfirm {
+                    let in_b = self.basket.iter().any(|b| b.path.eq_ignore_ascii_case(&f.path));
+                    let f_name = Path::new(&f.path).file_name().and_then(|s| s.to_str()).unwrap_or(&f.path).to_string();
+                    sc.text(true, engine::fmt_bytes(f.size_bytes), bx_end - 356.0, ry + 21.0, 74.0, 12.0, true, sc.t.fg1, true);
+                    sc.btn(true, [bx_end - 274.0, ry + 16.0, 42.0, 28.0], if in_b { i18n::tr(l, "✓篮", "✓B") } else { i18n::tr(l, "+篮", "+B") }, 0, in_b, HitAction::AddToBasket { path: f.path.clone(), name: f_name, bytes: f.size_bytes, tag: "deepfind" });
+                    sc.btn(true, [bx_end - 226.0, ry + 16.0, 46.0, 28.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(f.path.clone()));
+                    sc.btn(true, [bx_end - 174.0, ry + 16.0, 68.0, 28.0], i18n::tr(l, "帮我判断", "Ask AI"), 0, false, HitAction::JudgeHeuristic(*orig_i));
+                    sc.btn(true, [bx_end - 100.0, ry + 16.0, 100.0, 28.0], i18n::tr(l, "先存 7 天", "Hold 7d"), 1, false, HitAction::AskConfirm {
                         title: i18n::tr(l, "先挪到暂存箱放 7 天（很安全）", "Hold for 7 Days Safely").into(),
                         line1: f.path.clone(),
                         line2: format!("{} ({}) · {}", engine::fmt_bytes(f.size_bytes), ev_disp, i18n::tr(l, "不会直接删掉，7 天内软件如有异常可一键放回原位。", "Not deleted yet; restore instantly within 7 days.")),

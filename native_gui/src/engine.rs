@@ -660,7 +660,7 @@ fn is_dev_code_context(low: &str) -> bool {
 /// being misclassified as personal media, while letting `Downloads\movie.mp4` and WeChat videos
 /// be accurately recognized as `media_video`.
 #[inline]
-fn fold_path_ascii(path: &str) -> String {
+pub fn fold_path_ascii(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for ch in path.chars() {
         if ch == '/' {

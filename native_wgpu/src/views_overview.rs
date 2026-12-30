@@ -151,20 +151,26 @@ impl App {
                 } else {
                     i18n::tr(l, "点文件夹看里面 · 右键可复制位置或打开", "Click folder to open · Right-click to copy or open").into()
                 };
-                sc.text(false, format!("{} {:.0} ms · {status_sub}", i18n::tr(l, "测算", "Scan"), self.drill_ms), px, c2[1] + 39.0, pw - 420.0, 11.5, false, if self.bd_cat_filter.is_some() { sc.t.blue_u } else { sc.t.fg2 }, false);
+                sc.text(false, format!("{} {:.0} ms · {status_sub}", i18n::tr(l, "测算", "Scan"), self.drill_ms), px, c2[1] + 39.0, (pw - 220.0).max(160.0), 11.5, false, if self.bd_cat_filter.is_some() { sc.t.blue_u } else { sc.t.fg2 }, false);
                 if let Some(cat) = self.bd_cat_filter {
-                    sc.hits.push(HitBox { rect: [px, c2[1] + 36.0, 260.0, 20.0], action: HitAction::SelectBdCat(cat) });
+                    sc.hits.push(HitBox { rect: [px, c2[1] + 36.0, 220.0, 20.0], action: HitAction::SelectBdCat(cat) });
                 }
                 let ex_r = c2[0] + c2[2] - 20.0;
-                let mode_w = sc.seg_bar(ex_r - 252.0, c2[1] + 16.0, 30.0, &[
+                sc.btn(false, [ex_r - 46.0, c2[1] + 38.0, 46.0, 22.0], "JSON", 0, false, HitAction::ExportScanJson);
+                sc.btn(false, [ex_r - 92.0, c2[1] + 38.0, 40.0, 22.0], "CSV", 0, false, HitAction::ExportScanCsv);
+                sc.seg_bar(ex_r - 196.0, c2[1] + 37.0, 24.0, &[
+                    (i18n::tr(l, "列表", "List"), 44.0, !self.ov_treemap_mode, HitAction::ToggleTreemapMode(false)),
+                    (i18n::tr(l, "方块图", "Map"), 50.0, self.ov_treemap_mode, HitAction::ToggleTreemapMode(true)),
+                ]);
+                let mode_w = sc.seg_bar(ex_r - 252.0, c2[1] + 10.0, 26.0, &[
                     (i18n::tr(l, "大目录", "Dirs"), 58.0, self.drill_mode == DrillMode::Folders, HitAction::DrillMode(DrillMode::Folders)),
                     (i18n::tr(l, "大文件", "Files"), 58.0, self.drill_mode == DrillMode::Files, HitAction::DrillMode(DrillMode::Files)),
                     (i18n::tr(l, "影音图", "Media"), 64.0, self.drill_mode == DrillMode::MediaOnly, HitAction::DrillMode(DrillMode::MediaOnly)),
                     (i18n::tr(l, "开发AI", "Dev/AI"), 64.0, self.drill_mode == DrillMode::DevOnly, HitAction::DrillMode(DrillMode::DevOnly)),
                 ]);
                 if self.drill_path.len() > format!("{}\\", self.active_drive).len() {
-                    sc.btn(false, [ex_r - mode_w - 84.0, c2[1] + 16.0, 76.0, 30.0], i18n::tr(l, "‹ 上一层", "‹ Up"), 0, false, HitAction::BackParent);
-                    sc.btn(false, [ex_r - mode_w - 166.0, c2[1] + 16.0, 76.0, 30.0], i18n::tr(l, "回根目录", "Root"), 0, false, HitAction::DrillRoot);
+                    sc.btn(false, [ex_r - mode_w - 84.0, c2[1] + 10.0, 76.0, 26.0], i18n::tr(l, "‹ 上一层", "‹ Up"), 0, false, HitAction::BackParent);
+                    sc.btn(false, [ex_r - mode_w - 166.0, c2[1] + 10.0, 76.0, 26.0], i18n::tr(l, "回根目录", "Root"), 0, false, HitAction::DrillRoot);
                 }
 
                 if self.drill_mode == DrillMode::Files {
@@ -212,6 +218,40 @@ impl App {
                     } else if !self.cat_hotspot_busy && filtered.is_empty() {
                         sc.text(true, format!("{}「{cn}」{}", i18n::tr(l, "当前盘没找到", "No big folders found for"), i18n::tr(l, "大文件夹，点上方标题可清除筛选。", " — click the header above to clear.")), px, list_top + 18.0, pw, 12.5, false, sc.t.fg2, false);
                     }
+                }
+                if self.ov_treemap_mode && !filtered.is_empty() {
+                    self.scroll_max = 0.0;
+                    let sizes: Vec<(usize, u64)> = filtered.iter().enumerate().map(|(i, it)| (i, it.size_bytes)).collect();
+                    let bounds = [px, list_top + 6.0, pw, (list_bot - list_top - 12.0).max(160.0)];
+                    let rects = v24_features::compute_treemap_rects(&sizes, bounds);
+                    for tr in rects {
+                        let it = filtered[tr.idx];
+                        let hov = in_rect(sc.mx, sc.my, tr.rect);
+                        let mut fill = seg_color(it.category, self.dark_mode);
+                        fill[3] = if hov { 0.94 } else if self.dark_mode { 0.68 } else { 0.78 };
+                        sc.list_i.push(GlassInstance {
+                            rect: tr.rect,
+                            radii: [8.0; 4],
+                            fill,
+                            border: if hov { rgba(255, 255, 255, 0.95) } else { rgba(255, 255, 255, 0.28) },
+                            glass: [0.0, if hov { 1.8 } else { 0.8 }, 0.0, 0.0],
+                            meta: [0.0; 4],
+                        });
+                        if tr.rect[2] >= 56.0 && tr.rect[3] >= 36.0 {
+                            let tw_t = (tr.rect[2] - 12.0).max(20.0);
+                            sc.text(true, fit_single_line(&it.name, tw_t, 11.4, false), tr.rect[0] + 6.0, tr.rect[1] + 6.0, tw_t, 11.4, true, sc.t.white_u, false);
+                            sc.text(true, engine::fmt_bytes(it.size_bytes), tr.rect[0] + 6.0, tr.rect[1] + 22.0, tw_t, 10.6, false, sc.t.white_u, false);
+                        } else if tr.rect[2] >= 32.0 && tr.rect[3] >= 20.0 {
+                            let tw_t = (tr.rect[2] - 8.0).max(16.0);
+                            sc.text(true, fit_single_line(&it.name, tw_t, 10.0, false), tr.rect[0] + 4.0, tr.rect[1] + 4.0, tw_t, 10.0, true, sc.t.white_u, false);
+                        }
+                        sc.row_ctx(tr.rect, it.path.clone(), it.name.clone(), Some(format!("{} · {}", it.path, engine::fmt_bytes(it.size_bytes))), true);
+                        let act = if it.is_dir { HitAction::Drill(it.path.clone()) } else { HitAction::Open(it.path.clone()) };
+                        if let Some(cr) = clip_rect(tr.rect, sc.list_clip) {
+                            sc.hits.push(HitBox { rect: cr, action: act });
+                        }
+                    }
+                    return;
                 }
                 let row_h = 62.0;
                 self.scroll_max = (filtered.len() as f32 * row_h - sc.list_clip[3]).max(0.0);
@@ -502,7 +542,7 @@ impl App {
                 let cols = 2usize;
                 let gap = 14.0;
                 let cw = (pw - gap) / cols as f32;
-                let ch = 84.0;
+                let ch = 96.0;
                 let low_t = self.app_cfg.low_space_gb * 1024 * 1024 * 1024;
                 for (i, d) in self.drives.iter().enumerate() {
                     let col = i % cols;
@@ -512,12 +552,18 @@ impl App {
                     if dy + ch >= list_top - 4.0 && dy <= list_bot + 4.0 {
                         let low = d.free_bytes <= low_t;
                         sc.list_i.push(GlassInstance { rect: [dx, dy, cw, ch], radii: [14.0; 4], fill: sc.t.btn_fill, border: if low { rgba(255, 59, 48, 0.35) } else { sc.t.subtle_border }, glass: [0.0, 1.0, 0.0, 0.0], meta: [0.0; 4] });
-                        sc.text(true, if i18n::is_en(l) { d.drive.clone() } else { format!("{} 盘", d.drive.trim_end_matches(':')) }, dx + 16.0, dy + 12.0, 120.0, 14.5, true, sc.t.fg1, false);
+                        sc.text(true, if i18n::is_en(l) { d.drive.clone() } else { format!("{} 盘", d.drive.trim_end_matches(':')) }, dx + 16.0, dy + 11.0, 80.0, 14.5, true, sc.t.fg1, false);
+                        if let Some(hm) = self.drive_health.iter().find(|h| h.drive.eq_ignore_ascii_case(&d.drive)) {
+                            let kind = match hm.is_ssd { Some(true) => "SSD", Some(false) => "HDD", None => "Disk" };
+                            let hw_tag = format!("{} · {kind}", hm.bus_type);
+                            sc.pill(true, dx + 76.0, dy + 12.0, (est_text_w(&hw_tag, 10.2) + 14.0).clamp(58.0, 104.0), 19.0, &hw_tag, sc.t.blue_u, rgba(0, 122, 255, 0.14), [0.0; 4]);
+                            sc.text(true, fit_single_line(&hm.model, (cw - 32.0).max(120.0), 10.6, false), dx + 16.0, dy + 54.0, (cw - 32.0).max(120.0), 10.6, false, sc.t.fg3, false);
+                        }
                         sc.pill(true, dx + cw - 92.0, dy + 12.0, 76.0, 21.0, if low { i18n::tr(l, "空间偏低", "Low Space") } else { i18n::tr(l, "健康正常", "Healthy") }, if low { sc.t.red_u } else { sc.t.green_u }, if low { rgba(255, 59, 48, 0.16) } else { rgba(52, 199, 89, 0.16) }, [0.0; 4]);
-                        sc.text(true, format!("{} {} / {} ({:.1}%) · {} {}", i18n::tr(l, "已用", "Used"), engine::fmt_bytes(d.used_bytes), engine::fmt_bytes(d.total_bytes), d.used_pct, i18n::tr(l, "可用", "Free"), engine::fmt_bytes(d.free_bytes)), dx + 16.0, dy + 38.0, cw - 32.0, 11.5, false, sc.t.fg2, false);
-                        sc.list_i.push(GlassInstance { rect: [dx + 16.0, dy + 64.0, cw - 32.0, 6.0], radii: [3.0; 4], fill: sc.t.track, border: [0.0; 4], glass: [0.0; 4], meta: [0.0; 4] });
+                        sc.text(true, format!("{} {} / {} ({:.1}%) · {} {}", i18n::tr(l, "已用", "Used"), engine::fmt_bytes(d.used_bytes), engine::fmt_bytes(d.total_bytes), d.used_pct, i18n::tr(l, "可用", "Free"), engine::fmt_bytes(d.free_bytes)), dx + 16.0, dy + 35.0, cw - 32.0, 11.4, false, sc.t.fg2, false);
+                        sc.list_i.push(GlassInstance { rect: [dx + 16.0, dy + 76.0, cw - 32.0, 6.0], radii: [3.0; 4], fill: sc.t.track, border: [0.0; 4], glass: [0.0; 4], meta: [0.0; 4] });
                         let bw = ((cw - 32.0) * (d.used_pct as f32 / 100.0)).clamp(6.0, cw - 32.0);
-                        sc.list_i.push(GlassInstance { rect: [dx + 16.0, dy + 64.0, bw, 6.0], radii: [3.0; 4], fill: if low { sc.t.red_f } else { sc.t.blue_f }, border: [0.0; 4], glass: [0.0; 4], meta: [0.0; 4] });
+                        sc.list_i.push(GlassInstance { rect: [dx + 16.0, dy + 76.0, bw, 6.0], radii: [3.0; 4], fill: if low { sc.t.red_f } else { sc.t.blue_f }, border: [0.0; 4], glass: [0.0; 4], meta: [0.0; 4] });
                     }
                 }
                 let grid_rows = self.drives.len().div_ceil(cols);
@@ -532,7 +578,24 @@ impl App {
                     sc.text(true, i18n::tr(l, "• 普通模式即可安全清理和搬家；如果某些系统文件夹打不开，可点右上开启高速管理员模式。", "• Standard mode covers daily cleanup & moves; elevate only for locked system dirs."), px + 16.0, info_y + 62.0, pw - 32.0, 11.8, false, sc.t.fg2, false);
                     sc.text(true, i18n::tr(l, "• 已自动保护云盘未下载文件，也不会把同一份文件的快捷链接误删。", "• Cloud placeholders and hard-linked files are automatically protected."), px + 16.0, info_y + 84.0, pw - 32.0, 11.8, false, sc.t.fg2, false);
                 }
-                let tools_y = sc.snap(yc + grid_rows as f32 * (ch + gap) + 132.0);
+                let hidden_y = sc.snap(yc + grid_rows as f32 * (ch + gap) + 132.0);
+                let hidden_h = if self.hidden_space.is_empty() { 0.0 } else { 44.0 + self.hidden_space.len() as f32 * 44.0 };
+                if !self.hidden_space.is_empty() && hidden_y + hidden_h >= list_top - 4.0 && hidden_y <= list_bot + 4.0 {
+                    sc.list_i.push(GlassInstance { rect: [px, hidden_y, pw, hidden_h], radii: [14.0; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0, 1.0, 0.0, 0.0], meta: [0.0; 4] });
+                    sc.text(true, i18n::tr(l, "隐藏系统空间大户（只读顾问 · 严禁手删，可点右侧复制官方命令）", "Hidden System Space Advisor (read-only · copy official command)"), px + 16.0, hidden_y + 12.0, pw - 32.0, 12.8, true, sc.t.amber_u, false);
+                    for (hi, row) in self.hidden_space.iter().enumerate() {
+                        let ry = hidden_y + 40.0 + hi as f32 * 44.0;
+                        sc.divider(true, px + 14.0, ry - 2.0, pw - 28.0);
+                        let lbl = if i18n::is_en(l) { row.label_en } else { row.label_zh };
+                        let note = if i18n::is_en(l) { row.note_en } else { row.note_zh };
+                        sc.text(true, fit_single_line(lbl, (pw - 240.0).max(150.0), 12.0, false), px + 16.0, ry + 5.0, (pw - 240.0).max(150.0), 12.0, true, sc.t.fg1, false);
+                        sc.text(true, fit_single_line(note, (pw - 240.0).max(150.0), 10.6, false), px + 16.0, ry + 23.0, (pw - 240.0).max(150.0), 10.6, false, sc.t.fg3, false);
+                        sc.text(true, engine::fmt_bytes(row.bytes), px + pw - 194.0, ry + 13.0, 82.0, 12.0, true, sc.t.fg1, true);
+                        sc.row_ctx([px, ry, pw - 110.0, 44.0], row.path.clone(), lbl.to_string(), Some(row.cmd.to_string()), false);
+                        sc.btn(true, [px + pw - 102.0, ry + 9.0, 86.0, 26.0], i18n::tr(l, "复制命令", "Copy Cmd"), 0, false, HitAction::CopyText(row.cmd.into()));
+                    }
+                }
+                let tools_y = sc.snap(hidden_y + hidden_h + if hidden_h > 0.0 { 10.0 } else { 0.0 });
                 let tools_h = 44.0 + self.tools_catalog.len() as f32 * 30.0;
                 if tools_y + tools_h >= list_top - 4.0 && tools_y <= list_bot + 4.0 {
                     sc.list_i.push(GlassInstance { rect: [px, tools_y, pw, tools_h], radii: [14.0; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0, 1.0, 0.0, 0.0], meta: [0.0; 4] });
@@ -546,7 +609,7 @@ impl App {
                         sc.text(true, ellipsize_end(&tl.detail, 58), px + 394.0, ty + 6.0, pw - 410.0, 11.2, false, sc.t.fg2, false);
                     }
                 }
-                self.scroll_max = (grid_rows as f32 * (ch + gap) + 148.0 + tools_h - sc.list_clip[3]).max(0.0);
+                self.scroll_max = (grid_rows as f32 * (ch + gap) + 158.0 + hidden_h + tools_h - sc.list_clip[3]).max(0.0);
             }
         }
     }

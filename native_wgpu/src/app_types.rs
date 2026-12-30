@@ -12,7 +12,15 @@ pub(crate) enum DrillMode { Folders, Files, MediaOnly, DevOnly }
 pub(crate) enum CleanSub { Caches, Orphans, Archive, DeepFind, Vault }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExpSub { Search, Large, Tree, Dups }
+pub(crate) enum ExpSub { Search, Large, Tree, Dups, Similar, Hygiene }
+
+#[derive(Clone)]
+pub(crate) struct BasketItem {
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) bytes: u64,
+    pub(crate) tag: &'static str,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MigSub { Folders, Software, Links, EnvVars, HotCold, History }
@@ -68,6 +76,9 @@ pub(crate) enum BgMsg {
     ArenaReady { tree: arena_index::ArenaTree },
     RulepackSynced(Result<usize, String>),
     UpdateChecked(Result<(String, String, bool), String>),
+    SimilarPhotos { groups: Vec<media_sim::SimilarPhotoGroup>, elapsed_ms: f64 },
+    HygieneDone { items: Vec<v24_features::HygieneItem> },
+    HealthMeta { drives: Vec<v24_features::DriveHealthMeta>, hidden: Vec<v24_features::HiddenSpaceRow> },
     StartupHydrate {
         arena: Option<arena_index::ArenaTree>,
         index_summary: Option<IndexSummary>,
@@ -259,7 +270,22 @@ pub(crate) enum HitAction {
     ExportLedgerCsv,
     CheckUpdates,
     ReportBug,
+    #[allow(dead_code)]
     AckPanicLog,
+    SetLargeColdDays(u64),
+    ToggleTreemapMode(bool),
+    ExportDiagZip,
+    ExportScanCsv,
+    ExportScanJson,
+    AddToBasket { path: String, name: String, bytes: u64, tag: &'static str },
+    #[allow(dead_code)]
+    RemoveBasket(usize),
+    ClearBasket,
+    BasketRecycleAll,
+    BasketHoldAll,
+    ScanSimilarPhotos,
+    ScanHygiene,
+    PreviewWinappRules,
     SelectEmptyRbDrive(Option<String>),
     CleanupHistoryBackup { id: String, label: String },
     RollbackHistoryMig { id: String, src: String },

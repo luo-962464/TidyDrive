@@ -474,8 +474,22 @@ impl ArenaTree {
 
     /// Instant `<5 ms` large-file query directly from the in-memory SoA ArenaTree.
     pub fn largest_files_arena(&self, root_filter: Option<&str>, min_mb: u64, limit: usize) -> (Vec<crate::engine::LargeFileItem>, f64) {
+        self.largest_files_arena_aged(root_filter, min_mb, 0, limit)
+    }
+
+    /// Cold-file aware large-file query (`min_age_days > 0` matches files older than N days when `mtime_secs` is present).
+    pub fn largest_files_arena_aged(&self, root_filter: Option<&str>, min_mb: u64, min_age_days: u64, limit: usize) -> (Vec<crate::engine::LargeFileItem>, f64) {
         let t0 = std::time::Instant::now();
         let min_b = min_mb.max(1).saturating_mul(1024 * 1024);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cutoff = if min_age_days > 0 {
+            now_secs.saturating_sub(min_age_days.saturating_mul(86_400))
+        } else {
+            u64::MAX
+        };
         let root_low = root_filter
             .map(|s| s.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase())
             .filter(|s| !s.is_empty() && s != "all");
@@ -485,6 +499,10 @@ impl ArenaTree {
             if self.is_deleted(id) || self.is_dir(id) { continue; }
             let sz = self.size[i];
             if sz < min_b { continue; }
+            if min_age_days > 0 {
+                let mt = self.mtime_secs[i];
+                if mt == 0 || mt > cutoff { continue; }
+            }
             if let Some(ref rl) = root_low {
                 let fp = self.node_full_path(id).to_lowercase();
                 if !fp.starts_with(rl.as_str()) { continue; }

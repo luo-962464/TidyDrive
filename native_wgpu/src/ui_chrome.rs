@@ -175,6 +175,43 @@ impl App {
             sc.hits.push(HitBox { rect: cls_r, action: HitAction::DismissToast });
         }
 
+        // ─── FLOATING STAGING BASKET BAR (CROSS-PAGE) ───
+        if !self.basket.is_empty() && self.modal.is_none() {
+            let total_b: u64 = self.basket.iter().map(|b| b.bytes).sum();
+            let fab_reserve = if self.nav != 4 { 118.0 } else { 24.0 };
+            let bar_w = (log_w - sb_w - fab_reserve - 28.0).clamp(320.0, 520.0);
+            let bar_y = if self.toast.is_some() { log_h - 90.0 } else { log_h - 52.0 };
+            let bx = sb_w + 18.0 + ((log_w - sb_w - fab_reserve - 28.0 - bar_w).max(0.0) * 0.5);
+            let br = [bx, bar_y, bar_w, 36.0];
+            sc.ov_i.push(GlassInstance {
+                rect: br,
+                radii: [18.0; 4],
+                fill: if self.dark_mode { rgba(22, 28, 44, 0.96) } else { rgba(255, 255, 255, 0.97) },
+                border: sc.t.blue_f,
+                glass: [1.0, 1.2, 22.0, if self.dark_mode { 0.48 } else { 0.22 }],
+                meta: [0.0, 6.0, 0.0, 1.0],
+            });
+            let blbl = if i18n::is_en(&self.lang) {
+                format!("Basket: {} · {}", self.basket.len(), engine::fmt_bytes(total_b))
+            } else {
+                format!("待处理篮子：{} 项 · {}", self.basket.len(), engine::fmt_bytes(total_b))
+            };
+            sc.ov_t.push(TextItem { text: fit_single_line(&blbl, bar_w - 236.0, 11.6, false), x: br[0] + 15.0, y: br[1] + 9.5, max_w: bar_w - 236.0, size: 11.6, line_h: 17.0, bold: true, color: sc.t.fg1, align_right: false });
+            let clr_r = [br[0] + br[2] - 58.0, br[1] + 5.0, 48.0, 26.0];
+            let hold_r = [clr_r[0] - 78.0, br[1] + 5.0, 72.0, 26.0];
+            let rec_r = [hold_r[0] - 90.0, br[1] + 5.0, 84.0, 26.0];
+            for (r, lbl, fill, fg, act) in [
+                (clr_r, i18n::tr(&self.lang, "清空", "Clear"), sc.t.btn_fill, sc.t.fg1, HitAction::ClearBasket),
+                (hold_r, i18n::tr(&self.lang, "先存 7 天", "Hold 7d"), sc.t.blue_f, sc.t.white_u, HitAction::BasketHoldAll),
+                (rec_r, i18n::tr(&self.lang, "移入回收站", "Recycle"), sc.t.red_f, sc.t.white_u, HitAction::BasketRecycleAll),
+            ] {
+                sc.ov_i.push(GlassInstance { rect: r, radii: [8.0; 4], fill, border: sc.t.subtle_border, glass: [0.0; 4], meta: [0.0; 4] });
+                let ew = est_text_w(lbl, 11.0);
+                sc.ov_t.push(TextItem { text: lbl.into(), x: r[0] + (r[2] - ew) * 0.5, y: r[1] + 5.5, max_w: r[2], size: 11.0, line_h: 15.0, bold: true, color: fg, align_right: false });
+                sc.hits.push(HitBox { rect: r, action: act });
+            }
+        }
+
         // ─── FLOATING AI QUICK FAB (BOTTOM-RIGHT, ALL PAGES EXCEPT AI) ───
         if self.nav != 4 && self.modal.is_none() {
             let fab_lbl = i18n::tr(&self.lang, "AI 助手", "AI Help");

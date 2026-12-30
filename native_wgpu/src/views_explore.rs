@@ -7,8 +7,10 @@ impl App {
         let l = self.lang.as_str();
         sc.text(false, i18n::tr(l, "文件整理", "Files & Dups"), mx, 26.0, 320.0, 25.0, true, sc.t.fg1, false);
         let top_sub = match self.exp_sub {
-            ExpSub::Large => i18n::tr(l, "大文件：找出单个最占地方的文件（默认自动隐藏游戏与软件本体，防止误删）", "Large Files: biggest single files (games & installed apps hidden by default for safety)"),
+            ExpSub::Large => i18n::tr(l, "大文件：找出单个最占地方的文件（支持按冷文件时间筛选，默认隐藏游戏/软件）", "Large Files: biggest files with cold-file age filter (apps/games hidden by default)"),
             ExpSub::Dups => i18n::tr(l, "找重复：找出存了多份、一模一样的多余副本（每组自动留 1 份，默认跳过软件/游戏）", "Duplicates: identical extra copies wasting space (keeps ≥1 copy, skips apps/games by default)"),
+            ExpSub::Similar => i18n::tr(l, "相似照片：视觉相似度匹配连拍/缩略重复图（默认仅扫 Pictures，绝不碰游戏素材）", "Similar Photos: perceptual dHash finder (Pictures only by default; game assets blocked)"),
+            ExpSub::Hygiene => i18n::tr(l, "清卫生：安全排查空文件夹与失效快捷方式（自动跳过工程目录/软件/系统路径）", "Hygiene: safe empty folders & broken shortcuts (skips code, app & OS dirs)"),
             _ => i18n::tr(l, "搜文件：按文件名、后缀或最近修改时间快速查找全盘文件", "Search: find files by name, extension, or recent modified time"),
         };
         sc.text(false, fit_single_line(top_sub, (mw - 180.0).max(260.0), 12.2, false), mx, 60.0, (mw - 180.0).max(260.0), 12.2, false, sc.t.fg2, false);
@@ -39,11 +41,13 @@ impl App {
         sc.btn(false, [cx - 60.0, top_card[1] + 12.0, 56.0, 30.0], i18n::tr(l, "浏览", "Dir"), 0, false, HitAction::BrowseInto(FocusField::ExpRoot));
         sc.text_input(false, [px, top_card[1] + 12.0, (pw - chip_w - 68.0).max(140.0), 30.0], FocusField::ExpRoot, &self.exp_root, i18n::tr(l, "输入目录路径或选右侧盘符", "Enter folder path or pick a drive"), false, self.input.caret_bytes);
 
-        let dup_tab = if self.dup_groups.is_empty() { i18n::tr(l, "找重复", "Duplicates").into() } else { format!("{} ({})", i18n::tr(l, "重复", "Dups"), self.dup_groups.len()) };
+        let dup_tab = if self.dup_groups.is_empty() { i18n::tr(l, "找重复", "Dups").into() } else { format!("{} ({})", i18n::tr(l, "重复", "Dups"), self.dup_groups.len()) };
         let seg_w_exp = sc.seg_bar(px, top_card[1] + 54.0, 31.0, &[
-            (i18n::tr(l, "大文件", "Large"), 76.0, self.exp_sub == ExpSub::Large, HitAction::ExpSub(ExpSub::Large)),
-            (dup_tab.as_str(), 94.0, self.exp_sub == ExpSub::Dups, HitAction::ExpSub(ExpSub::Dups)),
-            (i18n::tr(l, "搜文件", "Search"), 74.0, self.exp_sub == ExpSub::Search, HitAction::ExpSub(ExpSub::Search)),
+            (i18n::tr(l, "大文件", "Large"), 58.0, self.exp_sub == ExpSub::Large, HitAction::ExpSub(ExpSub::Large)),
+            (dup_tab.as_str(), 76.0, self.exp_sub == ExpSub::Dups, HitAction::ExpSub(ExpSub::Dups)),
+            (i18n::tr(l, "相似图", "Photos"), 60.0, self.exp_sub == ExpSub::Similar, HitAction::ExpSub(ExpSub::Similar)),
+            (i18n::tr(l, "搜文件", "Search"), 58.0, self.exp_sub == ExpSub::Search, HitAction::ExpSub(ExpSub::Search)),
+            (i18n::tr(l, "清卫生", "Clean"), 58.0, self.exp_sub == ExpSub::Hygiene, HitAction::ExpSub(ExpSub::Hygiene)),
         ]);
 
         let right_x = px + seg_w_exp + 10.0;
@@ -71,6 +75,16 @@ impl App {
                 tx += bw + 5.0;
             }
             sc.btn(false, [ex - 88.0, top_card[1] + 54.0, 88.0, 31.0], if self.large_busy { i18n::tr(l, "停止", "Stop") } else { i18n::tr(l, "扫大文件", "Scan") }, if self.large_busy { 3 } else { 1 }, false, if self.large_busy { HitAction::CancelScans } else { HitAction::ScanLarge });
+        } else if self.exp_sub == ExpSub::Similar {
+            if !compact_exp {
+                sc.text(false, i18n::tr(l, "默认扫 Pictures（可在上方指定用户文件夹）", "Scans Pictures by default (or pick a folder above)"), right_x, top_card[1] + 61.0, (ex - right_x - 116.0).max(80.0), 11.2, false, sc.t.fg2, false);
+            }
+            sc.btn(false, [ex - 104.0, top_card[1] + 54.0, 104.0, 31.0], if self.sim_busy { i18n::tr(l, "扫描中...", "Scanning") } else { i18n::tr(l, "扫相似图", "Scan Photos") }, 1, false, HitAction::ScanSimilarPhotos);
+        } else if self.exp_sub == ExpSub::Hygiene {
+            if !compact_exp {
+                sc.text(false, i18n::tr(l, "默认查桌面/下载/文档的空文件夹和坏快捷方式", "Scans Desktop/Downloads/Docs for empty dirs & broken .lnk"), right_x, top_card[1] + 61.0, (ex - right_x - 116.0).max(80.0), 11.2, false, sc.t.fg2, false);
+            }
+            sc.btn(false, [ex - 104.0, top_card[1] + 54.0, 104.0, 31.0], if self.hygiene_busy { i18n::tr(l, "扫描中...", "Scanning") } else { i18n::tr(l, "开始体检", "Scan Hygiene") }, 1, false, HitAction::ScanHygiene);
         } else if self.exp_sub == ExpSub::Tree {
             sc.btn(false, [ex - 96.0, top_card[1] + 54.0, 96.0, 31.0], if self.exp_tree_busy { i18n::tr(l, "停止", "Stop") } else { i18n::tr(l, "刷新目录树", "Refresh") }, if self.exp_tree_busy { 3 } else { 1 }, false, if self.exp_tree_busy { HitAction::CancelScans } else { HitAction::ExpDrill(self.exp_tree_path.clone()) });
         } else {
@@ -111,7 +125,7 @@ impl App {
             } else {
                 sc.shimmer(px, list_top - 2.0, pw, time);
             }
-        } else if self.large_busy || self.search_busy || self.index_busy || self.exp_tree_busy {
+        } else if self.large_busy || self.search_busy || self.index_busy || self.exp_tree_busy || self.sim_busy || self.hygiene_busy {
             sc.shimmer(px, list_top - 2.0, pw, time);
         }
 
@@ -205,12 +219,18 @@ impl App {
                     format!("{} {} ≥ {} MB ({:.0} ms)", i18n::tr(l, "找到大文件", "Large files:"), shown.len(), self.large_min_mb, self.large_ms)
                 };
                 let tgl_lbl = if self.exp_show_apps_games {
-                    i18n::tr(l, "隐藏游戏/软件", "Hide Apps/Games")
+                    i18n::tr(l, "隐藏游戏/软件", "Hide Apps")
                 } else {
-                    i18n::tr(l, "显示游戏/软件", "Show Apps/Games")
+                    i18n::tr(l, "显示游戏/软件", "Show Apps")
                 };
-                let tgl_w = est_text_w(tgl_lbl, 11.2) + 20.0;
-                sc.text(false, fit_single_line(&hdr_msg, (pw - tgl_w - 20.0).max(160.0), 11.6, false), px, c2[1] + 15.0, (pw - tgl_w - 20.0).max(160.0), 11.6, false, if hidden_cnt > 0 { sc.t.green_u } else { sc.t.fg2 }, false);
+                let tgl_w = est_text_w(tgl_lbl, 11.2) + 28.0;
+                let age_total_w = 198.0_f32;
+                sc.text(false, fit_single_line(&hdr_msg, (pw - tgl_w - age_total_w - 28.0).max(110.0), 11.4, false), px, c2[1] + 15.0, (pw - tgl_w - age_total_w - 28.0).max(110.0), 11.4, false, if hidden_cnt > 0 { sc.t.green_u } else { sc.t.fg2 }, false);
+                let mut ax = c2[0] + c2[2] - 20.0 - tgl_w - age_total_w - 8.0;
+                for (days, albl, aw) in [(0u64, i18n::tr(l, "全部", "All"), 42.0), (90, ">90d", 46.0), (180, ">180d", 52.0), (365, ">1y", 42.0)] {
+                    sc.btn(false, [ax, c2[1] + 10.0, aw, 27.0], albl, 0, self.large_cold_days == days, HitAction::SetLargeColdDays(days));
+                    ax += aw + 4.0;
+                }
                 sc.btn(false, [c2[0] + c2[2] - 20.0 - tgl_w, c2[1] + 10.0, tgl_w, 27.0], tgl_lbl, 0, self.exp_show_apps_games, HitAction::ToggleShowAppsGames);
 
                 let row_h = 58.0;
@@ -234,13 +254,17 @@ impl App {
                     let bx_end = c2[0] + c2[2] - 28.0;
                     let can_bin = safety.allow_recycle && self.is_safe_ui(&it.path);
                     if can_bin {
-                        sc.btn(true, [bx_end - 62.0, ry + 14.0, 62.0, 29.0], i18n::tr(l, "回收站", "Bin"), 3, false, HitAction::AskRecycleSingle { path: it.path.clone(), action: "clean_file".into(), label: it.name.clone(), tag: "large" });
-                        sc.btn(true, [bx_end - 118.0, ry + 14.0, 50.0, 29.0], i18n::tr(l, "识别", "AI"), 0, false, HitAction::InspectAi(it.path.clone()));
-                        sc.btn(true, [bx_end - 174.0, ry + 14.0, 50.0, 29.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(it.path.clone()));
-                        sc.text(true, engine::fmt_bytes(it.size_bytes), bx_end - 268.0, ry + 20.0, 84.0, 13.0, true, sc.t.fg1, true);
+                        let in_b = self.basket.iter().any(|b| b.path.eq_ignore_ascii_case(&it.path));
+                        sc.btn(true, [bx_end - 60.0, ry + 14.0, 60.0, 29.0], i18n::tr(l, "回收站", "Bin"), 3, false, HitAction::AskRecycleSingle { path: it.path.clone(), action: "clean_file".into(), label: it.name.clone(), tag: "large" });
+                        sc.btn(true, [bx_end - 108.0, ry + 14.0, 42.0, 29.0], if in_b { i18n::tr(l, "✓篮", "✓B") } else { i18n::tr(l, "+篮", "+B") }, 0, in_b, HitAction::AddToBasket { path: it.path.clone(), name: it.name.clone(), bytes: it.size_bytes, tag: "large" });
+                        sc.btn(true, [bx_end - 160.0, ry + 14.0, 46.0, 29.0], i18n::tr(l, "识别", "AI"), 0, false, HitAction::InspectAi(it.path.clone()));
+                        sc.btn(true, [bx_end - 212.0, ry + 14.0, 46.0, 29.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(it.path.clone()));
+                        sc.text(true, engine::fmt_bytes(it.size_bytes), bx_end - 298.0, ry + 20.0, 78.0, 12.8, true, sc.t.fg1, true);
                         let blbl = i18n::tr(l, safety.badge_zh, safety.badge_en);
                         let (bfg, bbg) = if safety.tier == "user_safe" { (sc.t.green_u, rgba(52, 199, 89, 0.14)) } else { (sc.t.amber_u, rgba(255, 159, 10, 0.16)) };
-                        sc.pill(true, bx_end - 368.0, ry + 18.0, 90.0, 22.0, blbl, bfg, bbg, [0.0; 4]);
+                        if pw >= 740.0 {
+                            sc.pill(true, bx_end - 394.0, ry + 18.0, 86.0, 22.0, blbl, bfg, bbg, [0.0; 4]);
+                        }
                     } else {
                         let blbl = i18n::tr(l, safety.badge_zh, safety.badge_en);
                         let bw = (est_text_w(blbl, 10.6) + 16.0).clamp(74.0, 108.0);
@@ -405,13 +429,15 @@ impl App {
                             sc.text(true, ellipsize_head(p, max_chars), path_x, yp + 13.5, path_w, 11.6, false, if is_keep { sc.t.fg1 } else { sc.t.fg2 }, false);
                             sc.row_ctx([px, yp, pw, 44.0], p.clone(), hero_name.to_string(), Some(format!("{role_lbl} · {p}")), true);
                             if !is_keep && safe_p {
-                                sc.btn(true, [bx_end - 56.0, yp + 8.0, 56.0, 27.0], i18n::tr(l, "回收", "Bin"), 3, false, HitAction::AskRecycleSingle { path: p.clone(), action: "clean_file".into(), label: format!("{hero_name} #{}", pi + 1), tag: "dups" });
+                                let in_b = self.basket.iter().any(|b| b.path.eq_ignore_ascii_case(p));
+                                sc.btn(true, [bx_end - 54.0, yp + 8.0, 54.0, 27.0], i18n::tr(l, "回收", "Bin"), 3, false, HitAction::AskRecycleSingle { path: p.clone(), action: "clean_file".into(), label: format!("{hero_name} #{}", pi + 1), tag: "dups" });
+                                sc.btn(true, [bx_end - 100.0, yp + 8.0, 40.0, 27.0], if in_b { i18n::tr(l, "✓篮", "✓B") } else { i18n::tr(l, "+篮", "+B") }, 0, in_b, HitAction::AddToBasket { path: p.clone(), name: hero_name.to_string(), bytes: g.size_bytes, tag: "dups" });
                                 let same_vol = keep_p.get(..2).map(|s| s.to_lowercase()) == p.get(..2).map(|s| s.to_lowercase());
                                 if same_vol && !keep_p.eq_ignore_ascii_case(p) {
-                                    sc.btn(true, [bx_end - 116.0, yp + 8.0, 54.0, 27.0], i18n::tr(l, "合并", "Link"), 0, false, HitAction::HardlinkDup { keep: keep_p.clone(), dup: p.clone() });
-                                    sc.btn(true, [bx_end - 174.0, yp + 8.0, 52.0, 27.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(p.clone()));
+                                    sc.btn(true, [bx_end - 156.0, yp + 8.0, 50.0, 27.0], i18n::tr(l, "合并", "Link"), 0, false, HitAction::HardlinkDup { keep: keep_p.clone(), dup: p.clone() });
+                                    sc.btn(true, [bx_end - 210.0, yp + 8.0, 48.0, 27.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(p.clone()));
                                 } else {
-                                    sc.btn(true, [bx_end - 114.0, yp + 8.0, 52.0, 27.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(p.clone()));
+                                    sc.btn(true, [bx_end - 154.0, yp + 8.0, 48.0, 27.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(p.clone()));
                                 }
                             } else {
                                 sc.btn(true, [bx_end - 52.0, yp + 8.0, 52.0, 27.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(p.clone()));
@@ -453,6 +479,78 @@ impl App {
                     }
                 }
                 self.scroll_max = (total_h + 40.0 - sc.list_clip[3]).max(0.0);
+            }
+            ExpSub::Similar => {
+                let waste: u64 = self.sim_groups.iter().map(|g| g.wasted_bytes).sum();
+                sc.text(false, format!("{} {} · {} {} · {:.0} ms", i18n::tr(l, "相似组", "Groups"), self.sim_groups.len(), i18n::tr(l, "可省", "save"), engine::fmt_bytes(waste), self.sim_ms), px, c2[1] + 15.0, pw - 40.0, 11.8, false, sc.t.fg2, false);
+                let mut yc = list_top - snap_scroll;
+                let mut total_h = 0.0_f32;
+                if self.sim_groups.is_empty() && !self.sim_busy {
+                    sc.text(true, i18n::tr(l, "点右上「扫相似图」即可查找视觉相似的连拍/缩放重复照片（默认仅扫 Pictures，绝不扫游戏/软件资源）。", "Click Scan Photos to find visually similar shots (Pictures only; game/app assets blocked)."), px, list_top + 20.0, pw, 12.2, false, sc.t.fg2, false);
+                }
+                for (gi, g) in self.sim_groups.iter().enumerate() {
+                    total_h += 34.0 + g.items.len() as f32 * 48.0 + 8.0;
+                    if yc + 34.0 >= list_top - 4.0 && yc <= list_bot + 4.0 {
+                        if gi > 0 { sc.divider(true, px, yc, pw); }
+                        sc.pill(true, px, yc + 7.0, 50.0, 20.0, &format!("#{}", gi + 1), sc.t.blue_u, rgba(0, 122, 255, 0.14), [0.0; 4]);
+                        sc.text(true, format!("{} {} · {} {}", g.items.len(), i18n::tr(l, "张相似", "similar"), i18n::tr(l, "可省", "save"), engine::fmt_bytes(g.wasted_bytes)), px + 58.0, yc + 8.0, pw - 80.0, 12.0, true, sc.t.amber_u, false);
+                    }
+                    yc += 34.0;
+                    for it in &g.items {
+                        if yc + 48.0 >= list_top - 4.0 && yc <= list_bot + 4.0 {
+                            let (rfg, rbg, rlbl) = if it.is_keep {
+                                (sc.t.green_u, rgba(52, 199, 89, 0.16), i18n::tr(l, "推荐保留", "Keep"))
+                            } else {
+                                (sc.t.amber_u, rgba(255, 159, 10, 0.16), i18n::tr(l, "相似副本", "Similar"))
+                            };
+                            sc.pill(true, px, yc + 13.0, 66.0, 21.0, rlbl, rfg, rbg, [0.0; 4]);
+                            let res_s = format!("{}×{}", it.width, it.height);
+                            sc.pill(true, px + 72.0, yc + 13.0, 74.0, 21.0, &res_s, sc.t.fg2, sc.t.track, [0.0; 4]);
+                            let tw = (pw - 406.0).max(110.0);
+                            sc.text(true, fit_single_line(&it.name, tw, 12.4, false), px + 154.0, yc + 7.0, tw, 12.4, true, sc.t.fg1, false);
+                            sc.text(true, ellipsize_head(&it.path, (tw / 6.6).max(18.0) as usize), px + 154.0, yc + 25.0, tw, 10.6, false, sc.t.fg3, false);
+                            sc.row_ctx([px, yc, pw, 48.0], it.path.clone(), it.name.clone(), Some(format!("{res_s} · {}", engine::fmt_bytes(it.size_bytes))), true);
+                            let bx_end = c2[0] + c2[2] - 28.0;
+                            sc.text(true, engine::fmt_bytes(it.size_bytes), bx_end - 246.0, yc + 15.0, 74.0, 11.8, true, sc.t.fg1, true);
+                            sc.btn(true, [bx_end - 166.0, yc + 10.0, 48.0, 27.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(it.path.clone()));
+                            if !it.is_keep {
+                                let in_b = self.basket.iter().any(|b| b.path.eq_ignore_ascii_case(&it.path));
+                                sc.btn(true, [bx_end - 112.0, yc + 10.0, 44.0, 27.0], if in_b { i18n::tr(l, "✓篮", "✓B") } else { i18n::tr(l, "+篮", "+B") }, 0, in_b, HitAction::AddToBasket { path: it.path.clone(), name: it.name.clone(), bytes: it.size_bytes, tag: "similar" });
+                                sc.btn(true, [bx_end - 62.0, yc + 10.0, 62.0, 27.0], i18n::tr(l, "回收", "Bin"), 3, false, HitAction::AskRecycleSingle { path: it.path.clone(), action: "clean_file".into(), label: it.name.clone(), tag: "similar" });
+                            }
+                        }
+                        yc += 48.0;
+                    }
+                    yc += 8.0;
+                }
+                self.scroll_max = (total_h + 24.0 - sc.list_clip[3]).max(0.0);
+            }
+            ExpSub::Hygiene => {
+                sc.text(false, format!("{} ({})", i18n::tr(l, "发现空文件夹 / 失效快捷方式", "Empty folders & broken shortcuts"), self.hygiene_items.len()), px, c2[1] + 15.0, pw - 40.0, 11.8, false, sc.t.fg2, false);
+                let row_h = 56.0;
+                self.scroll_max = (self.hygiene_items.len() as f32 * row_h + 16.0 - sc.list_clip[3]).max(0.0);
+                if self.hygiene_items.is_empty() && !self.hygiene_busy {
+                    sc.text(true, i18n::tr(l, "未发现可安全清理的空文件夹或失效快捷方式，非常整洁！", "No safe empty folders or broken shortcuts found — looks spotless!"), px, list_top + 20.0, pw, 12.5, false, sc.t.fg2, false);
+                }
+                for (i, it) in self.hygiene_items.iter().enumerate() {
+                    let ry = sc.snap(list_top + i as f32 * row_h - snap_scroll);
+                    if ry + row_h < list_top - 4.0 || ry > list_bot + 4.0 { continue; }
+                    if i > 0 { sc.divider(true, px, ry, pw); }
+                    let is_lnk = it.kind == "broken_lnk";
+                    let plbl = if is_lnk { i18n::tr(l, "坏快捷方式", "Broken .lnk") } else { i18n::tr(l, "空文件夹", "Empty Dir") };
+                    let (pfg, pbg) = if is_lnk { (sc.t.amber_u, rgba(255, 159, 10, 0.16)) } else { (sc.t.blue_u, rgba(0, 122, 255, 0.14)) };
+                    sc.pill(true, px, ry + 17.0, 74.0, 21.0, plbl, pfg, pbg, [0.0; 4]);
+                    let tw = (pw - 270.0).max(130.0);
+                    sc.text(true, fit_single_line(&it.name, tw, 12.6, false), px + 82.0, ry + 8.0, tw, 12.6, true, sc.t.fg1, false);
+                    sc.text(true, fit_single_line(&format!("{} · {}", it.detail, ellipsize_head(&it.path, 36)), tw, 10.8, false), px + 82.0, ry + 29.0, tw, 10.8, false, sc.t.fg3, false);
+                    sc.row_ctx([px, ry, pw, row_h], it.path.clone(), it.name.clone(), Some(it.detail.clone()), false);
+                    let bx_end = c2[0] + c2[2] - 28.0;
+                    let in_b = self.basket.iter().any(|b| b.path.eq_ignore_ascii_case(&it.path));
+                    let act_kind = "clean_file";
+                    sc.btn(true, [bx_end - 60.0, ry + 13.0, 60.0, 28.0], i18n::tr(l, "回收站", "Bin"), 3, false, HitAction::AskRecycleSingle { path: it.path.clone(), action: act_kind.into(), label: it.name.clone(), tag: "hygiene" });
+                    sc.btn(true, [bx_end - 108.0, ry + 13.0, 42.0, 28.0], if in_b { i18n::tr(l, "✓篮", "✓B") } else { i18n::tr(l, "+篮", "+B") }, 0, in_b, HitAction::AddToBasket { path: it.path.clone(), name: it.name.clone(), bytes: 0, tag: "hygiene" });
+                    sc.btn(true, [bx_end - 160.0, ry + 13.0, 46.0, 28.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(it.path.clone()));
+                }
             }
         }
     }

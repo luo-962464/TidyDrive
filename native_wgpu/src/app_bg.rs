@@ -333,6 +333,7 @@ impl App {
         self.reset_scroll(0.0);
         let root = self.exp_root.clone();
         let min_mb = self.large_min_mb;
+        let min_age_days = self.large_cold_days;
         let allowed = self.app_cfg.allowed_drives.clone();
         let excl = self.exclusions.clone();
         let is_all = root.eq_ignore_ascii_case("ALL") || root.trim().is_empty();
@@ -340,7 +341,7 @@ impl App {
         // Instant <5 ms response from the in-memory ArenaTree when already indexed!
         if let Some(arena) = self.arena.as_ref().filter(|a| !a.is_empty()) {
             let filter = if is_all { None } else { Some(root.as_str()) };
-            let (hits, ms) = arena.largest_files_arena(filter, min_mb, 200);
+            let (hits, ms) = arena.largest_files_arena_aged(filter, min_mb, min_age_days, 200);
             let safe_hits: Vec<LargeFileItem> = hits
                 .into_iter()
                 .filter(|it| {
@@ -350,7 +351,7 @@ impl App {
                     drv_ok && !native_cleanup::hits_user_exclusions(Path::new(&it.path), &excl)
                 })
                 .collect();
-            if !safe_hits.is_empty() {
+            if !safe_hits.is_empty() || min_age_days > 0 {
                 self.large_files = safe_hits;
                 self.large_ms = ms;
                 self.large_busy = false;
@@ -364,17 +365,94 @@ impl App {
         let tx = self.tx.clone();
         let epoch = self.cancel_epoch;
         thread::spawn(move || {
+            let age_filter = |mut items: Vec<LargeFileItem>| -> Vec<LargeFileItem> {
+                if min_age_days == 0 {
+                    return items;
+                }
+                let cutoff = std::time::SystemTime::now()
+                    .checked_sub(std::time::Duration::from_secs(min_age_days.saturating_mul(86_400)));
+                if let Some(cut) = cutoff {
+                    items.retain(|it| {
+                        std::fs::metadata(&it.path)
+                            .and_then(|m| m.modified())
+                            .is_ok_and(|mt| mt <= cut)
+                    });
+                }
+                items
+            };
             if is_all {
                 let drives: Vec<String> = win_native::list_fixed_drives()
                     .into_iter()
                     .filter(|d| allowed.is_empty() || allowed.iter().any(|a| a.eq_ignore_ascii_case(d)))
                     .collect();
                 let (all, ms) = engine::scan_large_files_multi_opts(&drives, min_mb, 80, &excl, Some(&cancel));
-                let _ = tx.send(BgMsg::Large { epoch, items: all, elapsed_ms: ms });
+                let _ = tx.send(BgMsg::Large { epoch, items: age_filter(all), elapsed_ms: ms });
             } else {
                 let (items, elapsed_ms) = engine::scan_large_files_opts(Path::new(&root), min_mb, 60, &excl, Some(&cancel));
-                let _ = tx.send(BgMsg::Large { epoch, items, elapsed_ms });
+                let _ = tx.send(BgMsg::Large { epoch, items: age_filter(items), elapsed_ms });
             }
+        });
+    }
+
+    pub(crate) fn spawn_similar_photos(&mut self) {
+        self.sim_busy = true;
+        self.reset_scroll(0.0);
+        let root_in = self.exp_root.trim().to_string();
+        let scan_dir = if !root_in.is_empty() && !root_in.eq_ignore_ascii_case("ALL") && Path::new(&root_in).is_dir() {
+            PathBuf::from(root_in)
+        } else if let Ok(prof) = std::env::var("USERPROFILE") {
+            let pic = PathBuf::from(&prof).join("Pictures");
+            if pic.is_dir() { pic } else { PathBuf::from(prof).join("Downloads") }
+        } else {
+            PathBuf::from(format!("{}\\", self.active_drive))
+        };
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let (groups, elapsed_ms) = media_sim::scan_similar_photos(&scan_dir, 6, 320, Some(&cancel));
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::SimilarPhotos { groups, elapsed_ms });
+            }
+        });
+    }
+
+    pub(crate) fn spawn_hygiene(&mut self) {
+        self.hygiene_busy = true;
+        self.reset_scroll(0.0);
+        let root_in = self.exp_root.trim().to_string();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut items = Vec::new();
+            if !root_in.is_empty() && !root_in.eq_ignore_ascii_case("ALL") && Path::new(&root_in).is_dir() {
+                let p = Path::new(&root_in);
+                items.extend(v24_features::scan_broken_shortcuts_safe(p, 60));
+                items.extend(v24_features::scan_empty_folders_safe(p, 120));
+            } else if let Ok(prof) = std::env::var("USERPROFILE") {
+                let desk = PathBuf::from(&prof).join("Desktop");
+                let dl = PathBuf::from(&prof).join("Downloads");
+                let docs = PathBuf::from(&prof).join("Documents");
+                if desk.is_dir() {
+                    items.extend(v24_features::scan_broken_shortcuts_safe(&desk, 40));
+                    items.extend(v24_features::scan_empty_folders_safe(&desk, 40));
+                }
+                if dl.is_dir() {
+                    items.extend(v24_features::scan_broken_shortcuts_safe(&dl, 20));
+                    items.extend(v24_features::scan_empty_folders_safe(&dl, 60));
+                }
+                if docs.is_dir() {
+                    items.extend(v24_features::scan_empty_folders_safe(&docs, 60));
+                }
+            }
+            let _ = tx.send(BgMsg::HygieneDone { items });
+        });
+    }
+
+    pub(crate) fn spawn_health_meta(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let drives = v24_features::query_drive_health_infos();
+            let hidden = v24_features::scan_hidden_system_space();
+            let _ = tx.send(BgMsg::HealthMeta { drives, hidden });
         });
     }
 
@@ -904,7 +982,7 @@ impl App {
         self.bd_busy || self.cat_hotspot_busy || self.suspects_busy || self.apps_busy || self.cache_busy || self.orphans_busy || self.large_busy
             || self.dup_busy || self.search_busy || self.index_busy || self.exp_tree_busy
             || self.hot_cold_busy || self.mig_busy || self.junctions_busy || self.mig_backups_busy || self.ai_busy
-            || self.heur_busy || self.judge_busy
+            || self.heur_busy || self.judge_busy || self.sim_busy || self.hygiene_busy
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -1331,6 +1409,37 @@ impl App {
                         self.spawn_large();
                     }
                 }
+                BgMsg::SimilarPhotos { groups, elapsed_ms } => {
+                    let n = groups.len();
+                    self.sim_groups = groups;
+                    self.sim_ms = elapsed_ms;
+                    self.sim_busy = false;
+                    self.toast(
+                        if i18n::is_en(&self.lang) {
+                            format!("Found {n} similar photo groups ({elapsed_ms:.0} ms)")
+                        } else {
+                            format!("找到 {n} 组相似照片（{elapsed_ms:.0} ms，已跳过游戏和软件素材）")
+                        },
+                        false,
+                    );
+                }
+                BgMsg::HygieneDone { items } => {
+                    let n = items.len();
+                    self.hygiene_items = items;
+                    self.hygiene_busy = false;
+                    self.toast(
+                        if i18n::is_en(&self.lang) {
+                            format!("Hygiene scan complete: {n} items")
+                        } else {
+                            format!("卫生检查完成：发现 {n} 个空文件夹或失效快捷方式")
+                        },
+                        false,
+                    );
+                }
+                BgMsg::HealthMeta { drives, hidden } => {
+                    self.drive_health = drives;
+                    self.hidden_space = hidden;
+                }
                 BgMsg::RulepackSynced(res) => {
                     self.rulepack_busy = false;
                     match res {
@@ -1526,6 +1635,13 @@ impl App {
                     else if tag == "large" { self.spawn_large(); }
                     else if tag == "exp_tree" { let p = self.exp_tree_path.clone(); self.spawn_exp_tree(&p); }
                     else if tag == "mig_bak" { self.spawn_mig_history(); }
+                    else if tag == "basket" {
+                        let skip_set: HashSet<String> = skipped.iter().map(|(p, _)| p.to_lowercase()).collect();
+                        self.basket.retain(|b| skip_set.contains(&b.path.to_lowercase()));
+                        if self.nav == 2 && self.exp_sub == ExpSub::Large { self.spawn_large(); }
+                        else if self.nav == 2 && self.exp_sub == ExpSub::Similar { self.spawn_similar_photos(); }
+                        else if self.nav == 2 && self.exp_sub == ExpSub::Hygiene { self.spawn_hygiene(); }
+                    }
                     else if self.nav == 0 {
                         let d = self.active_drive.clone();
                         self.spawn_breakdown(&d);
@@ -1563,6 +1679,8 @@ impl App {
                 ExpSub::Large => self.spawn_large(),
                 ExpSub::Tree => { let p = self.exp_tree_path.clone(); self.spawn_exp_tree(&p); }
                 ExpSub::Dups => self.spawn_dups(),
+                ExpSub::Similar => self.spawn_similar_photos(),
+                ExpSub::Hygiene => self.spawn_hygiene(),
             },
             FocusField::DupRef => {
                 self.recompute_dup_selection();
