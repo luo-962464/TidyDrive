@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>页面未找到 — TidyDrive</title>
   <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d11" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="/favicon.ico" type="image/x-icon">
   <script>
     (function () {
@@ -18,11 +20,11 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <main class="container" style="min-height: 82vh; display: flex; align-items: center; justify-content: center; text-align: center; padding: 48px 16px;">
+  <main class="container not-found">
     <div>
-      <p style="font-family: var(--font-mono); font-size: 13px; color: var(--primary); font-weight: 600; margin: 0 0 8px;">404</p>
-      <h1 style="font-size: 32px; margin: 0 0 10px;">这个页面不存在</h1>
-      <p style="color: var(--text-secondary); margin: 0 0 24px; font-size: 15px;">可能链接输错了，或者旧地址已调整。</p>
+      <p class="not-found-code">404</p>
+      <h1>这个页面不存在</h1>
+      <p class="not-found-desc">可能链接输错了，或者旧地址已调整。</p>
       <div class="cta-row">
         <a class="btn btn-primary btn-lg" href="/">返回 TidyDrive 首页</a>
         <a class="btn btn-outline btn-lg" href="https://github.com/luo-962464/TidyDrive/releases" target="_blank" rel="noopener">查看 Release</a>

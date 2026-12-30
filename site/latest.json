@@ -4,11 +4,11 @@
   "version": "2.3.0",
   "releasedAt": "2026-12-29",
   "fileName": "TidyDrive-Glass-win64.exe",
-  "fileSizeBytes": 5456384,
-  "fileSizeLabel": "5.20 MB",
+  "fileSizeBytes": 5640704,
+  "fileSizeLabel": "5.38 MB",
   "systemReq": "Windows 10 / 11 (x64)",
-  "sha256": "37FAF054E51FF8821B1F1ED254EE72262B3B620FD659005EDE5291FEE0F91D92",
-  "sha256Note": "当前为本地 v2.3.0 构建参考校验值；以 GitHub Release 附件 SHA256SUMS-native.txt 为最终依据",
+  "sha256": "C335A1BCA04DC0CBCC0FE1AB040889E86B8E1C0AAD1E833A50FCB5B5B062CE5D",
+  "sha256Note": "与 GitHub Release v2.3.0 官方附件 SHA256SUMS-native.txt 一致",
   "downloads": {
     "cnMirror": "",
     "cnMirrorLabel": "国内高速下载（CNB 镜像）",
@@ -21,7 +21,7 @@
     "demoVideo": "./assets/demo-v2.3.mp4"
   },
   "changelog": [
-    "纯 Rust + wgpu 原生 GPU 液态玻璃界面（约 5.20 MB 单文件，零运行库依赖）",
+    "纯 Rust + wgpu 原生 GPU 液态玻璃界面（约 5.38 MB 单文件，零运行库依赖）",
     "新增「7 天暂存箱」：不确定的大缓存可先观察 7 天，随时放回原位",
     "首页一键体检清理，所有常规清理默认先送入 Windows 回收站",
     "同盘重复文件支持硬链接合并，大文件夹搬家内置 5 项安全检查与一键搬回"

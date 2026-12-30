@@ -25,6 +25,21 @@
       lastTriggerEl = null;
     }
   };
+  const trapModalTab = (modalEl, e) => {
+    if (!modalEl || modalEl.hidden || e.key !== 'Tab') return;
+    const focusables = [...modalEl.querySelectorAll('a[href], button:not([disabled]), video[controls], [tabindex]:not([tabindex="-1"])')]
+      .filter((el) => el.offsetParent !== null);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -48,8 +63,10 @@
         ta.remove();
       }
       showToast(successMsg || '已复制');
+      return true;
     } catch {
       showToast('复制失败，请手动选中复制');
+      return false;
     }
   }
 
@@ -117,8 +134,9 @@
     });
   }
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      if (lightbox && !lightbox.hidden) closeLightbox();
+    if (lightbox && !lightbox.hidden) {
+      if (e.key === 'Escape') closeLightbox();
+      else trapModalTab(lightbox, e);
     }
   });
 
@@ -136,10 +154,26 @@
     btn.addEventListener('click', () => copyText(window.location.href, '已复制链接，请在电脑浏览器打开'));
   });
 
+  const flashCopiedButton = (btn) => {
+    if (!btn || !btn.classList.contains('copy-btn')) return;
+    if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+    btn.textContent = '✓ 已复制';
+    btn.classList.add('copied');
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {
+      btn.textContent = btn.dataset.origLabel;
+      btn.classList.remove('copied');
+    }, 1600);
+  };
+
   document.querySelectorAll('[data-copy-target]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = document.getElementById(btn.dataset.copyTarget);
-      if (target) copyText(target.textContent.trim(), btn.dataset.copyMsg || '已复制');
+      if (target) {
+        copyText(target.textContent.trim(), btn.dataset.copyMsg || '已复制').then((ok) => {
+          if (ok) flashCopiedButton(btn);
+        });
+      }
     });
   });
 
@@ -305,6 +339,17 @@
   if (demoVideo && videoError) {
     demoVideo.addEventListener('error', () => { videoError.hidden = false; });
   }
+  const chapterChips = [...document.querySelectorAll('.chapter-chip[data-open-video]')];
+  if (demoVideo && chapterChips.length) {
+    demoVideo.addEventListener('timeupdate', () => {
+      const t = demoVideo.currentTime || 0;
+      let activeIdx = -1;
+      chapterChips.forEach((chip, i) => {
+        if (t >= Number(chip.dataset.openVideo || 0)) activeIdx = i;
+      });
+      chapterChips.forEach((chip, i) => chip.classList.toggle('active', i === activeIdx));
+    });
+  }
   document.querySelectorAll('[data-open-video]').forEach((btn) => {
     btn.addEventListener('click', () => openVideoAt(Number(btn.dataset.openVideo || 0), btn));
   });
@@ -313,8 +358,30 @@
     if (e.target === videoModal) closeVideoModal();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && videoModal && !videoModal.hidden) closeVideoModal();
+    if (videoModal && !videoModal.hidden) {
+      if (e.key === 'Escape') closeVideoModal();
+      else trapModalTab(videoModal, e);
+    }
   });
+
+  // Navbar active section scrollspy
+  const navLinks = [...document.querySelectorAll('.nav-links a[href^="#"]')];
+  if ('IntersectionObserver' in window && navLinks.length) {
+    const map = new Map(navLinks.map((a) => [a.getAttribute('href').slice(1), a]));
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          navLinks.forEach((a) => a.classList.remove('active'));
+          const hit = map.get(entry.target.id);
+          if (hit) hit.classList.add('active');
+        }
+      });
+    }, { rootMargin: '-25% 0px -60% 0px', threshold: 0 });
+    map.forEach((_, id) => {
+      const el = document.getElementById(id);
+      if (el) io.observe(el);
+    });
+  }
 
   // Non-blocking post-download GitHub Star nudge (at most once per session once dismissed)
   const starNudge = document.getElementById('star-nudge');

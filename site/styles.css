@@ -183,8 +183,13 @@ a {
   transition: color 0.15s ease;
 }
 
-.nav-links a:hover {
+.nav-links a:hover,
+.nav-links a.active {
   color: var(--text);
+}
+
+.nav-links a.active {
+  font-weight: 600;
 }
 
 .nav-right {
@@ -693,6 +698,11 @@ h1, h2, h3 {
   flex-shrink: 0;
 }
 
+.copy-btn.copied {
+  color: var(--check-color);
+  border-color: var(--check-color);
+}
+
 .copy-btn:hover {
   background: var(--bg-subtle);
 }
@@ -708,6 +718,7 @@ h1, h2, h3 {
   color: var(--primary);
   text-decoration: underline;
   text-underline-offset: 2px;
+  white-space: nowrap;
 }
 
 .panel-actions {
@@ -1197,10 +1208,16 @@ pre.code {
   font-weight: 600;
 }
 
-.chapter-chip:hover {
+.chapter-chip:hover,
+.chapter-chip.active {
   border-color: var(--primary-border);
   background: var(--primary-soft);
   color: var(--text);
+}
+
+.chapter-chip.active {
+  border-color: var(--primary);
+  font-weight: 600;
 }
 
 /* Theater Video Modal */
@@ -1303,6 +1320,34 @@ pre.code {
 
 .lightbox-close:hover {
   background: rgba(15, 20, 32, 0.92);
+}
+
+.not-found {
+  min-height: 82vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 48px 16px;
+}
+
+.not-found-code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--primary);
+  font-weight: 600;
+  margin: 0 0 8px;
+}
+
+.not-found h1 {
+  font-size: 32px;
+  margin: 0 0 10px;
+}
+
+.not-found-desc {
+  color: var(--text-secondary);
+  margin: 0 0 24px;
+  font-size: 15px;
 }
 
 /* Footer */
@@ -1456,6 +1501,11 @@ footer {
   .context-banner {
     flex-direction: column;
     align-items: flex-start;
+  }
+  details.dev-drawer summary small {
+    display: block;
+    margin-left: 0;
+    margin-top: 2px;
   }
 }
 
