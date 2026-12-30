@@ -9,8 +9,8 @@
   <meta property="og:description" content="5.41 MB 单文件免安装 Windows 磁盘整理工具，看得清、不误删、搬得走，MIT 开源免费。">
   <meta property="og:type" content="website">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#eef3fa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#060911" media="(prefers-color-scheme: dark)">
   <link rel="canonical" href="https://tidydrive.aililuo.xyz/">
   <meta property="og:url" content="https://tidydrive.aililuo.xyz/">
   <meta property="og:image" content="https://tidydrive.aililuo.xyz/assets/og-cover.jpg">
@@ -138,17 +138,19 @@
               <span class="compare-hint">左右拖动中缝实时对比</span>
               <span class="compare-label dark">深色外观</span>
             </div>
-            <div id="compare-window" class="compare-window">
-              <img id="hero-shot" data-light="./assets/overview-light.webp" data-dark="./assets/overview-dark.webp" src="./assets/overview-light.webp" alt="TidyDrive 浅色模式实机主界面" width="1550" height="1025" fetchpriority="high">
-              <div class="compare-overlay" aria-hidden="true">
-                <img src="./assets/overview-dark.webp" alt="TidyDrive 深色模式实机主界面" width="1550" height="1025">
+            <div class="compare-bezel">
+              <div id="compare-window" class="compare-window">
+                <img id="hero-shot" data-light="./assets/overview-light.webp" data-dark="./assets/overview-dark.webp" src="./assets/overview-light.webp" alt="TidyDrive 浅色模式实机主界面" width="1550" height="1025" fetchpriority="high">
+                <div class="compare-overlay" aria-hidden="true">
+                  <img src="./assets/overview-dark.webp" alt="TidyDrive 深色模式实机主界面" width="1550" height="1025">
+                </div>
+                <div class="compare-divider" aria-hidden="true">
+                  <span class="compare-knob">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m10 7-5 5 5 5m4-10 5 5-5 5"/></svg>
+                  </span>
+                </div>
+                <input id="compare-range" class="compare-range" type="range" min="0" max="100" value="50" aria-label="左右拖动对比浅色与深色界面">
               </div>
-              <div class="compare-divider" aria-hidden="true">
-                <span class="compare-knob">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m10 7-5 5 5 5m4-10 5 5-5 5"/></svg>
-                </span>
-              </div>
-              <input id="compare-range" class="compare-range" type="range" min="0" max="100" value="50" aria-label="左右拖动对比浅色与深色界面">
             </div>
             <figcaption class="stage-caption">
               <span>实机截图 · 原生 GPU 液态玻璃界面（浅色 / 深色双主题）</span>
