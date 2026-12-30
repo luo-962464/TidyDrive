@@ -454,13 +454,11 @@
         appendSafeLink(metaLinks, dl.githubReleasePage, '全部版本');
       } else {
         const meta = document.getElementById('hero-meta');
-        const dlBadge = document.getElementById('dl-count-badge');
         if (meta) {
           meta.textContent = '';
           const span = document.createElement('span');
           span.textContent = `${data.fileName || 'TidyDrive-Glass-win64.exe'} · ${size || '5.41 MB'} · 免安装`;
           meta.appendChild(span);
-          if (dlBadge) meta.appendChild(dlBadge);
           appendSafeLink(meta, dl.githubRelease, 'GitHub 备链');
           if (dl.backupPan) appendSafeLink(meta, dl.backupPan, '网盘备用');
           appendSafeLink(meta, dl.githubReleasePage, '全部版本');
@@ -629,20 +627,13 @@
     });
   });
 
-  // Optional live GitHub star count + total release downloads (30-min localStorage cache)
+  // Optional live GitHub star count (30-min localStorage cache)
   const renderStarCount = (count) => {
     if (typeof count === 'number' && count > 0) {
       document.querySelectorAll('[data-star-count]').forEach((el) => {
         el.textContent = count.toLocaleString('en-US');
         el.hidden = false;
       });
-    }
-  };
-  const renderDownloadCount = (count) => {
-    const el = document.getElementById('dl-count-badge');
-    if (el && typeof count === 'number' && count > 0) {
-      el.textContent = `累计下载 ${count.toLocaleString('en-US')} 次`;
-      el.hidden = false;
     }
   };
   if (window.location.protocol !== 'file:') {
@@ -677,25 +668,6 @@
             writeCache('tidydrive_star_cache', repo.stargazers_count);
             renderStarCount(repo.stargazers_count);
           }
-        })
-        .catch(() => {});
-    }
-
-    const cachedDl = readCache('tidydrive_dl_cache');
-    if (cachedDl !== null) {
-      renderDownloadCount(cachedDl);
-    } else {
-      fetchWithTimeout('https://api.github.com/repos/luo-962464/TidyDrive/releases?per_page=30')
-        .then((rels) => {
-          if (!Array.isArray(rels)) return;
-          const total = rels.reduce((sum, rel) => {
-            const assets = Array.isArray(rel.assets) ? rel.assets : [];
-            return sum + assets
-              .filter((a) => /\.(exe|zip)$/i.test(a.name || ''))
-              .reduce((s, a) => s + (Number(a.download_count) || 0), 0);
-          }, 0);
-          writeCache('tidydrive_dl_cache', total);
-          renderDownloadCount(total);
         })
         .catch(() => {});
     }

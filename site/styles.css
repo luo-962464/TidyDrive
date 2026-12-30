@@ -526,17 +526,6 @@ h1 {
 .hero-meta a { color: var(--link); font-weight: 500; }
 .hero-meta a:hover { text-decoration: underline; text-underline-offset: 2px; }
 
-.dl-count-pill {
-  color: var(--text-secondary);
-  font-weight: 500;
-  padding: 2px 10px;
-  border-radius: 999px;
-  background: var(--glass-pill);
-  border: 1px solid var(--glass-border);
-  font-variant-numeric: tabular-nums;
-}
-.dl-count-pill[hidden] { display: none; }
-
 /* Hero stage: app compare window mounted inside a frosted acrylic bezel */
 .hero-stage { margin: 48px auto 0; max-width: 1012px; }
 
