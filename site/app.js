@@ -1,7 +1,24 @@
 (() => {
   const root = document.documentElement;
   const themeBtns = document.querySelectorAll('[data-set-theme]');
-  const themedImgs = document.querySelectorAll('img[data-light][data-dark]');
+  const themedImgs = document.querySelectorAll('img[data-light][data-dark]:not(#hero-shot)');
+  const compareWindow = document.getElementById('compare-window');
+  const compareRange = document.getElementById('compare-range');
+  const compareReset = document.getElementById('compare-reset');
+  const compareZoom = document.getElementById('compare-zoom');
+  const heroShot = document.getElementById('hero-shot');
+  const setSplit = (pct, smooth = false) => {
+    if (!compareWindow) return;
+    const clamped = Math.max(0, Math.min(100, pct));
+    if (smooth) compareWindow.classList.add('is-smooth');
+    else compareWindow.classList.remove('is-smooth');
+    compareWindow.style.setProperty('--split', `${clamped}%`);
+    if (compareRange) compareRange.value = String(clamped);
+    const lb = document.querySelector('.compare-label.light');
+    const db = document.querySelector('.compare-label.dark');
+    if (lb) lb.style.opacity = clamped < 12 ? '0.35' : '1';
+    if (db) db.style.opacity = clamped > 88 ? '0.35' : '1';
+  };
   const lightbox = document.getElementById('lightbox');
   const lightboxImg = document.getElementById('lightbox-img');
   const lightboxClose = document.getElementById('lightbox-close');
@@ -101,6 +118,196 @@
     btn.addEventListener('click', () => applyTheme(btn.dataset.setTheme, true));
   });
 
+  // #1 Interactive split slider input + reset + zoom button
+  if (compareRange) {
+    compareRange.addEventListener('input', () => setSplit(Number(compareRange.value), false));
+  }
+  if (compareReset) {
+    compareReset.addEventListener('click', () => setSplit(50, true));
+  }
+  if (compareZoom && heroShot) {
+    compareZoom.addEventListener('click', () => {
+      if (!lightbox || !lightboxImg) return;
+      lastTriggerEl = compareZoom;
+      const isDark = root.getAttribute('data-theme') === 'dark';
+      lightboxImg.src = isDark ? './assets/overview-dark.webp' : './assets/overview-light.webp';
+      lightboxImg.alt = isDark ? 'TidyDrive 深色模式实机主界面' : 'TidyDrive 浅色模式实机主界面';
+      lightbox.hidden = false;
+      lockScroll();
+      if (lightboxClose) lightboxClose.focus();
+    });
+  }
+  setSplit(50, false);
+
+  // #2 Interactive C-drive mock scan simulator
+  const simScanBtn = document.getElementById('sim-scan-btn');
+  const simResetBtn = document.getElementById('sim-reset-btn');
+  const simList = document.getElementById('sim-list');
+  const simActions = document.getElementById('sim-actions');
+  const simCleanBtn = document.getElementById('sim-clean-btn');
+  const simVaultBtn = document.getElementById('sim-vault-btn');
+  const simVaultPill = document.getElementById('sim-vault-pill');
+  const simStatus = document.getElementById('sim-status');
+  const simUsageLabel = document.getElementById('sim-usage-label');
+  const simFreeLabel = document.getElementById('sim-free-label');
+  const simSegCache = document.getElementById('sim-seg-cache');
+  const simSegVault = document.getElementById('sim-seg-vault');
+  if (simScanBtn && simList && simActions) {
+    const TOTAL = 200.0;
+    const BASE_USED = 174.7;
+    let cleanedGb = 0;
+    let vaulted = false;
+    const updateMeter = () => {
+      const used = Math.max(100, BASE_USED - cleanedGb);
+      const free = TOTAL - used;
+      const pct = ((used / TOTAL) * 100).toFixed(1);
+      if (simUsageLabel) simUsageLabel.textContent = `已用 ${used.toFixed(1)} GB / ${TOTAL.toFixed(1)} GB（${pct}%）`;
+      if (simFreeLabel) simFreeLabel.textContent = `可用 ${free.toFixed(1)} GB`;
+      const cacheLeft = Math.max(0, 6.2 - cleanedGb);
+      if (simSegCache) simSegCache.style.width = `${(cacheLeft / TOTAL) * 100}%`;
+      if (simSegVault) simSegVault.style.width = vaulted ? '0%' : '2.6%';
+    };
+    simScanBtn.addEventListener('click', () => {
+      simScanBtn.disabled = true;
+      simScanBtn.textContent = '扫描中…';
+      setTimeout(() => {
+        simList.hidden = false;
+        simActions.hidden = false;
+        simScanBtn.hidden = true;
+        if (simResetBtn) simResetBtn.hidden = false;
+        if (simStatus) simStatus.textContent = '已自动勾选 6.2 GB 安全缓存';
+      }, 420);
+    });
+    simCleanBtn?.addEventListener('click', () => {
+      let sum = 0;
+      simList.querySelectorAll('input[data-sim-gb]').forEach((cb) => {
+        if (cb.checked && !cb.disabled) {
+          sum += Number(cb.dataset.simGb || 0);
+          cb.disabled = true;
+          cb.closest('.sim-row')?.classList.add('done');
+        }
+      });
+      if (sum === 0) return;
+      cleanedGb += sum;
+      updateMeter();
+      if (simStatus) simStatus.textContent = `✓ 已模拟移入 Windows 回收站 ${sum.toFixed(1)} GB，随时可找回`;
+      simCleanBtn.disabled = true;
+      showToast(`已模拟释放 ${sum.toFixed(1)} GB（演示）`);
+    });
+    simVaultBtn?.addEventListener('click', () => {
+      vaulted = !vaulted;
+      updateMeter();
+      if (simVaultPill) {
+        simVaultPill.textContent = vaulted ? '暂存中 1/7 天' : '建议先存 7 天';
+        simVaultPill.classList.toggle('safe', vaulted);
+        simVaultPill.classList.toggle('warn', !vaulted);
+      }
+      simVaultBtn.textContent = vaulted ? '模拟放回原位' : '模拟先存 7 天';
+      showToast(vaulted ? '已模拟放入 7 天暂存箱' : '已模拟放回原位');
+    });
+    simResetBtn?.addEventListener('click', () => {
+      cleanedGb = 0;
+      vaulted = false;
+      updateMeter();
+      simList.hidden = true;
+      simActions.hidden = true;
+      simResetBtn.hidden = true;
+      simScanBtn.hidden = false;
+      simScanBtn.disabled = false;
+      simScanBtn.textContent = '模拟扫描 C 盘';
+      if (simCleanBtn) simCleanBtn.disabled = false;
+      if (simVaultBtn) simVaultBtn.textContent = '模拟先存 7 天';
+      if (simVaultPill) {
+        simVaultPill.textContent = '建议先存 7 天';
+        simVaultPill.classList.remove('safe');
+        simVaultPill.classList.add('warn');
+      }
+      simList.querySelectorAll('input[data-sim-gb]').forEach((cb) => {
+        cb.disabled = false;
+        cb.checked = true;
+        cb.closest('.sim-row')?.classList.remove('done');
+      });
+    });
+  }
+
+  // #3 Ultra-subtle Linear-style mouse spotlight
+  if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+    document.querySelectorAll('.spotlight').forEach((card) => {
+      card.addEventListener('pointermove', (e) => {
+        const r = card.getBoundingClientRect();
+        card.style.setProperty('--mx', `${e.clientX - r.left}px`);
+        card.style.setProperty('--my', `${e.clientY - r.top}px`);
+      });
+    });
+  }
+
+  // #4 Thin navbar scroll progress line
+  const headerEl = document.querySelector('.site-header');
+  if (headerEl) {
+    const syncScroll = () => {
+      const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const p = Math.max(0, Math.min(1, window.scrollY / max));
+      headerEl.style.setProperty('--scroll-p', p.toFixed(4));
+    };
+    window.addEventListener('scroll', syncScroll, { passive: true });
+    window.addEventListener('resize', syncScroll, { passive: true });
+    syncScroll();
+  }
+
+  // #5 Keyboard shortcuts: T (theme), D (download), V (video)
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+    const anyModal = (lightbox && !lightbox.hidden) || (videoModal && !videoModal.hidden);
+    if (anyModal) return;
+    const k = e.key.toLowerCase();
+    if (k === 't') {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      applyTheme(next, true);
+      showToast(next === 'dark' ? '已切换至深色模式' : '已切换至浅色模式');
+    } else if (k === 'd') {
+      document.getElementById('download')?.scrollIntoView({ behavior: 'smooth' });
+    } else if (k === 'v') {
+      openVideoAt(0, document.querySelector('[data-open-video="0"]'));
+    }
+  });
+
+  // #6 Subtle scroll reveal + spec count-up
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const runCountUp = (el) => {
+    if (reducedMotion || el.dataset.counted) return;
+    el.dataset.counted = '1';
+    const target = Number(el.dataset.countTo);
+    const decimals = Number(el.dataset.countDecimals || 0);
+    const suffix = el.dataset.countSuffix || '';
+    if (!Number.isFinite(target)) return;
+    const t0 = performance.now();
+    const dur = 680;
+    const step = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = `${(target * eased).toFixed(decimals)}${suffix}`;
+      if (p < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  };
+  const revealEls = document.querySelectorAll('.reveal');
+  if ('IntersectionObserver' in window && !reducedMotion) {
+    const revIo = new IntersectionObserver((entries, obs) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('in-view');
+          entry.target.querySelectorAll('[data-count-to]').forEach(runCountUp);
+          obs.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.05 });
+    revealEls.forEach((el) => revIo.observe(el));
+  } else {
+    revealEls.forEach((el) => el.classList.add('in-view'));
+  }
+
   // Click any real app screenshot to zoom (with scroll lock & focus restore)
   const closeLightbox = () => {
     if (!lightbox || lightbox.hidden) return;
@@ -108,7 +315,7 @@
     unlockScroll();
     restoreFocus();
   };
-  document.querySelectorAll('.app-window img, .feature-media img').forEach((img) => {
+  document.querySelectorAll('.feature-media img').forEach((img) => {
     img.setAttribute('tabindex', '0');
     img.setAttribute('role', 'button');
     const open = () => {
@@ -213,6 +420,13 @@
     }
     if (size) {
       setText('spec-size', size);
+      const specSizeEl = document.getElementById('spec-size');
+      const m = /^(\d+(?:\.\d+)?)\s*(.*)$/.exec(size.trim());
+      if (specSizeEl && m) {
+        specSizeEl.dataset.countTo = m[1];
+        specSizeEl.dataset.countDecimals = (m[1].split('.')[1] || '').length;
+        specSizeEl.dataset.countSuffix = m[2] ? ` ${m[2].trim()}` : '';
+      }
       setText('tbl-size', bytes ? `${size}（${bytes} 字节）` : size);
     }
     if (data.fileName) setText('tbl-file', data.fileName);
@@ -231,15 +445,26 @@
       setText('primary-download-label', dl.cnMirrorLabel || '国内高速下载 Windows 版');
       setText('dl-primary-label', dl.cnMirrorLabel || '国内高速下载');
       setText('dl-source-desc', '主按钮直连国内 CNB 镜像；若异常可改用下方 GitHub 备用直链。');
-      const meta = document.getElementById('hero-meta');
-      if (meta) {
-        meta.textContent = '';
-        const span = document.createElement('span');
-        span.textContent = `${data.fileName || 'TidyDrive-Glass-win64.exe'} · ${size || '5.20 MB'} · 免安装`;
-        meta.appendChild(span);
-        appendSafeLink(meta, dl.githubRelease, 'GitHub 备链');
-        if (dl.backupPan) appendSafeLink(meta, dl.backupPan, '网盘备用');
-        appendSafeLink(meta, dl.githubReleasePage, '全部版本');
+      setText('meta-line', `${data.fileName || 'TidyDrive-Glass-win64.exe'} · ${size || '5.41 MB'} · 免安装`);
+      const metaLinks = document.getElementById('hero-meta-links');
+      if (metaLinks) {
+        metaLinks.textContent = '';
+        appendSafeLink(metaLinks, dl.githubRelease, 'GitHub 备链');
+        if (dl.backupPan) appendSafeLink(metaLinks, dl.backupPan, '网盘备用');
+        appendSafeLink(metaLinks, dl.githubReleasePage, '全部版本');
+      } else {
+        const meta = document.getElementById('hero-meta');
+        const dlBadge = document.getElementById('dl-count-badge');
+        if (meta) {
+          meta.textContent = '';
+          const span = document.createElement('span');
+          span.textContent = `${data.fileName || 'TidyDrive-Glass-win64.exe'} · ${size || '5.41 MB'} · 免安装`;
+          meta.appendChild(span);
+          if (dlBadge) meta.appendChild(dlBadge);
+          appendSafeLink(meta, dl.githubRelease, 'GitHub 备链');
+          if (dl.backupPan) appendSafeLink(meta, dl.backupPan, '网盘备用');
+          appendSafeLink(meta, dl.githubReleasePage, '全部版本');
+        }
       }
       setHref('dl-alt-btn', dl.githubRelease);
       setText('dl-alt-btn', 'GitHub 备链');
@@ -404,7 +629,7 @@
     });
   });
 
-  // Optional live GitHub star count with 30-min localStorage cache (3s timeout, silent fail in China)
+  // Optional live GitHub star count + total release downloads (30-min localStorage cache)
   const renderStarCount = (count) => {
     if (typeof count === 'number' && count > 0) {
       document.querySelectorAll('[data-star-count]').forEach((el) => {
@@ -413,37 +638,66 @@
       });
     }
   };
+  const renderDownloadCount = (count) => {
+    const el = document.getElementById('dl-count-badge');
+    if (el && typeof count === 'number' && count > 0) {
+      el.textContent = `累计下载 ${count.toLocaleString('en-US')} 次`;
+      el.hidden = false;
+    }
+  };
   if (window.location.protocol !== 'file:') {
-    const STAR_CACHE_KEY = 'tidydrive_star_cache';
     const CACHE_TTL = 30 * 60 * 1000;
-    let cached = null;
-    try {
-      const raw = localStorage.getItem(STAR_CACHE_KEY);
-      if (raw) {
+    const readCache = (key) => {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return null;
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.count === 'number' && Date.now() - parsed.ts < CACHE_TTL) {
-          cached = parsed.count;
-        }
-      }
-    } catch {}
-
-    if (cached !== null) {
-      renderStarCount(cached);
-    } else {
+        if (parsed && typeof parsed.count === 'number' && Date.now() - parsed.ts < CACHE_TTL) return parsed.count;
+      } catch {}
+      return null;
+    };
+    const writeCache = (key, count) => {
+      try { localStorage.setItem(key, JSON.stringify({ count, ts: Date.now() })); } catch {}
+    };
+    const fetchWithTimeout = (url) => {
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
-      fetch('https://api.github.com/repos/luo-962464/TidyDrive', ctrl ? { signal: ctrl.signal } : {})
+      return fetch(url, ctrl ? { signal: ctrl.signal } : {})
         .then((res) => (res.ok ? res.json() : null))
+        .finally(() => { if (timer) clearTimeout(timer); });
+    };
+
+    const cachedStar = readCache('tidydrive_star_cache');
+    if (cachedStar !== null) {
+      renderStarCount(cachedStar);
+    } else {
+      fetchWithTimeout('https://api.github.com/repos/luo-962464/TidyDrive')
         .then((repo) => {
           if (repo && typeof repo.stargazers_count === 'number') {
-            try {
-              localStorage.setItem(STAR_CACHE_KEY, JSON.stringify({ count: repo.stargazers_count, ts: Date.now() }));
-            } catch {}
+            writeCache('tidydrive_star_cache', repo.stargazers_count);
             renderStarCount(repo.stargazers_count);
           }
         })
-        .catch(() => {})
-        .finally(() => { if (timer) clearTimeout(timer); });
+        .catch(() => {});
+    }
+
+    const cachedDl = readCache('tidydrive_dl_cache');
+    if (cachedDl !== null) {
+      renderDownloadCount(cachedDl);
+    } else {
+      fetchWithTimeout('https://api.github.com/repos/luo-962464/TidyDrive/releases?per_page=30')
+        .then((rels) => {
+          if (!Array.isArray(rels)) return;
+          const total = rels.reduce((sum, rel) => {
+            const assets = Array.isArray(rel.assets) ? rel.assets : [];
+            return sum + assets
+              .filter((a) => /\.(exe|zip)$/i.test(a.name || ''))
+              .reduce((s, a) => s + (Number(a.download_count) || 0), 0);
+          }, 0);
+          writeCache('tidydrive_dl_cache', total);
+          renderDownloadCount(total);
+        })
+        .catch(() => {});
     }
   }
 

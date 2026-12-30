@@ -9,8 +9,8 @@
   <meta property="og:description" content="5.41 MB 单文件免安装 Windows 磁盘整理工具，看得清、不误删、搬得走，MIT 开源免费。">
   <meta property="og:type" content="website">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0b0d11" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <link rel="canonical" href="https://tidydrive.aililuo.xyz/">
   <meta property="og:url" content="https://tidydrive.aililuo.xyz/">
   <meta property="og:image" content="https://tidydrive.aililuo.xyz/assets/og-cover.jpg">
@@ -74,112 +74,132 @@
         <a id="nav-download" class="btn btn-primary btn-sm" href="https://cnb.cool/luo-962464/TidyDrive/-/releases/download/v2.3.1/TidyDrive-Glass-win64.exe">下载</a>
       </div>
     </div>
+    <div class="scroll-progress" aria-hidden="true"></div>
   </header>
 
   <main id="main-content">
-    <div id="top" class="container">
-      <noscript>
-        <div class="noscript-bar">当前浏览器未启用脚本，仍可直接点击下方按钮下载 Windows 版或前往 GitHub Releases 核对 SHA-256。</div>
-      </noscript>
-      <!-- Auto-shown inside WeChat/QQ or mobile browsers -->
-      <div id="wechat-banner" class="context-banner" hidden role="status">
-        <span>微信 / QQ 内置浏览器可能拦截 <strong>.exe</strong> 下载，请点右上角 <strong>··· → 在浏览器打开</strong>，或复制链接到电脑下载。</span>
-        <button type="button" data-copy-page>复制链接</button>
-      </div>
-      <div id="mobile-banner" class="context-banner" hidden role="status">
-        <span>TidyDrive 是 <strong>Windows 10 / 11 电脑软件</strong>，请复制链接到电脑浏览器打开下载。</span>
-        <button type="button" data-copy-page>复制链接</button>
-      </div>
-
-      <!-- Studio Hero -->
-      <section class="hero">
-        <div class="version-tag">
-          <span class="dot" aria-hidden="true"></span>
-          <span id="hero-badge">v2.3.1 · 2026-12-31 · MIT 开源免费</span>
+    <section id="top" class="band-base hero-band">
+      <div class="container">
+        <noscript>
+          <div class="noscript-bar">当前浏览器未启用脚本，仍可直接点击下方按钮下载 Windows 版或前往 GitHub Releases 核对 SHA-256。</div>
+        </noscript>
+        <!-- Auto-shown inside WeChat/QQ or mobile browsers -->
+        <div id="wechat-banner" class="context-banner" hidden role="status">
+          <span>微信 / QQ 内置浏览器可能拦截 <strong>.exe</strong> 下载，请点右上角 <strong>··· → 在浏览器打开</strong>，或复制链接到电脑下载。</span>
+          <button type="button" data-copy-page>复制链接</button>
+        </div>
+        <div id="mobile-banner" class="context-banner" hidden role="status">
+          <span>TidyDrive 是 <strong>Windows 10 / 11 电脑软件</strong>，请复制链接到电脑浏览器打开下载。</span>
+          <button type="button" data-copy-page>复制链接</button>
         </div>
 
-        <h1>C 盘爆满？一眼看清，放心清理</h1>
-        <p class="hero-sub">
-          约 5.41 MB 的纯 Rust 原生 Windows 磁盘整理工具，双击即用。<br>
-          常规清理默认先放进回收站，重要目录硬保护，不误删、不捆绑。
-        </p>
-
-        <div class="cta-row">
-          <a id="primary-download" class="btn btn-primary btn-lg" href="https://cnb.cool/luo-962464/TidyDrive/-/releases/download/v2.3.1/TidyDrive-Glass-win64.exe">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M2 4.5 10.5 3.3v8.2H2V4.5Zm9.5-1.4L22 1.5v10H11.5V3.1ZM2 12.5h8.5v8.2L2 19.5v-7Zm9.5 0H22v10l-10.5-1.6v-8.4Z"/>
-            </svg>
-            <span id="primary-download-label">国内高速下载（CNB 镜像）</span>
+        <!-- Studio Hero -->
+        <div class="hero">
+          <a class="version-tag" href="#download" title="查看本版更新要点">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="hero-badge">v2.3.1 · 2026-12-31 · MIT 开源免费</span>
           </a>
-          <a id="repo-link" class="btn btn-outline btn-lg star-btn" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 2.25 14.9 8.1l6.45.94-4.67 4.55 1.1 6.42L12 16.98l-5.78 3.03 1.1-6.42-4.67-4.55 6.45-.94L12 2.25Z"/>
-            </svg>
-            <span>GitHub 点 Star</span>
-            <span class="star-count" data-star-count hidden></span>
-          </a>
-        </div>
 
-        <p id="hero-meta" class="hero-meta">
-          <span id="meta-line">TidyDrive-Glass-win64.exe · 5.41 MB · Win 10/11 (x64) 免安装</span>
-          <a href="#download">校验 SHA-256</a>
-          <a id="releases-link" href="https://github.com/luo-962464/TidyDrive/releases" target="_blank" rel="noopener">全部版本</a>
-        </p>
+          <h1>C 盘爆满？一眼看清，放心清理</h1>
+          <p class="hero-sub">
+            约 5.41 MB 的纯 Rust 原生 Windows 磁盘整理工具，双击即用。<br>
+            常规清理默认先放进回收站，重要目录硬保护，不误删、不捆绑。
+          </p>
 
-        <!-- Real Full App Window Showcase -->
-        <figure class="hero-stage">
-          <div class="app-window" data-zoom-img="hero-shot" title="点击放大查看实机界面">
-            <img id="hero-shot" data-light="./assets/overview-light.webp" data-dark="./assets/overview-dark.webp" src="./assets/overview-light.webp" alt="TidyDrive 浅色模式实机主界面" width="1550" height="1025" fetchpriority="high">
+          <div class="cta-row">
+            <a id="primary-download" class="btn btn-primary btn-lg" href="https://cnb.cool/luo-962464/TidyDrive/-/releases/download/v2.3.1/TidyDrive-Glass-win64.exe">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M2 4.5 10.5 3.3v8.2H2V4.5Zm9.5-1.4L22 1.5v10H11.5V3.1ZM2 12.5h8.5v8.2L2 19.5v-7Zm9.5 0H22v10l-10.5-1.6v-8.4Z"/>
+              </svg>
+              <span id="primary-download-label">国内高速下载（CNB 镜像）</span>
+            </a>
+            <a id="repo-link" class="btn btn-outline btn-lg star-btn" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 2.25 14.9 8.1l6.45.94-4.67 4.55 1.1 6.42L12 16.98l-5.78 3.03 1.1-6.42-4.67-4.55 6.45-.94L12 2.25Z"/>
+              </svg>
+              <span>GitHub 点 Star</span>
+              <span class="star-count" data-star-count hidden></span>
+            </a>
           </div>
-          <figcaption class="stage-caption">
-            <span>实机截图 · wgpu / DirectX 12 原生 GPU 液态玻璃界面（点击图片可放大）</span>
-            <div class="stage-controls">
-              <button type="button" class="video-link-btn" data-open-video="0">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-                <span>观看 42 秒演示</span>
-              </button>
-              <div class="theme-toggle" role="group" aria-label="切换软件截图外观">
-                <button type="button" data-set-theme="light" aria-pressed="true">浅色外观</button>
-                <button type="button" data-set-theme="dark" aria-pressed="false">深色外观</button>
-              </div>
+
+          <p id="hero-meta" class="hero-meta">
+            <span id="meta-line">TidyDrive-Glass-win64.exe · 5.41 MB · Win 10/11 (x64) 免安装</span>
+            <span id="dl-count-badge" class="dl-count-pill" hidden></span>
+            <span id="hero-meta-links" class="hero-meta-links">
+              <a href="#download">校验 SHA-256</a>
+              <a id="releases-link" href="https://github.com/luo-962464/TidyDrive/releases" target="_blank" rel="noopener">全部版本</a>
+            </span>
+          </p>
+
+          <!-- #1 Real Light/Dark Interactive Split Compare Slider -->
+          <figure class="hero-stage">
+            <div class="compare-labels" aria-hidden="true">
+              <span class="compare-label light">浅色外观</span>
+              <span class="compare-hint">左右拖动中缝实时对比</span>
+              <span class="compare-label dark">深色外观</span>
             </div>
-          </figcaption>
-        </figure>
+            <div id="compare-window" class="compare-window">
+              <img id="hero-shot" data-light="./assets/overview-light.webp" data-dark="./assets/overview-dark.webp" src="./assets/overview-light.webp" alt="TidyDrive 浅色模式实机主界面" width="1550" height="1025" fetchpriority="high">
+              <div class="compare-overlay" aria-hidden="true">
+                <img src="./assets/overview-dark.webp" alt="TidyDrive 深色模式实机主界面" width="1550" height="1025">
+              </div>
+              <div class="compare-divider" aria-hidden="true">
+                <span class="compare-knob">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m10 7-5 5 5 5m4-10 5 5-5 5"/></svg>
+                </span>
+              </div>
+              <input id="compare-range" class="compare-range" type="range" min="0" max="100" value="50" aria-label="左右拖动对比浅色与深色界面">
+            </div>
+            <figcaption class="stage-caption">
+              <span>实机截图 · 原生 GPU 液态玻璃界面（浅色 / 深色双主题）</span>
+              <div class="stage-controls">
+                <button type="button" class="video-link-btn" data-open-video="0">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                  <span>观看 42 秒演示</span>
+                </button>
+                <button type="button" class="zoom-btn" id="compare-reset">50/50 对比</button>
+                <button type="button" class="zoom-btn" id="compare-zoom">放大查看</button>
+              </div>
+            </figcaption>
+          </figure>
 
-        <!-- Minimal Hairline Spec Bar -->
-        <div class="spec-bar" aria-label="关键规格">
-          <div class="spec-item">
-            <strong id="spec-size">5.41 MB</strong>
-            <span>单文件免安装</span>
-          </div>
-          <div class="spec-item">
-            <strong>纯 Rust</strong>
-            <span>零运行库依赖</span>
-          </div>
-          <div class="spec-item">
-            <strong>100%</strong>
-            <span>默认进回收站</span>
-          </div>
-          <div class="spec-item">
-            <strong>7 天</strong>
-            <span>暂存箱缓冲期</span>
-          </div>
-          <div class="spec-item">
-            <strong id="spec-version">v2.3.1</strong>
-            <span>MIT 开源可审</span>
+          <!-- Apple-style rounded matte spec slab (#6 count-up targets) -->
+          <div class="spec-bar reveal" aria-label="关键规格">
+            <div class="spec-item">
+              <strong id="spec-size" data-count-to="5.41" data-count-decimals="2" data-count-suffix=" MB">5.41 MB</strong>
+              <span>单文件免安装</span>
+            </div>
+            <div class="spec-item">
+              <strong>纯 Rust</strong>
+              <span>零运行库依赖</span>
+            </div>
+            <div class="spec-item">
+              <strong data-count-to="100" data-count-decimals="0" data-count-suffix="%">100%</strong>
+              <span>默认进回收站</span>
+            </div>
+            <div class="spec-item">
+              <strong data-count-to="7" data-count-decimals="0" data-count-suffix=" 天">7 天</strong>
+              <span>暂存箱缓冲期</span>
+            </div>
+            <div class="spec-item">
+              <strong id="spec-version">v2.3.1</strong>
+              <span>MIT 开源可审</span>
+            </div>
           </div>
         </div>
-      </section>
+      </div>
+    </section>
 
-      <!-- Real UI Feature Showcase Rows -->
-      <section id="features" class="section">
+    <!-- Real UI Feature Showcase Band -->
+    <section id="features" class="section band-alt">
+      <div class="container">
         <div class="section-header">
           <h2>到底怎么帮你腾出空间？</h2>
           <p>直接看软件真实界面——没有花哨术语，每一步都清楚可逆。</p>
         </div>
 
         <div class="feature-rows">
-          <div class="feature-row">
+          <div class="feature-row bento-card spotlight">
             <div class="feature-copy">
               <div class="feature-eyebrow">一眼看清占用</div>
               <h3>打开首页就知道空间被谁吃了</h3>
@@ -194,7 +214,7 @@
             </div>
           </div>
 
-          <div class="feature-row reverse">
+          <div class="feature-row reverse bento-card spotlight">
             <div class="feature-copy">
               <div class="feature-eyebrow">安全边界清楚</div>
               <h3>重要目录硬保护，陌生项先点识别</h3>
@@ -209,7 +229,7 @@
             </div>
           </div>
 
-          <div class="feature-row">
+          <div class="feature-row bento-card spotlight">
             <div class="feature-copy">
               <div class="feature-eyebrow">轻量原生体验</div>
               <h3>多盘余量常驻侧栏，浅色深色随心切</h3>
@@ -226,28 +246,91 @@
           </div>
         </div>
 
-        <!-- 3 Additional Capabilities (hairline row, no card boxes) -->
+        <!-- 3 Additional Capabilities (Bento tiles) -->
         <div class="mini-grid">
-          <div class="mini-item">
+          <div class="mini-item bento-tile spotlight">
             <span class="num">01</span>
             <h3>7 天暂存箱</h3>
             <p>不确定的大缓存先点「先存 7 天」，观察几天软件照常工作后再彻底清理，随时可以一键放回原位。</p>
           </div>
-          <div class="mini-item">
+          <div class="mini-item bento-tile spotlight">
             <span class="num">02</span>
             <h3>重复文件合并</h3>
             <p>逐字节核对完全一致后再归组，标出绿色「建议保留」；同盘支持硬链接合并，只占一份磁盘。</p>
           </div>
-          <div class="mini-item">
+          <div class="mini-item bento-tile spotlight">
             <span class="num">03</span>
             <h3>5 项安检无损搬家</h3>
             <p>把占 C 盘的大文件夹挪去 D/E 盘，搬前校验字节数一致，原软件照常打开，随时可搬回。</p>
           </div>
         </div>
-      </section>
+      </div>
+    </section>
 
-      <!-- Dedicated 42-second Demo Video Showcase (zero initial video download) -->
-      <section id="demo" class="section">
+    <!-- #2 Interactive C-drive Scan Simulator (100% mock, zero disk access) -->
+    <section id="simulator" class="section band-base reveal" aria-label="互动体检模拟演示">
+      <div class="container">
+        <div class="section-header">
+          <h2>没下载也能先试一把手感</h2>
+          <p>纯前端示意动画，不读取你的电脑文件，体验一下清理和「先存 7 天」的流程。</p>
+        </div>
+
+        <div class="sim-card spotlight" id="sim-card">
+          <div class="sim-top">
+            <div class="sim-title">
+              <strong>C: 本地磁盘 · 模拟体检</strong>
+              <span>演示数据 · 重要目录默认锁定保护</span>
+            </div>
+            <div class="sim-action-btns">
+              <button type="button" class="btn btn-primary btn-sm" id="sim-scan-btn">模拟扫描 C 盘</button>
+              <button type="button" class="btn btn-outline btn-sm" id="sim-reset-btn" hidden>重置演示</button>
+            </div>
+          </div>
+
+          <div class="sim-meter-head">
+            <span id="sim-usage-label">已用 174.7 GB / 200.0 GB（87.4%）</span>
+            <span id="sim-free-label">可用 25.3 GB</span>
+          </div>
+          <div class="sim-meter" aria-hidden="true">
+            <div class="sim-seg sys"></div>
+            <div class="sim-seg app"></div>
+            <div class="sim-seg cache" id="sim-seg-cache"></div>
+            <div class="sim-seg vault" id="sim-seg-vault"></div>
+          </div>
+
+          <div id="sim-list" class="sim-list" hidden>
+            <div class="sim-row" data-sim-row="cache1">
+              <label><input type="checkbox" checked data-sim-gb="3.4"> 系统与浏览器日常缓存</label>
+              <span class="sim-row-right"><span class="sim-pill safe">可放心清</span><strong>3.4 GB</strong></span>
+            </div>
+            <div class="sim-row" data-sim-row="cache2">
+              <label><input type="checkbox" checked data-sim-gb="2.8"> 旧软件更新与安装残留</label>
+              <span class="sim-row-right"><span class="sim-pill safe">可放心清</span><strong>2.8 GB</strong></span>
+            </div>
+            <div class="sim-row" data-sim-row="vault">
+              <span>大模型 / 渲染临时缓存（不确定能不能删？）</span>
+              <span class="sim-row-right"><span class="sim-pill warn" id="sim-vault-pill">建议先存 7 天</span><strong>5.1 GB</strong></span>
+            </div>
+            <div class="sim-row locked">
+              <span>🔒 微信聊天记录 / 桌面与照片</span>
+              <span class="sim-row-right"><span class="sim-pill">默认受保护</span></span>
+            </div>
+          </div>
+
+          <div class="sim-actions" id="sim-actions" hidden>
+            <span id="sim-status" class="sim-status">已自动勾选 6.2 GB 安全缓存</span>
+            <div class="sim-action-btns">
+              <button type="button" class="btn btn-outline btn-sm" id="sim-vault-btn">模拟先存 7 天</button>
+              <button type="button" class="btn btn-primary btn-sm" id="sim-clean-btn">模拟移入回收站</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dedicated 42-second Demo Video Showcase (zero initial video download) -->
+    <section id="demo" class="section band-alt reveal">
+      <div class="container">
         <div class="section-header">
           <h2>42 秒看懂全部功能</h2>
           <p>按需点击播放（仅 3.2 MB，不拖慢首屏加载），也可直接跳到想看的章节。</p>
@@ -272,11 +355,11 @@
             <button type="button" class="chapter-chip" data-open-video="34"><time>00:34</time> 拖入 AI 问诊</button>
           </div>
         </div>
-      </section>
-    </div>
+      </div>
+    </section>
 
     <!-- Grounded Download Center & Security Band -->
-    <section id="download" class="dl-band">
+    <section id="download" class="section band-base dl-band">
       <div class="container">
         <div class="section-header">
           <h2>下载与安全说明</h2>
@@ -285,7 +368,7 @@
 
         <div class="dl-grid">
           <!-- Download panel -->
-          <article class="panel">
+          <article class="panel spotlight">
             <h3>Windows 绿色免安装版</h3>
             <p class="panel-desc" id="dl-source-desc">主按钮直连国内 CNB 镜像；若异常可改用下方 GitHub 备用直链。</p>
 
@@ -340,7 +423,7 @@
           </article>
 
           <!-- SmartScreen & Trust panel -->
-          <article class="panel">
+          <article class="panel spotlight">
             <h3>首次运行遇到蓝色提示？</h3>
             <p class="panel-desc">开源免费软件暂未购买商业签名证书，Windows 默认会弹出 SmartScreen 常规提示：</p>
 
@@ -373,7 +456,7 @@
     </section>
 
     <!-- FAQ & Optional Developer Drawer -->
-    <section id="faq" class="section">
+    <section id="faq" class="section band-alt faq-band">
       <div class="container">
         <div class="section-header">
           <h2>常见问题</h2>
@@ -466,6 +549,9 @@ cargo build --release
       </div>
       <div id="icp-row" class="icp-row">
         <span>个人开源作品分享页 · 备案审核中</span>
+      </div>
+      <div class="kbd-hint">
+        快捷键：<kbd>T</kbd> 切换浅深色 · <kbd>D</kbd> 跳至下载 · <kbd>V</kbd> 播放演示
       </div>
     </div>
   </footer>
