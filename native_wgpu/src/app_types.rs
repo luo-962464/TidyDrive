@@ -9,7 +9,7 @@ pub(crate) enum OvSub { Drill, Apps, Snapshots, Health }
 pub(crate) enum DrillMode { Folders, Files, MediaOnly, DevOnly }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CleanSub { Caches, Orphans, Archive, DeepFind, Vault }
+pub(crate) enum CleanSub { Caches, Domestic, Orphans, Archive, DeepFind, Vault }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpSub { Search, Large, Tree, Dups, Similar, Hygiene }
@@ -65,7 +65,7 @@ pub(crate) enum BgMsg {
     AiReply { kind: AiSub, question: String, res: Result<String, String> },
     AiTestDone(Result<(String, u128), String>),
     PickedFolder { target: FocusField, path: String },
-    CleanupDone { moved: usize, bytes: u64, skipped: Vec<(String, String)>, vol_deltas: Vec<(String, i64)>, verified: bool, tag: &'static str },
+    CleanupDone { moved: usize, bytes: u64, skipped: Vec<(String, String)>, vol_deltas: Vec<(String, i64)>, verified: bool, tag: &'static str, c_free_before: u64, c_free_after: u64 },
     DupConfirmReady { items: Vec<native_cleanup::CleanupItem>, est: u64, kept_forced: usize, changed_blocked: usize },
     BreakdownPrewarm { drive: String, bd: DriveBreakdown },
     DupProgress { epoch: u64, pct: f32, msg: String },
@@ -79,6 +79,7 @@ pub(crate) enum BgMsg {
     SimilarPhotos { groups: Vec<media_sim::SimilarPhotoGroup>, elapsed_ms: f64 },
     HygieneDone { items: Vec<v24_features::HygieneItem> },
     HealthMeta { drives: Vec<v24_features::DriveHealthMeta>, hidden: Vec<v24_features::HiddenSpaceRow> },
+    DomesticApps(Vec<everyday_helpers::DomesticAppRow>),
     StartupHydrate {
         arena: Option<arena_index::ArenaTree>,
         index_summary: Option<IndexSummary>,
@@ -287,6 +288,11 @@ pub(crate) enum HitAction {
     ScanHygiene,
     PreviewWinappRules,
     ToggleMigGuide,
+    GracefulCloseApps(Vec<String>),
+    OpenTaskManager,
+    ScanDomesticApps,
+    OpenUpdateDownload,
+    ToggleWeeklyReminder,
     SelectEmptyRbDrive(Option<String>),
     CleanupHistoryBackup { id: String, label: String },
     RollbackHistoryMig { id: String, src: String },

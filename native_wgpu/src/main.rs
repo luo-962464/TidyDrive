@@ -33,6 +33,7 @@ mod engine;
 mod ai_client;
 mod arena_index;
 mod data;
+mod everyday_helpers;
 mod extras;
 mod heuristic;
 mod i18n;
@@ -516,7 +517,14 @@ struct App {
     search_sort_recent: bool,
     update_checking: bool,
     update_status: Option<String>,
+    update_download_url: Option<String>,
     low_space_warned: bool,
+    domestic_apps: Vec<everyday_helpers::DomesticAppRow>,
+    domestic_busy: bool,
+    domestic_loaded: bool,
+    cleanup_c_before_after: Option<(u64, u64)>,
+    cleanup_blocking_apps: Vec<(String, &'static str)>,
+    mig_blocking_apps: Vec<(String, &'static str)>,
 
     nav: usize,
     ov_sub: OvSub,
@@ -792,6 +800,7 @@ impl App {
             (1, 2) => CleanSub::Archive,
             (1, 3) => CleanSub::DeepFind,
             (1, 4) => CleanSub::Vault,
+            (1, 5) => CleanSub::Domestic,
             _ => CleanSub::Caches,
         };
         let exp_sub = match (nav, sub) { (2, 1) => ExpSub::Large, (2, 2) => ExpSub::Dups, (2, 3) => ExpSub::Dups, (2, 4) => ExpSub::Search, (2, 5) => ExpSub::Similar, (2, 6) => ExpSub::Hygiene, _ => ExpSub::Large };
@@ -843,7 +852,14 @@ impl App {
             search_sort_recent: false,
             update_checking: false,
             update_status: None,
+            update_download_url: None,
             low_space_warned: false,
+            domestic_apps: Vec::new(),
+            domestic_busy: false,
+            domestic_loaded: false,
+            cleanup_c_before_after: None,
+            cleanup_blocking_apps: Vec::new(),
+            mig_blocking_apps: Vec::new(),
             nav,
             ov_sub,
             drill_mode: DrillMode::Folders,
@@ -1049,7 +1065,7 @@ impl App {
             app.modal = Some(PendingModal {
                 title: i18n::tr(&app.lang, "TidyDrive 安全守则与免责须知", "TidyDrive Safety Rules & Disclaimer").into(),
                 line1: i18n::tr(&app.lang, "所有日常清理默认先放进 Windows 回收站，受系统、聊天记录与保护名单三重保护；搬家会自动备份，失败会自动退回原位。", "All cleanup routes through the Windows Recycle Bin with triple guardrails; migrations keep backups and roll back on failure.").into(),
-                line2: i18n::tr(&app.lang, "首次提示：如果电脑上的杀毒软件弹出拦截提醒，请选择「允许」；在线 AI 密钥仅加密保存在你自己的电脑上。", "First-run tip: allow TidyDrive if antivirus prompts. Any online AI key stays encrypted locally on your PC.").into(),
+                line2: i18n::tr(&app.lang, "提示：若 Windows 蓝框提示「已保护你的电脑」，点「更多信息 → 仍要运行」即可；在线 AI 密钥仅加密保存在本机。", "Tip: if Windows SmartScreen prompts, click More info → Run anyway. Any AI key stays encrypted locally.").into(),
                 confirm_label: i18n::tr(&app.lang, "我已知晓并同意使用", "I Understand & Agree").into(),
                 is_danger: false,
                 kind: ModalKind::SafetyNotice,
@@ -1076,6 +1092,7 @@ impl App {
             else if clean_sub == CleanSub::Caches { app.spawn_caches(false); }
             else if clean_sub == CleanSub::DeepFind { app.spawn_heuristic(); }
             else if clean_sub == CleanSub::Vault { app.vault_items = quarantine::load_active_quarantine(); }
+            else if clean_sub == CleanSub::Domestic { app.spawn_domestic_apps(); }
         }
         if nav == 2 && exp_sub == ExpSub::Tree {
             let p = app.exp_tree_path.clone();

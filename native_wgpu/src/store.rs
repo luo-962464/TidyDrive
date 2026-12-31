@@ -29,6 +29,7 @@ pub struct AppSettings {
     pub rule_preview_max_entries: usize,
     pub dry_run: bool,
     pub low_space_alert: bool,
+    pub weekly_reminder: bool,
 }
 
 impl Default for AppSettings {
@@ -49,6 +50,7 @@ impl Default for AppSettings {
             rule_preview_max_entries: 15_000,
             dry_run: false,
             low_space_alert: false,
+            weekly_reminder: false,
         }
     }
 }
@@ -139,6 +141,7 @@ pub fn load_settings() -> AppSettings {
             "rule_preview_max_entries" => cfg.rule_preview_max_entries = v.parse().unwrap_or(15_000).clamp(500, 100_000),
             "dry_run" => cfg.dry_run = v == "1",
             "low_space_alert" => cfg.low_space_alert = v == "1",
+            "weekly_reminder" => cfg.weekly_reminder = v == "1",
             _ => {}
         }
     }
@@ -153,7 +156,7 @@ pub fn save_settings(cfg: &AppSettings) -> Result<(), String> {
     let fp = store_dir().ok_or("未找到 LOCALAPPDATA")?.join("native_settings.tsv");
     let ad = cfg.allowed_drives.join(",");
     let txt = format!(
-        "schema_version\t{}\ntheme\t{}\nlang\t{}\ndefault_drive\t{}\nlow_space_gb\t{}\nlarge_min_mb\t{}\ndup_min_mb\t{}\npreferred_mig\t{}\nbento_hide_names\t{}\nallowed_drives\t{}\ndisclaimer_accepted\t{}\nrule_preview_timeout_sec\t{}\nrule_preview_max_entries\t{}\ndry_run\t{}\nlow_space_alert\t{}\n",
+        "schema_version\t{}\ntheme\t{}\nlang\t{}\ndefault_drive\t{}\nlow_space_gb\t{}\nlarge_min_mb\t{}\ndup_min_mb\t{}\npreferred_mig\t{}\nbento_hide_names\t{}\nallowed_drives\t{}\ndisclaimer_accepted\t{}\nrule_preview_timeout_sec\t{}\nrule_preview_max_entries\t{}\ndry_run\t{}\nlow_space_alert\t{}\nweekly_reminder\t{}\n",
         cfg.schema_version,
         clean_field(&cfg.theme),
         clean_field(&cfg.lang),
@@ -169,6 +172,7 @@ pub fn save_settings(cfg: &AppSettings) -> Result<(), String> {
         cfg.rule_preview_max_entries.clamp(500, 100_000),
         if cfg.dry_run { "1" } else { "0" },
         if cfg.low_space_alert { "1" } else { "0" },
+        if cfg.weekly_reminder { "1" } else { "0" },
     );
     atomic_io::with_file_lock(&fp, 4000, || atomic_io::write_text_atomic(&fp, &txt))?
 }

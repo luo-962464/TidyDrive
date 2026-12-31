@@ -111,6 +111,7 @@ impl App {
                 self.clean_sub = sub;
                 self.reset_scroll(0.0);
                 if sub == CleanSub::Orphans && !self.orphans_loaded { self.spawn_orphans(); }
+                if sub == CleanSub::Domestic && !self.domestic_loaded { self.spawn_domestic_apps(); }
                 if sub == CleanSub::Archive {
                     self.archive_preview = extras::preview_smart_archive_filtered(Path::new(&self.archive_dir), &self.exclusions, self.archive_min_age_days);
                 }
@@ -500,7 +501,7 @@ impl App {
                     });
                 }
             }
-            HitAction::DismissCleanupReport => { self.cleanup_report = None; self.cleanup_report_detail = None; }
+            HitAction::DismissCleanupReport => { self.cleanup_report = None; self.cleanup_report_detail = None; self.cleanup_c_before_after = None; self.cleanup_blocking_apps.clear(); }
             HitAction::ExcludePathQuick(p) => {
                 if !self.exclusions.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
                     self.exclusions.push(p.clone());
@@ -751,8 +752,14 @@ impl App {
                 }
             }
             HitAction::AskMigrate { src, dst, name } => {
-                let procs = migrator::find_blocking_processes(&src);
-                let proc_note = if procs.is_empty() { String::new() } else { format!(" ⚠ 请先退出 {} 再搬家更稳", procs.join("、")) };
+                let blocks = everyday_helpers::find_blocking_apps_friendly(&src);
+                self.mig_blocking_apps = blocks.clone();
+                let proc_note = if blocks.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<&str> = blocks.iter().map(|(_, n)| *n).collect();
+                    format!(" ⚠ 检测到【{}】仍在后台运行，可点下方「安全退出」后再搬", names.join(" / "))
+                };
                 self.modal = Some(PendingModal {
                     title: "确认搬到新盘（软件照常能打开）".into(),
                     line1: format!("将把「{name}」迁移至 {dst}"),
@@ -1340,6 +1347,44 @@ impl App {
             HitAction::ScanSimilarPhotos => self.spawn_similar_photos(),
             HitAction::ScanHygiene => self.spawn_hygiene(),
             HitAction::ToggleMigGuide => { self.mig_guide_open = !self.mig_guide_open; }
+            HitAction::GracefulCloseApps(exes) => {
+                let n = everyday_helpers::graceful_close_processes(&exes);
+                if n > 0 {
+                    self.mig_blocking_apps.clear();
+                    self.cleanup_blocking_apps.clear();
+                    self.toast(format!("已向 {n} 个软件发送安全退出请求（有未保存内容会先提示你保存）"), false);
+                } else {
+                    self.toast("未能自动退出，可点「任务管理器」手动关闭后再重试", true);
+                }
+            }
+            HitAction::OpenTaskManager => {
+                let _ = everyday_helpers::open_task_manager();
+            }
+            HitAction::ScanDomesticApps => self.spawn_domestic_apps(),
+            HitAction::OpenUpdateDownload => {
+                let url = self.update_download_url.as_deref().unwrap_or(everyday_helpers::CNB_RELEASES_URL);
+                let ok = everyday_helpers::open_url_safe(url);
+                self.toast(
+                    if ok {
+                        i18n::tr(&self.lang, "已在浏览器打开国内加速下载页（CNB）", "Opened download page in browser")
+                    } else {
+                        i18n::tr(&self.lang, "未能自动打开浏览器", "Failed to open browser")
+                    },
+                    !ok,
+                );
+            }
+            HitAction::ToggleWeeklyReminder => {
+                let next = !self.app_cfg.weekly_reminder;
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("TidyDriveGlass.exe"));
+                match everyday_helpers::set_weekly_low_space_task(next, self.app_cfg.low_space_gb, &exe) {
+                    Ok(msg) => {
+                        self.app_cfg.weekly_reminder = next;
+                        let _ = store::save_settings(&self.app_cfg);
+                        self.toast(msg, false);
+                    }
+                    Err(e) => self.toast(e, true),
+                }
+            }
             HitAction::PreviewWinappRules => {
                 let mut md = String::new();
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {

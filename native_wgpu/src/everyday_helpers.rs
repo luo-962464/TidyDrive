@@ -1,0 +1,363 @@
+//! Everyday-user helpers:
+//! 1. Friendly blocking-process detection + graceful close (WM_CLOSE, no `/F` force-kill) & Task Manager launcher
+//! 2. Dedicated domestic app cleaner scanner (WeChat / QQ / Feishu / JianyingPro) split into 3 safety tiers
+//! 3. Safe CNB/GitHub Releases browser opener (`ShellExecuteW`)
+//! 4. Optional, default-OFF lightweight weekly low-space scheduled task (`schtasks`)
+
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::{migrator, native_cleanup, win_native};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CNB_RELEASES_URL: &str = "https://cnb.cool/luo-962464/TidyDrive/-/releases";
+const WEEKLY_TASK_NAME: &str = "TidyDrive_WeeklyLowSpace";
+
+const ALLOWED_GRACEFUL_APPS: &[(&str, &str)] = &[
+    ("wechat.exe", "微信"),
+    ("weixin.exe", "微信"),
+    ("wechatappex.exe", "微信内置浏览器"),
+    ("qq.exe", "QQ"),
+    ("qqnt.exe", "QQ"),
+    ("feishu.exe", "飞书"),
+    ("lark.exe", "飞书"),
+    ("larkshell.exe", "飞书"),
+    ("dingtalk.exe", "钉钉"),
+    ("jianyingpro.exe", "剪映"),
+    ("vedetector.exe", "剪映组件"),
+    ("quark.exe", "夸克"),
+    ("chrome.exe", "Chrome 浏览器"),
+    ("msedge.exe", "Edge 浏览器"),
+    ("firefox.exe", "Firefox 浏览器"),
+    ("baidunetdisk.exe", "百度网盘"),
+    ("baidunetdiskhost.exe", "百度网盘"),
+    ("cloudmusic.exe", "网易云音乐"),
+    ("bilibili.exe", "B站客户端"),
+    ("xunlei.exe", "迅雷"),
+    ("thunder.exe", "迅雷"),
+    ("code.exe", "VS Code"),
+    ("cursor.exe", "Cursor"),
+    ("ollama.exe", "Ollama"),
+    ("ollama app.exe", "Ollama"),
+    ("steam.exe", "Steam"),
+];
+
+pub fn friendly_app_name(exe: &str) -> &'static str {
+    let low = exe.trim().to_lowercase();
+    for &(k, name) in ALLOWED_GRACEFUL_APPS {
+        if low == k {
+            return name;
+        }
+    }
+    "对应软件"
+}
+
+pub fn is_allowed_graceful_exe(exe: &str) -> bool {
+    let low = exe.trim().to_lowercase();
+    ALLOWED_GRACEFUL_APPS.iter().any(|&(k, _)| k == low)
+}
+
+pub fn find_blocking_apps_friendly(src_path: &str) -> Vec<(String, &'static str)> {
+    let mut exes = migrator::find_blocking_processes(src_path);
+    let low = src_path.to_lowercase();
+    let procs = migrator::list_running_process_names();
+    for (kw, targets) in [
+        ("chrome", &["chrome.exe"][..]),
+        ("edge", &["msedge.exe"][..]),
+        ("firefox", &["firefox.exe"][..]),
+    ] {
+        if low.contains(kw) {
+            for p in &procs {
+                let pl = p.to_lowercase();
+                if targets.iter().any(|t| *t == pl) && !exes.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                    exes.push(p.clone());
+                }
+            }
+        }
+    }
+    exes.into_iter()
+        .filter(|e| is_allowed_graceful_exe(e))
+        .map(|e| {
+            let lbl = friendly_app_name(&e);
+            (e, lbl)
+        })
+        .collect()
+}
+
+pub fn infer_blocked_apps_from_skips(skipped: &[(String, String)]) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    for (path, reason) in skipped {
+        let rl = reason.to_lowercase();
+        let locked = rl.contains("占用")
+            || rl.contains("os error 32")
+            || rl.contains("being used")
+            || rl.contains("access is denied")
+            || rl.contains("拒绝访问");
+        if !locked {
+            continue;
+        }
+        for (exe, lbl) in find_blocking_apps_friendly(path) {
+            if !out.iter().any(|(e, _)| e.eq_ignore_ascii_case(&exe)) {
+                out.push((exe, lbl));
+            }
+        }
+    }
+    out
+}
+
+/// Sends polite WM_CLOSE (`taskkill /IM <exe>` WITHOUT `/F`) so apps can save work safely.
+/// Strictly rejects any process not in `ALLOWED_GRACEFUL_APPS`.
+pub fn graceful_close_processes(exe_names: &[String]) -> usize {
+    let mut sent = 0usize;
+    let mut seen: Vec<String> = Vec::new();
+    for raw in exe_names {
+        let clean = raw.trim().to_lowercase();
+        if !is_allowed_graceful_exe(&clean) || seen.contains(&clean) {
+            continue;
+        }
+        seen.push(clean.clone());
+        let ok = Command::new("taskkill")
+            .args(["/IM", &clean])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut core::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+pub fn open_url_safe(url: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false;
+    }
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 }
+}
+
+pub fn open_task_manager() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = OsStr::new("taskmgr.exe").encode_wide().chain(std::iter::once(0)).collect();
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 }
+}
+
+// ─── Dedicated Domestic App Cleaner (WeChat / QQ / Feishu / JianyingPro) ───
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppTierKind {
+    SafeCache,   // 🟢 pure cache / thumbnails
+    ReviewMedia, // 🟡 received videos / files / drafts
+    LockedChat,  // 🔒 chat database (hard-locked, never delete)
+}
+
+#[derive(Debug, Clone)]
+pub struct DomesticAppRow {
+    pub app: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub tier: AppTierKind,
+    pub path: String,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+fn measure_if_dir(app: &'static str, label_zh: &'static str, label_en: &'static str, tier: AppTierKind, p: &Path, out: &mut Vec<DomesticAppRow>) {
+    if !p.is_dir() || native_cleanup::is_reparse_point_attr(p) {
+        return;
+    }
+    let m = win_native::measure_dir_fast(p, 12_000);
+    if m.total_bytes == 0 && tier != AppTierKind::LockedChat {
+        return;
+    }
+    out.push(DomesticAppRow {
+        app,
+        label_zh,
+        label_en,
+        tier,
+        path: p.to_string_lossy().into_owned(),
+        bytes: m.total_bytes,
+        files: m.file_count,
+    });
+}
+
+fn walk_sub_account_dirs(base: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if !base.is_dir() || max_depth == 0 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(base) else { return; };
+    for ent in rd.flatten().take(12) {
+        let p = ent.path();
+        if p.is_dir() && !native_cleanup::is_reparse_point_attr(&p) {
+            out.push(p);
+        }
+    }
+}
+
+pub fn scan_domestic_apps() -> Vec<DomesticAppRow> {
+    let mut rows = Vec::new();
+    let prof = std::env::var("USERPROFILE").unwrap_or_default();
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let roam = std::env::var("APPDATA").unwrap_or_default();
+
+    // 1. WeChat / xWeChat (check Documents + standard profile locations)
+    if !prof.is_empty() {
+        let wc_root = PathBuf::from(&prof).join("Documents").join("WeChat Files");
+        let mut wc_accts = Vec::new();
+        walk_sub_account_dirs(&wc_root, 1, &mut wc_accts);
+        for acct in wc_accts {
+            let name = acct.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(name, "All Users" | "Applet" | "WMPF") {
+                continue;
+            }
+            measure_if_dir("微信", "微信图片/网页缓存", "WeChat Cache", AppTierKind::SafeCache, &acct.join("FileStorage").join("Cache"), &mut rows);
+            measure_if_dir("微信", "微信临时文件", "WeChat Temp", AppTierKind::SafeCache, &acct.join("FileStorage").join("Temp"), &mut rows);
+            measure_if_dir("微信", "收到的视频（请自查）", "Received Videos", AppTierKind::ReviewMedia, &acct.join("FileStorage").join("Video"), &mut rows);
+            measure_if_dir("微信", "收到的文件（请自查）", "Received Files", AppTierKind::ReviewMedia, &acct.join("FileStorage").join("File"), &mut rows);
+            measure_if_dir("微信", "聊天记录数据库（已锁）", "Chat DB (Locked)", AppTierKind::LockedChat, &acct.join("Msg"), &mut rows);
+        }
+
+        let xwc_root = PathBuf::from(&prof).join("Documents").join("xwechat_files");
+        let mut xwc_accts = Vec::new();
+        walk_sub_account_dirs(&xwc_root, 1, &mut xwc_accts);
+        for acct in xwc_accts {
+            measure_if_dir("微信 4", "微信 4 缓存缩略图", "WeChat4 Cache", AppTierKind::SafeCache, &acct.join("cache"), &mut rows);
+            measure_if_dir("微信 4", "微信 4 接收视频（请自查）", "WeChat4 Videos", AppTierKind::ReviewMedia, &acct.join("msg").join("video"), &mut rows);
+            measure_if_dir("微信 4", "微信 4 接收文件（请自查）", "WeChat4 Files", AppTierKind::ReviewMedia, &acct.join("msg").join("file"), &mut rows);
+            measure_if_dir("微信 4", "微信 4 聊天数据库（已锁）", "WeChat4 DB (Locked)", AppTierKind::LockedChat, &acct.join("db_storage"), &mut rows);
+        }
+
+        // 2. QQ / QQNT
+        let qq_root = PathBuf::from(&prof).join("Documents").join("Tencent Files");
+        let mut qq_accts = Vec::new();
+        walk_sub_account_dirs(&qq_root, 1, &mut qq_accts);
+        for acct in qq_accts {
+            measure_if_dir("QQ", "QQ 临时缓存", "QQ Temp Cache", AppTierKind::SafeCache, &acct.join("nt_qq").join("global").join("nt_temp"), &mut rows);
+            measure_if_dir("QQ", "QQ 图片/视频（请自查）", "QQ Media", AppTierKind::ReviewMedia, &acct.join("nt_qq").join("global").join("nt_data").join("Video"), &mut rows);
+            measure_if_dir("QQ", "QQ 聊天数据库（已锁）", "QQ Chat DB (Locked)", AppTierKind::LockedChat, &acct.join("nt_qq").join("nt_db"), &mut rows);
+        }
+    }
+
+    // 3. Feishu (LarkShell)
+    if !roam.is_empty() {
+        measure_if_dir("飞书", "飞书离线缓存（非聊天）", "Feishu Offline Cache", AppTierKind::SafeCache, &PathBuf::from(&roam).join("LarkShell").join("aha"), &mut rows);
+        measure_if_dir("飞书", "飞书网页缓存", "Feishu Web Cache", AppTierKind::SafeCache, &PathBuf::from(&roam).join("LarkShell").join("Cache"), &mut rows);
+    }
+
+    // 4. JianyingPro (CapCut CN) & Quark Browser
+    if !local.is_empty() {
+        measure_if_dir("剪映", "剪映渲染代理缓存", "Jianying Render Cache", AppTierKind::SafeCache, &PathBuf::from(&local).join("JianyingPro").join("User Data").join("Cache"), &mut rows);
+        measure_if_dir("剪映", "剪映工程草稿（请自查）", "Jianying Projects", AppTierKind::ReviewMedia, &PathBuf::from(&local).join("JianyingPro").join("User Data").join("Projects"), &mut rows);
+        measure_if_dir("夸克", "夸克浏览器网页缓存", "Quark Web Cache", AppTierKind::SafeCache, &PathBuf::from(&local).join("Quark").join("User Data").join("Default").join("Cache"), &mut rows);
+    }
+
+    rows.sort_by(|a, b| {
+        let rank = |t: AppTierKind| match t {
+            AppTierKind::SafeCache => 0u8,
+            AppTierKind::ReviewMedia => 1,
+            AppTierKind::LockedChat => 2,
+        };
+        rank(a.tier).cmp(&rank(b.tier)).then_with(|| b.bytes.cmp(&a.bytes))
+    });
+    rows
+}
+
+// ─── Optional Lightweight Weekly Low-Space Reminder (Default OFF) ───
+
+pub fn weekly_reminder_script_path() -> Option<PathBuf> {
+    let base = std::env::var("LOCALAPPDATA").ok()?;
+    let dir = PathBuf::from(base).join("TidyDrive");
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join("low_space_check.ps1"))
+}
+
+pub fn build_weekly_check_script(threshold_gb: u64, exe_path: &Path) -> String {
+    let exe_esc = exe_path.to_string_lossy().replace('\'', "''");
+    format!(
+        "$free = [math]::Round((New-Object System.IO.DriveInfo 'C').AvailableFreeSpace / 1GB, 1)\r\n\
+if ($free -lt {threshold_gb}) {{\r\n\
+  Add-Type -AssemblyName System.Windows.Forms\r\n\
+  $r = [System.Windows.Forms.MessageBox]::Show(\"C 盘仅剩 $free GB（低于 {threshold_gb} GB），是否打开 TidyDrive 安全清理？\", \"TidyDrive 空间提醒\", 'YesNo', 'Warning')\r\n\
+  if ($r -eq 'Yes' -and (Test-Path '{exe_esc}')) {{ Start-Process '{exe_esc}' }}\r\n\
+}}\r\n"
+    )
+}
+
+pub fn set_weekly_low_space_task(enabled: bool, threshold_gb: u64, exe_path: &Path) -> Result<String, String> {
+    if !enabled {
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/TN", WEEKLY_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Some(sp) = weekly_reminder_script_path() {
+            let _ = fs::remove_file(sp);
+        }
+        return Ok("已关闭每周 C 盘空间提醒（已清理计划任务）".into());
+    }
+    let sp = weekly_reminder_script_path().ok_or("未找到 LOCALAPPDATA")?;
+    let body = build_weekly_check_script(threshold_gb.clamp(5, 200), exe_path);
+    fs::write(&sp, body).map_err(|e| format!("写入提醒脚本失败: {e}"))?;
+    let tr = format!(
+        "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"",
+        sp.to_string_lossy()
+    );
+    let out = Command::new("schtasks")
+        .args(["/Create", "/TN", WEEKLY_TASK_NAME, "/SC", "WEEKLY", "/D", "MON", "/ST", "10:00", "/F", "/TR", &tr])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("创建每周提醒任务失败: {e}"))?;
+    if !out.status.success() {
+        return Err("系统未允许创建计划任务（可稍后重试或用管理员模式开启）".into());
+    }
+    Ok(format!("已开启：每周一 10:00 仅检查一次 C 盘（低于 {threshold_gb} GB 才提醒）"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graceful_whitelist_blocks_arbitrary_and_system_processes() {
+        assert!(is_allowed_graceful_exe("Feishu.exe"));
+        assert!(is_allowed_graceful_exe("quark.exe"));
+        assert!(!is_allowed_graceful_exe("explorer.exe"));
+        assert!(!is_allowed_graceful_exe("svchost.exe"));
+        assert!(!is_allowed_graceful_exe("cmd.exe & calc.exe"));
+        assert_eq!(graceful_close_processes(&["explorer.exe".into(), "svchost.exe".into()]), 0);
+        assert_eq!(friendly_app_name("Weixin.exe"), "微信");
+    }
+
+    #[test]
+    fn weekly_script_escapes_quotes_and_checks_threshold() {
+        let s = build_weekly_check_script(25, Path::new(r"E:\Tools\Bob's\TidyDrive.exe"));
+        assert!(s.contains("-lt 25"));
+        assert!(s.contains("Bob''s"));
+    }
+
+    #[test]
+    fn infer_blocked_apps_ignores_unrelated_skip_reasons() {
+        let out = infer_blocked_apps_from_skips(&[
+            (r"C:\Windows\System32\foo.dll".into(), "命中保护名单".into()),
+        ]);
+        assert!(out.is_empty());
+    }
+}

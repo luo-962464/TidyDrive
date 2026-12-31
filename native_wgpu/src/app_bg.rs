@@ -755,15 +755,26 @@ impl App {
         });
     }
 
+    pub(crate) fn spawn_domestic_apps(&mut self) {
+        self.domestic_busy = true;
+        self.domestic_loaded = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let list = everyday_helpers::scan_domestic_apps();
+            let _ = tx.send(BgMsg::DomesticApps(list));
+        });
+    }
+
     pub(crate) fn spawn_cleanup(&mut self, items: Vec<native_cleanup::CleanupItem>, tag: &'static str) {
         if self.block_if_readonly() { return; }
         let excl = self.exclusions.clone();
         let app_roots = self.installed_app_roots.clone();
         let dry = self.app_cfg.dry_run;
         let tx = self.tx.clone();
-        let check_app_guard = !matches!(tag, "caches" | "orphans" | "mig_bak");
+        let check_app_guard = !matches!(tag, "caches" | "orphans" | "mig_bak" | "domestic");
         thread::spawn(move || {
             let _sleep_guard = SleepGuard::acquire();
+            let c_free_before = win_native::get_volume_stats("C:").map(|v| v.free_bytes).unwrap_or(0);
             let mut gated = Vec::new();
             let mut blocked = Vec::new();
             for it in items {
@@ -777,6 +788,7 @@ impl App {
             }
             let mut out = native_cleanup::execute_cleanup_items_with_exclusions(&gated, &excl, dry);
             out.skipped.extend(blocked);
+            let c_free_after = win_native::get_volume_stats("C:").map(|v| v.free_bytes).unwrap_or(c_free_before);
             let _ = tx.send(BgMsg::CleanupDone {
                 moved: out.moved_count,
                 bytes: out.recycled_bytes,
@@ -784,6 +796,8 @@ impl App {
                 vol_deltas: out.volume_free_deltas,
                 verified: out.recycle_verified,
                 tag,
+                c_free_before,
+                c_free_after,
             });
         });
     }
@@ -982,7 +996,7 @@ impl App {
         self.bd_busy || self.cat_hotspot_busy || self.suspects_busy || self.apps_busy || self.cache_busy || self.orphans_busy || self.large_busy
             || self.dup_busy || self.search_busy || self.index_busy || self.exp_tree_busy
             || self.hot_cold_busy || self.mig_busy || self.junctions_busy || self.mig_backups_busy || self.ai_busy
-            || self.heur_busy || self.judge_busy || self.sim_busy || self.hygiene_busy
+            || self.heur_busy || self.judge_busy || self.sim_busy || self.hygiene_busy || self.domestic_busy
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -1440,6 +1454,10 @@ impl App {
                     self.drive_health = drives;
                     self.hidden_space = hidden;
                 }
+                BgMsg::DomesticApps(list) => {
+                    self.domestic_apps = list;
+                    self.domestic_busy = false;
+                }
                 BgMsg::RulepackSynced(res) => {
                     self.rulepack_busy = false;
                     match res {
@@ -1458,14 +1476,16 @@ impl App {
                 BgMsg::UpdateChecked(res) => {
                     self.update_checking = false;
                     match res {
-                        Ok((tag, url, newer)) => {
+                        Ok((tag, _url, newer)) => {
                             let msg = if newer {
+                                self.update_download_url = Some(everyday_helpers::CNB_RELEASES_URL.to_string());
                                 if i18n::is_en(&self.lang) {
-                                    format!("New version {tag} available — open GitHub Releases to verify SHA-256")
+                                    format!("New version {tag} available — click Download below")
                                 } else {
-                                    format!("发现新版本 {tag}（只提示不自动下载）：{url}")
+                                    format!("发现新版本 {tag}（点下方按钮前往国内加速下载）")
                                 }
                             } else {
+                                self.update_download_url = None;
                                 i18n::tr(&self.lang, "当前已是最新版本", "You are on the latest version").to_string()
                             };
                             self.update_status = Some(msg.clone());
@@ -1597,9 +1617,11 @@ impl App {
                         _ => {}
                     }
                 }
-                BgMsg::CleanupDone { moved, bytes, skipped, vol_deltas, verified, tag } => {
+                BgMsg::CleanupDone { moved, bytes, skipped, vol_deltas, verified, tag, c_free_before, c_free_after } => {
                     self.cleanup_report = Some((moved, bytes, skipped.len()));
                     self.cleanup_report_detail = Some((moved, bytes, skipped.clone(), vol_deltas, verified));
+                    self.cleanup_c_before_after = if c_free_before > 0 { Some((c_free_before, c_free_after)) } else { None };
+                    self.cleanup_blocking_apps = everyday_helpers::infer_blocked_apps_from_skips(&skipped);
                     if moved > 0 {
                         store::invalidate_ui_caches();
                         self.bd_cache.clear();
@@ -1630,6 +1652,7 @@ impl App {
                     }
                     self.spawn_overview_refresh();
                     if tag == "caches" { self.spawn_caches(self.cache_is_eod); }
+                    else if tag == "domestic" { self.spawn_domestic_apps(); }
                     else if tag == "orphans" { self.spawn_orphans(); }
                     else if tag == "dups" { self.spawn_dups(); }
                     else if tag == "large" { self.spawn_large(); }

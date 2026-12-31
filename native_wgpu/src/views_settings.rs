@@ -130,34 +130,40 @@ impl App {
         }
         y += 38.0;
 
-        // 3a. Safety Modes (Dry-Run, Low-Space Alert, Read-Only Rescue) + Diagnostic & Update Tools
-        let sec3a_h = if self.update_status.is_some() { 102.0 } else { 78.0 };
+        // 3a. Safety Modes (Dry-Run, Low-Space Alert, Weekly Task, Read-Only Rescue) + Diagnostic & Update Tools
+        let sec3a_h = if self.update_status.is_some() { 108.0 } else { 82.0 };
         if vis(y, sec3a_h) {
             sc.divider(true, px, y, pw);
             let dry_lbl = if self.app_cfg.dry_run {
-                i18n::tr(l, "✓ 演练模式（只预览不删除）", "✓ Dry-Run (Preview Only)")
+                i18n::tr(l, "✓ 演练模式（只预览）", "✓ Dry-Run")
             } else {
-                i18n::tr(l, "演练模式（只预览）", "Dry-Run Mode")
+                i18n::tr(l, "演练模式", "Dry-Run")
             };
             let alert_lbl = if self.app_cfg.low_space_alert {
-                i18n::tr(l, "✓ 低空间启动提醒", "✓ Low-Space Alert")
+                i18n::tr(l, "✓ 低空间提醒", "✓ Low-Space Alert")
             } else {
-                i18n::tr(l, "低空间提醒（关）", "Low-Space Alert")
+                i18n::tr(l, "低空间提醒", "Low-Space Alert")
+            };
+            let wk_lbl = if self.app_cfg.weekly_reminder {
+                i18n::tr(l, "✓ 每周提醒(开)", "✓ Weekly Reminder")
+            } else {
+                i18n::tr(l, "每周 C 盘提醒(关)", "Weekly Alert (Off)")
             };
             let ro_lbl = if self.readonly_mode {
-                i18n::tr(l, "✓ 只读急救箱模式", "✓ Read-Only Rescue")
+                i18n::tr(l, "✓ 只读急救箱", "✓ Read-Only")
             } else {
-                i18n::tr(l, "只读急救箱模式", "Read-Only Mode")
+                i18n::tr(l, "只读急救箱", "Read-Only")
             };
             let mut tx = px;
             for (lbl, act, on) in [
                 (dry_lbl, HitAction::ToggleDryRun, self.app_cfg.dry_run),
                 (alert_lbl, HitAction::ToggleLowSpaceAlert, self.app_cfg.low_space_alert),
+                (wk_lbl, HitAction::ToggleWeeklyReminder, self.app_cfg.weekly_reminder),
                 (ro_lbl, HitAction::ToggleReadonlyMode, self.readonly_mode),
             ] {
                 let bw = est_text_w(lbl, 11.2) + 20.0;
                 sc.btn(true, [tx, y + 7.0, bw, 27.0], lbl, 0, on, act);
-                tx += bw + 8.0;
+                tx += bw + 7.0;
             }
             let r2 = y + 40.0;
             let mut rx = px;
@@ -173,7 +179,11 @@ impl App {
                 rx += bw + 6.0;
             }
             if let Some(ref msg) = self.update_status {
-                sc.text(true, fit_single_line(msg, pw, 11.2, false), px, r2 + 34.0, pw, 11.2, false, sc.t.blue_u, false);
+                let dl_w = if self.update_download_url.is_some() { 150.0 } else { 0.0 };
+                sc.text(true, fit_single_line(msg, (pw - dl_w - 8.0).max(120.0), 11.2, false), px, r2 + 34.0, (pw - dl_w - 8.0).max(120.0), 11.2, false, sc.t.blue_u, false);
+                if self.update_download_url.is_some() {
+                    sc.btn(true, [px + pw - 144.0, r2 + 31.0, 144.0, 24.0], i18n::tr(l, "前往国内加速下载", "Download (CNB)"), 1, false, HitAction::OpenUpdateDownload);
+                }
             }
         }
         y += sec3a_h;

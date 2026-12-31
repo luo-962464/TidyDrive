@@ -49,29 +49,47 @@ impl App {
             format!("{} ({})", i18n::tr(l, "暂存箱", "Hold Box"), self.vault_items.len())
         };
         sc.seg_bar(mx, 208.0, 32.0, &[
-            (i18n::tr(l, "日常垃圾", "Junk"), 84.0, self.clean_sub == CleanSub::Caches, HitAction::CleanSub(CleanSub::Caches)),
-            (i18n::tr(l, "卸载残留", "Leftovers"), 86.0, self.clean_sub == CleanSub::Orphans, HitAction::CleanSub(CleanSub::Orphans)),
-            (i18n::tr(l, "自动整理", "Organize"), 86.0, self.clean_sub == CleanSub::Archive, HitAction::CleanSub(CleanSub::Archive)),
-            (i18n::tr(l, "深度找垃圾", "Deep Find"), 94.0, self.clean_sub == CleanSub::DeepFind, HitAction::CleanSub(CleanSub::DeepFind)),
-            (vault_tab.as_str(), 90.0, self.clean_sub == CleanSub::Vault, HitAction::CleanSub(CleanSub::Vault)),
+            (i18n::tr(l, "日常垃圾", "Junk"), 72.0, self.clean_sub == CleanSub::Caches, HitAction::CleanSub(CleanSub::Caches)),
+            (i18n::tr(l, "常用专清", "Apps"), 72.0, self.clean_sub == CleanSub::Domestic, HitAction::CleanSub(CleanSub::Domestic)),
+            (i18n::tr(l, "卸载残留", "Leftovers"), 74.0, self.clean_sub == CleanSub::Orphans, HitAction::CleanSub(CleanSub::Orphans)),
+            (i18n::tr(l, "自动整理", "Organize"), 74.0, self.clean_sub == CleanSub::Archive, HitAction::CleanSub(CleanSub::Archive)),
+            (i18n::tr(l, "深度找垃圾", "Deep Find"), 84.0, self.clean_sub == CleanSub::DeepFind, HitAction::CleanSub(CleanSub::DeepFind)),
+            (vault_tab.as_str(), 82.0, self.clean_sub == CleanSub::Vault, HitAction::CleanSub(CleanSub::Vault)),
         ]);
 
         let c2_top = if let Some((mv, bytes, ref skips, ref vdeltas, verified)) = self.cleanup_report_detail {
-            let extra_h = if !skips.is_empty() || !vdeltas.is_empty() { 26.0 } else { 0.0 };
+            let has_blocks = !self.cleanup_blocking_apps.is_empty();
+            let extra_h = if has_blocks { 30.0 } else if !skips.is_empty() || !vdeltas.is_empty() { 26.0 } else { 0.0 };
             let bh = 44.0 + extra_h;
             let br = [mx, 248.0, mw, bh];
             sc.glass_card(br, 12.0);
-            let ver_s = if verified { i18n::tr(l, "回收站已核验", "RB verified") } else { i18n::tr(l, "回收站未核验增长", "RB unverified") };
-            let vd_s: String = vdeltas.iter().map(|(d, df)| format!("{d} {}", delta_fmt(*df as i128))).collect::<Vec<_>>().join(" ");
-            sc.text(false, format!("✅ {mv} {} ({}) · {ver_s} · {} {}{}", i18n::tr(l, "项已处理", "processed"), engine::fmt_bytes(bytes), i18n::tr(l, "跳过", "skipped"), skips.len(), if vd_s.is_empty() { String::new() } else { format!(" · 净余量 {vd_s}") }), br[0] + 16.0, br[1] + 10.0, mw - 380.0, 12.0, true, sc.t.green_u, false);
-            if !skips.is_empty() {
+            let ver_s = if verified { i18n::tr(l, "回收站已核验", "RB verified") } else { i18n::tr(l, "已入回收站", "Recycle Bin") };
+            let ba_s = if let Some((bf, af)) = self.cleanup_c_before_after {
+                let low_b = self.app_cfg.low_space_gb * 1024 * 1024 * 1024;
+                let tag_ok = if bf < low_b && af >= low_b {
+                    i18n::tr(l, " · 已脱离爆红！", " · Healthy!")
+                } else {
+                    ""
+                };
+                format!(" · C: {} → {}{tag_ok}", engine::fmt_bytes(bf), engine::fmt_bytes(af))
+            } else {
+                String::new()
+            };
+            sc.text(false, fit_single_line(&format!("✅ {mv} {} ({}){ba_s} · {ver_s}", i18n::tr(l, "项已处理", "processed"), engine::fmt_bytes(bytes)), (mw - 386.0).max(160.0), 11.8, false), br[0] + 16.0, br[1] + 10.0, (mw - 386.0).max(160.0), 11.8, true, sc.t.green_u, false);
+            if has_blocks {
+                let names: Vec<&str> = self.cleanup_blocking_apps.iter().map(|(_, n)| *n).collect();
+                let exes: Vec<String> = self.cleanup_blocking_apps.iter().map(|(e, _)| e.clone()).collect();
+                sc.text(false, fit_single_line(&format!("⚠ 检测到【{}】在后台托盘运行，退出后再重试", names.join(" / ")), (mw - 240.0).max(160.0), 10.8, false), br[0] + 16.0, br[1] + 36.0, (mw - 240.0).max(160.0), 10.8, false, sc.t.amber_u, false);
+                sc.btn(false, [br[0] + br[2] - 196.0, br[1] + 34.0, 88.0, 24.0], i18n::tr(l, "安全退出", "Safe Quit"), 0, false, HitAction::GracefulCloseApps(exes));
+                sc.btn(false, [br[0] + br[2] - 102.0, br[1] + 34.0, 88.0, 24.0], i18n::tr(l, "任务管理器", "Task Mgr"), 0, false, HitAction::OpenTaskManager);
+            } else if !skips.is_empty() {
                 let top_sk = skips.iter().take(10).map(|(p, r)| format!("{} ({})", Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or(p), r)).collect::<Vec<_>>().join("；");
-                sc.text(false, format!("{}：{}", i18n::tr(l, "跳过原因", "Skip reason"), ellipsize_end(&top_sk, 120)), br[0] + 16.0, br[1] + 34.0, mw - 220.0, 10.6, false, sc.t.amber_u, false);
+                sc.text(false, format!("{}：{}", i18n::tr(l, "跳过原因", "Skip reason"), ellipsize_end(&top_sk, 110)), br[0] + 16.0, br[1] + 34.0, mw - 220.0, 10.6, false, sc.t.amber_u, false);
             }
             sc.btn(false, [br[0] + br[2] - 48.0, br[1] + 7.0, 36.0, 28.0], i18n::tr(l, "关", "X"), 0, false, HitAction::DismissCleanupReport);
-            sc.btn(false, [br[0] + br[2] - 134.0, br[1] + 7.0, 80.0, 28.0], i18n::tr(l, "回收站", "Bin"), 0, false, HitAction::OpenRecycleBin);
+            sc.btn(false, [br[0] + br[2] - 170.0, br[1] + 7.0, 116.0, 28.0], i18n::tr(l, "删错了？点我找回", "Undo in Bin"), 0, false, HitAction::OpenRecycleBin);
             if !self.is_elevated && !skips.is_empty() {
-                sc.btn(false, [br[0] + br[2] - 238.0, br[1] + 7.0, 98.0, 28.0], i18n::tr(l, "管理员重试", "Retry Admin"), 1, false, HitAction::AskConfirm {
+                sc.btn(false, [br[0] + br[2] - 274.0, br[1] + 7.0, 98.0, 28.0], i18n::tr(l, "管理员重试", "Retry Admin"), 1, false, HitAction::AskConfirm {
                     title: i18n::tr(l, "以管理员权限重启", "Relaunch as Administrator").into(),
                     line1: i18n::tr(l, "将弹出系统确认框，允许后可清理需要更高权限的缓存。", "Triggers Windows UAC for elevated cleanup and fast reads.").into(),
                     line2: String::new(),
@@ -80,7 +98,7 @@ impl App {
                     action: Box::new(HitAction::RelaunchAdminMft),
                 });
             } else {
-                sc.btn(false, [br[0] + br[2] - 232.0, br[1] + 7.0, 92.0, 28.0], i18n::tr(l, "分享战绩", "Share Card"), 1, false, HitAction::OpenBentoStudio);
+                sc.btn(false, [br[0] + br[2] - 268.0, br[1] + 7.0, 92.0, 28.0], i18n::tr(l, "分享战绩", "Share Card"), 1, false, HitAction::OpenBentoStudio);
             }
             256.0 + bh
         } else {
@@ -95,9 +113,48 @@ impl App {
         let list_bot = c2[1] + c2[3] - 12.0;
         sc.list_clip = [c2[0] + 6.0, list_top, c2[2] - 12.0, (list_bot - list_top).max(1.0)];
         sc.divider(false, px, list_top - 1.0, pw);
-        if self.cache_busy || self.orphans_busy { sc.shimmer(px, list_top - 2.0, pw, time); }
+        if self.cache_busy || self.orphans_busy || self.domestic_busy { sc.shimmer(px, list_top - 2.0, pw, time); }
 
         match self.clean_sub {
+            CleanSub::Domestic => {
+                sc.text(false, fit_single_line(i18n::tr(l, "微信 / QQ / 飞书 / 剪映 / 夸克 专清（三栏安全分级，聊天数据库永久锁定）", "WeChat / QQ / Feishu / Jianying / Quark (Chat DB permanently locked)"), (pw - 120.0).max(160.0), 12.0, false), px, c2[1] + 19.0, (pw - 120.0).max(160.0), 12.0, false, sc.t.fg2, false);
+                sc.btn(false, [c2[0] + c2[2] - 114.0, c2[1] + 13.0, 94.0, 30.0], if self.domestic_busy { "..." } else { i18n::tr(l, "重新扫描", "Rescan") }, 1, false, HitAction::ScanDomesticApps);
+                let row_h = 60.0;
+                self.scroll_max = (self.domestic_apps.len() as f32 * row_h + 12.0 - sc.list_clip[3]).max(0.0);
+                if self.domestic_apps.is_empty() && !self.domestic_busy {
+                    sc.text(true, i18n::tr(l, "当前未在常见目录检测到微信/QQ/飞书/剪映/夸克数据。", "No WeChat/QQ/Feishu/Jianying/Quark folders found in default locations."), px, list_top + 20.0, pw, 12.5, false, sc.t.fg2, false);
+                }
+                for (i, d) in self.domestic_apps.iter().enumerate() {
+                    let ry = sc.snap(list_top + i as f32 * row_h - snap_scroll);
+                    if ry + row_h < list_top - 4.0 || ry > list_bot + 4.0 { continue; }
+                    if i > 0 { sc.divider(true, px, ry, pw); }
+                    let (fg, bg, badge) = match d.tier {
+                        everyday_helpers::AppTierKind::SafeCache => (sc.t.green_u, rgba(52, 199, 89, 0.16), i18n::tr(l, "纯缓存", "Cache")),
+                        everyday_helpers::AppTierKind::ReviewMedia => (sc.t.amber_u, rgba(255, 159, 10, 0.18), i18n::tr(l, "自查媒体", "Review")),
+                        everyday_helpers::AppTierKind::LockedChat => (sc.t.fg3, sc.t.track, i18n::tr(l, "聊天已锁", "Locked")),
+                    };
+                    sc.pill(true, px, ry + 19.0, 62.0, 22.0, badge, fg, bg, [0.0; 4]);
+                    let lbl = if i18n::is_en(l) { d.label_en } else { d.label_zh };
+                    let tw = (pw - 320.0).max(120.0);
+                    sc.text(true, fit_single_line(&format!("{lbl} ({} {})", d.files, i18n::tr(l, "个文件", "files")), tw, 13.0, false), px + 70.0, ry + 10.0, tw, 13.0, true, sc.t.fg1, false);
+                    sc.text(true, ellipsize_head(&d.path, (tw / 6.6).max(20.0) as usize), px + 70.0, ry + 31.0, tw, 11.0, false, sc.t.fg3, false);
+                    sc.row_ctx([px, ry, pw, row_h], d.path.clone(), lbl.to_string(), Some(format!("{} · {}", d.app, engine::fmt_bytes(d.bytes))), false);
+                    let bx_end = c2[0] + c2[2] - 28.0;
+                    sc.text(true, engine::fmt_bytes(d.bytes), bx_end - 230.0, ry + 20.0, 82.0, 12.6, true, sc.t.fg1, true);
+                    sc.btn(true, [bx_end - 140.0, ry + 15.0, 52.0, 29.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(d.path.clone()));
+                    match d.tier {
+                        everyday_helpers::AppTierKind::SafeCache => {
+                            sc.btn(true, [bx_end - 80.0, ry + 15.0, 80.0, 29.0], i18n::tr(l, "清进回收站", "Recycle"), 3, false, HitAction::AskRecycleSingle { path: d.path.clone(), action: "clean_children".into(), label: lbl.into(), tag: "domestic" });
+                        }
+                        everyday_helpers::AppTierKind::ReviewMedia => {
+                            sc.pill(true, bx_end - 80.0, ry + 18.0, 80.0, 22.0, i18n::tr(l, "点打开自查", "Inspect"), sc.t.amber_u, rgba(255, 159, 10, 0.14), [0.0; 4]);
+                        }
+                        everyday_helpers::AppTierKind::LockedChat => {
+                            sc.pill(true, bx_end - 80.0, ry + 18.0, 80.0, 22.0, i18n::tr(l, "永久保护", "Protected"), sc.t.green_u, rgba(52, 199, 89, 0.12), [0.0; 4]);
+                        }
+                    }
+                }
+            }
             CleanSub::Caches => {
                 if let Some(sub_parent) = &self.cache_sub_parent {
                     let sub_sel_b: u64 = self.cache_sub_items.iter().filter(|it| self.cache_sub_selected.contains(&it.path)).map(|it| it.size_bytes).sum();

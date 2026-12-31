@@ -577,6 +577,27 @@ impl App {
                 sc.ov_i.push(GlassInstance { rect: open_r, radii: [9.5; 4], fill: if oh_b { sc.t.btn_hover } else { sc.t.btn_fill }, border: sc.t.subtle_border, glass: [0.0; 4], meta: [0.0; 4] });
                 sc.ov_t.push(TextItem { text: i18n::tr(&self.lang, "打开回收站查看", "Open Bin First").into(), x: open_r[0] + 16.0, y: open_r[1] + 7.5, max_w: 100.0, size: 11.6, line_h: 17.0, bold: false, color: sc.t.fg1, align_right: false });
                 sc.hits.push(HitBox { rect: open_r, action: HitAction::OpenRecycleBin });
+            } else if matches!(m.kind, ModalKind::Migrate { .. }) && !self.mig_blocking_apps.is_empty() {
+                let exes: Vec<String> = self.mig_blocking_apps.iter().map(|(e, _)| e.clone()).collect();
+                let cl_r = [mr[0] + 24.0, mr[1] + mh2 - 52.0, 116.0, 32.0];
+                sc.ov_i.push(GlassInstance { rect: cl_r, radii: [9.5; 4], fill: rgba(255, 159, 10, 0.22), border: sc.t.amber_f, glass: [0.0; 4], meta: [0.0; 4] });
+                let cl_lbl = i18n::tr(&self.lang, "安全退出占用软件", "Safe Quit App");
+                let cw_l = est_text_w(cl_lbl, 11.2);
+                sc.ov_t.push(TextItem { text: cl_lbl.into(), x: cl_r[0] + (cl_r[2] - cw_l) * 0.5, y: cl_r[1] + 7.5, max_w: cl_r[2], size: 11.2, line_h: 16.0, bold: true, color: sc.t.amber_u, align_right: false });
+                sc.hits.push(HitBox { rect: cl_r, action: HitAction::GracefulCloseApps(exes) });
+                let tm_r = [mr[0] + 148.0, mr[1] + mh2 - 52.0, 96.0, 32.0];
+                sc.ov_i.push(GlassInstance { rect: tm_r, radii: [9.5; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0; 4], meta: [0.0; 4] });
+                let tm_lbl = i18n::tr(&self.lang, "任务管理器", "Task Mgr");
+                let tw_l = est_text_w(tm_lbl, 11.2);
+                sc.ov_t.push(TextItem { text: tm_lbl.into(), x: tm_r[0] + (tm_r[2] - tw_l) * 0.5, y: tm_r[1] + 7.5, max_w: tm_r[2], size: 11.2, line_h: 16.0, bold: false, color: sc.t.fg1, align_right: false });
+                sc.hits.push(HitBox { rect: tm_r, action: HitAction::OpenTaskManager });
+            } else if single_ok {
+                let sc_r = [mr[0] + 24.0, mr[1] + mh2 - 52.0, 146.0, 32.0];
+                sc.ov_i.push(GlassInstance { rect: sc_r, radii: [9.5; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0; 4], meta: [0.0; 4] });
+                let slbl = i18n::tr(&self.lang, "同时放桌面快捷方式", "Add Desktop Shortcut");
+                let sw_l = est_text_w(slbl, 11.2);
+                sc.ov_t.push(TextItem { text: slbl.into(), x: sc_r[0] + (sc_r[2] - sw_l) * 0.5, y: sc_r[1] + 7.5, max_w: sc_r[2], size: 11.2, line_h: 16.0, bold: false, color: sc.t.fg1, align_right: false });
+                sc.hits.push(HitBox { rect: sc_r, action: HitAction::CreateDesktopShortcut });
             }
 
             let ok_r = [mr[0] + mw2 - 142.0, mr[1] + mh2 - 52.0, 118.0, 32.0];
