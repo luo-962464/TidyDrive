@@ -262,25 +262,54 @@ fn create_blur_targets(
 impl GlassRenderer {
     pub fn try_new(window: Arc<Window>) -> Result<Self, String> {
         let t_all = std::time::Instant::now();
-        let size = window.inner_size();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
-            ..Default::default()
+        // Overlap ~37 MB font reads & FontSystem DB parsing with DX12 adapter/pipeline init!
+        let font_handle = std::thread::spawn(|| {
+            let t_font = std::time::Instant::now();
+            let mut db = glyphon::fontdb::Database::new();
+            let mut font_family_name = "sans-serif".to_string();
+            for p in [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyhbd.ttc"] {
+                if let Ok(bytes) = std::fs::read(p) {
+                    db.load_font_data(bytes);
+                    font_family_name = "Microsoft YaHei".to_string();
+                }
+            }
+            if font_family_name == "sans-serif" {
+                if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\simhei.ttf") {
+                    db.load_font_data(bytes);
+                    font_family_name = "SimHei".to_string();
+                } else {
+                    db.load_system_fonts();
+                }
+            }
+            if let Ok(sym) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+                db.load_font_data(sym);
+            }
+            let fs = FontSystem::new_with_locale_and_db("zh-CN".to_string(), db);
+            (fs, font_family_name, t_font.elapsed().as_secs_f64() * 1000.0)
         });
-        let surface = instance
-            .create_surface(window)
-            .map_err(|e| format!("无法创建图形渲染窗口表面（请检查显卡驱动或远程桌面环境）：{e}"))?;
-        // Strictly enumerate DX12 first so hybrid laptops never wake the dGPU Vulkan ICD!
+        let size = window.inner_size();
+        // Strictly load ONLY DX12 by default so Windows never loads vulkan-1.dll / dGPU Vulkan ICDs (~250-500ms saved!).
         // Optional diagnostic override: TIDYDRIVE_GPU_BACKEND=vulkan|dx12
         let force_backend = std::env::var("TIDYDRIVE_GPU_BACKEND").unwrap_or_default().to_lowercase();
-        let mut all_adapters = if force_backend == "vulkan" {
-            instance.enumerate_adapters(wgpu::Backends::VULKAN)
-        } else {
-            instance.enumerate_adapters(wgpu::Backends::DX12)
-        };
+        let primary_backend = if force_backend == "vulkan" { wgpu::Backends::VULKAN } else { wgpu::Backends::DX12 };
+        let mut instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: primary_backend,
+            ..Default::default()
+        });
+        let mut surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("无法创建图形渲染窗口表面（请检查显卡驱动或远程桌面环境）：{e}"))?;
+        let mut all_adapters = instance.enumerate_adapters(primary_backend);
         if !all_adapters.iter().any(|a| a.is_surface_supported(&surface)) {
             let fallback = if force_backend == "vulkan" { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN };
-            all_adapters.extend(instance.enumerate_adapters(fallback));
+            instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: fallback,
+                ..Default::default()
+            });
+            surface = instance
+                .create_surface(window)
+                .map_err(|e| format!("无法创建图形渲染窗口表面（请检查显卡驱动或远程桌面环境）：{e}"))?;
+            all_adapters = instance.enumerate_adapters(fallback);
         }
         let adapter = all_adapters
             .iter()
@@ -337,17 +366,18 @@ impl GlassRenderer {
         let pso_cache_path = std::env::var("LOCALAPPDATA")
             .ok()
             .map(|b| std::path::PathBuf::from(b).join("TidyDrive").join("pso.bin"));
-        let pso_cache = if supports_pso_cache {
+        let (pso_cache, pso_init_data) = if supports_pso_cache {
             let init_data = pso_cache_path.as_ref().and_then(|p| std::fs::read(p).ok());
-            Some(unsafe {
+            let cache = Some(unsafe {
                 device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
                     label: Some("tidydrive_pso_cache"),
                     data: init_data.as_deref(),
                     fallback: true,
                 })
-            })
+            });
+            (cache, init_data)
         } else {
-            None
+            (None, None)
         };
 
         let caps = surface.get_capabilities(&adapter);
@@ -628,7 +658,7 @@ impl GlassRenderer {
 
         if let (Some(ref c), Some(ref p)) = (&pso_cache, &pso_cache_path) {
             if let Some(bytes) = c.get_data() {
-                if !bytes.is_empty() {
+                if !bytes.is_empty() && pso_init_data.as_deref() != Some(bytes.as_slice()) {
                     if let Some(parent) = p.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
@@ -641,32 +671,14 @@ impl GlassRenderer {
         let blur_globals = make_blur_globals(&device, config.width as f32, config.height as f32, blur.width, blur.height, false);
         let blur_binds = make_blur_binds(&device, &bind_layout, &blur_globals, &blur, &sampler, &icon_u_buf);
 
-        let t_font = std::time::Instant::now();
-        // Load ONLY needed Windows fonts directly into a minimal DB (skips scanning 400+ system fonts!).
-        let mut db = glyphon::fontdb::Database::new();
-        let mut font_family_name = "sans-serif".to_string();
-        for p in [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyhbd.ttc"] {
-            if let Ok(bytes) = std::fs::read(p) {
-                db.load_font_data(bytes);
-                font_family_name = "Microsoft YaHei".to_string();
-            }
-        }
-        if font_family_name == "sans-serif" {
-            if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\simhei.ttf") {
-                db.load_font_data(bytes);
-                font_family_name = "SimHei".to_string();
-            } else {
-                db.load_system_fonts();
-            }
-        }
-        // Optional lightweight symbol font so arrows/warning/check glyphs never render as boxes
-        if let Ok(sym) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
-            db.load_font_data(sym);
-        }
-        let font_system = FontSystem::new_with_locale_and_db("zh-CN".to_string(), db);
-        let font_ms = t_font.elapsed().as_secs_f64() * 1000.0;
-        let gpu_ms = t_all.elapsed().as_secs_f64() * 1000.0 - font_ms;
-        let adapter_name = format!("{adapter_name} [gpu={gpu_ms:.0}ms font={font_ms:.0}ms]");
+        let gpu_only_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        let (font_system, font_family_name, font_ms) = font_handle.join().unwrap_or_else(|_| {
+            let mut db = glyphon::fontdb::Database::new();
+            db.load_system_fonts();
+            (FontSystem::new_with_locale_and_db("zh-CN".to_string(), db), "sans-serif".to_string(), 0.0)
+        });
+        let total_init_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        let adapter_name = format!("{adapter_name} [gpu={gpu_only_ms:.0}ms font={font_ms:.0}ms total={total_init_ms:.0}ms]");
 
         let swash_cache = SwashCache::new();
         let glyph_cache = Cache::new(&device);

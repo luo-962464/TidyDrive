@@ -94,6 +94,12 @@ pub(crate) enum BgMsg {
         cached_apps: Vec<AppFootprint>,
         interrupted_migs: Vec<migrator::InterruptedMigration>,
         healed_hardlinks: usize,
+        installed_app_roots: Vec<String>,
+        vault_items: Vec<quarantine::QuarantineItem>,
+        snapshots: Vec<SnapshotFrame>,
+        ai_deep_dl: Option<DeepPathStats>,
+        rulepack_summary: (usize, String, bool),
+        ai_profiles: Vec<AiProfileEntry>,
     },
 }
 

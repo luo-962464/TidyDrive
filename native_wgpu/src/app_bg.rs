@@ -111,7 +111,7 @@ impl App {
         let tx = self.tx.clone();
         let elev = self.is_elevated;
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(350));
+            thread::sleep(Duration::from_millis(1500));
             for d in targets {
                 let bd = if elev {
                     ntfs_mft::scan_drive_mft(&d)
@@ -565,9 +565,31 @@ impl App {
         let src = self.mig_custom_src.clone();
         let dst = self.mig_custom_dst.clone();
         let active_drv = self.active_drive.clone();
+        let ai_path_init = self.ai_path.clone();
         let wk_on = self.app_cfg.weekly_reminder;
         let wk_gb = self.app_cfg.low_space_gb;
         thread::spawn(move || {
+            // Kick off Recycle Bin policy/sizes refresh asynchronously too!
+            let drv_list: Vec<VolumeStats> = win_native::list_fixed_drives()
+                .into_iter()
+                .filter_map(|d| win_native::get_volume_stats(&d))
+                .collect();
+            let dnames: Vec<String> = drv_list.iter().map(|d| d.drive.clone()).collect();
+            let rb_pol = native_cleanup::inspect_recycle_bin_policy(&dnames);
+            let (mut rbi, mut rbb) = (0u64, 0u64);
+            for d in &drv_list {
+                if let Some(q) = win_native::query_recycle_bin(Some(&d.drive)) {
+                    rbi += q.items;
+                    rbb += q.bytes;
+                }
+            }
+            let _ = tx.send(BgMsg::Overview { drives: drv_list, rb: RecycleBinStats { items: rbi, bytes: rbb }, rb_pol });
+            let installed_app_roots = engine::collect_installed_app_roots();
+            let vault_items = quarantine::load_active_quarantine();
+            let snapshots = engine::load_snapshots(&active_drv);
+            let ai_deep_dl = (!ai_path_init.is_empty()).then(|| engine::inspect_path_deep(&ai_path_init));
+            let rulepack_summary = rulepack::active_rulepack_summary();
+            let ai_profiles = ai_client::load_ai_profiles();
             if wk_on {
                 if let Ok(exe) = std::env::current_exe() {
                     everyday_helpers::refresh_weekly_script_if_enabled(true, wk_gb, &exe);
@@ -650,6 +672,12 @@ impl App {
                 cached_apps,
                 interrupted_migs,
                 healed_hardlinks,
+                installed_app_roots,
+                vault_items,
+                snapshots,
+                ai_deep_dl,
+                rulepack_summary,
+                ai_profiles,
             });
         });
     }
@@ -1400,8 +1428,20 @@ impl App {
                     cached_apps,
                     interrupted_migs,
                     healed_hardlinks,
+                    installed_app_roots,
+                    vault_items,
+                    snapshots,
+                    ai_deep_dl,
+                    rulepack_summary,
+                    ai_profiles,
                 } => {
                     self.hydrate_busy = false;
+                    self.installed_app_roots = installed_app_roots;
+                    if self.vault_items.is_empty() { self.vault_items = vault_items; }
+                    if self.snapshots.is_empty() { self.snapshots = snapshots; }
+                    if self.ai_deep.is_none() { self.ai_deep = ai_deep_dl; }
+                    self.rulepack_summary = rulepack_summary;
+                    if self.ai_profiles.is_empty() { self.ai_profiles = ai_profiles; }
                     let im_cnt = interrupted_migs.len();
                     self.interrupted_migs = interrupted_migs;
                     if healed_hardlinks > 0 {

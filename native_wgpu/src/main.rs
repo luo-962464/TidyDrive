@@ -637,6 +637,7 @@ struct App {
     vault_items: Vec<quarantine::QuarantineItem>,
     judge_busy: bool,
     hydrate_busy: bool,
+    bg_started: bool,
     arena: Option<arena_index::ArenaTree>,
 
     exp_show_apps_games: bool,
@@ -762,19 +763,9 @@ impl App {
         let all_drives: Vec<String> = raw_drives.iter().map(|d| d.drive.clone()).collect();
         let drives = filter_allowed_drives(raw_drives, &app_cfg.allowed_drives);
         let drv_names: Vec<String> = drives.iter().map(|d| d.drive.clone()).collect();
-        let rb_policy = native_cleanup::inspect_recycle_bin_policy(&drv_names);
-        let (rb, rb_per_drive) = {
-            let (mut i, mut b) = (0u64, 0u64);
-            let mut per = Vec::with_capacity(drives.len());
-            for d in &drives {
-                if let Some(q) = win_native::query_recycle_bin(Some(&d.drive)) {
-                    i += q.items;
-                    b += q.bytes;
-                    per.push((d.drive.clone(), q));
-                }
-            }
-            (RecycleBinStats { items: i, bytes: b }, per)
-        };
+        // Deferred off App::new() main thread -> populated immediately by spawn_startup_hydrate()!
+        let rb_policy: Vec<RecyclePolicy> = Vec::new();
+        let (rb, rb_per_drive) = (RecycleBinStats { items: 0, bytes: 0 }, Vec::new());
         let active_drive = if drives.iter().any(|d| d.drive.eq_ignore_ascii_case(&app_cfg.default_drive)) {
             app_cfg.default_drive.clone()
         } else {
@@ -794,7 +785,7 @@ impl App {
         let archive_temp_warn = win_native::is_running_from_archive_temp();
         let prof = std::env::var("USERPROFILE").unwrap_or_default();
         let dl_dir = if !prof.is_empty() { format!("{prof}\\Downloads") } else { format!("{active_drive}\\") };
-        let snapshots = engine::load_snapshots(&active_drive);
+        let snapshots: Vec<SnapshotFrame> = Vec::new();
         let usn_status: Option<UsnStatus> = None;
         let ai_cfg = ai_client::load_ai_config();
         let default_mig_src = if !prof.is_empty() { format!("{prof}\\Downloads") } else { String::new() };
@@ -812,7 +803,7 @@ impl App {
         let exp_sub = match (nav, sub) { (2, 1) => ExpSub::Large, (2, 2) => ExpSub::Dups, (2, 3) => ExpSub::Dups, (2, 4) => ExpSub::Search, (2, 5) => ExpSub::Similar, (2, 6) => ExpSub::Hygiene, _ => ExpSub::Large };
         let mig_sub = match (nav, sub) { (3, 1) => MigSub::Software, (3, 2) => MigSub::Links, (3, 3) => MigSub::EnvVars, (3, 4) => MigSub::HotCold, (3, 5) => MigSub::History, _ => MigSub::Folders };
         let ai_sub = match (nav, sub) { (4, 1) => AiSub::Ask, _ => AiSub::Inspect };
-        let ai_profiles = ai_client::load_ai_profiles();
+        let ai_profiles: Vec<AiProfileEntry> = Vec::new();
         let mig_history: Vec<migrator::MigHistoryEntry> = Vec::new();
         let cached_apps: Vec<AppFootprint> = Vec::new();
         let apps_loaded_init = false;
@@ -967,14 +958,15 @@ impl App {
             rulepack_url_in: String::new(),
             rulepack_sha_in: String::new(),
             rulepack_busy: false,
-            rulepack_summary: rulepack::active_rulepack_summary(),
-            vault_items: quarantine::load_active_quarantine(),
+            rulepack_summary: (0, String::new(), false),
+            vault_items: Vec::new(),
             judge_busy: false,
             hydrate_busy: true,
+            bg_started: false,
             arena: None,
             exp_show_apps_games: false,
             dup_include_apps: false,
-            installed_app_roots: engine::collect_installed_app_roots(),
+            installed_app_roots: Vec::new(),
             pending_startup_large: false,
             pending_startup_search: None,
             exp_root: "ALL".into(),
@@ -1045,7 +1037,7 @@ impl App {
             ledger_entries: Vec::new(),
             ai_path: dl_dir.clone(),
             ai_res: (!dl_dir.is_empty()).then(|| engine::explain_path_offline(&dl_dir)),
-            ai_deep: (!dl_dir.is_empty()).then(|| engine::inspect_path_deep(&dl_dir)),
+            ai_deep: None,
             ai_question: "我现在 C 盘空间较紧，优先先清哪些或搬哪些最安全？".into(),
             ai_answer: None,
             ai_history: Vec::new(),
@@ -1067,12 +1059,9 @@ impl App {
             tx,
             rx,
         };
-        app.spawn_breakdown(&active_drive);
-        app.spawn_startup_hydrate();
         if archive_temp_warn.is_some() {
             app.toast("检测到直接从压缩包临时目录启动，请先完整解压到固定文件夹后再做搬家/索引", true);
         }
-        app.spawn_prewarm_drives();
         if !app.app_cfg.disclaimer_accepted && app.smoke_shot.is_none() {
             app.modal = Some(PendingModal {
                 title: i18n::tr(&app.lang, "TidyDrive 安全守则与免责须知", "TidyDrive Safety Rules & Disclaimer").into(),
@@ -1096,35 +1085,58 @@ impl App {
                 });
             }
         }
-        if nav == 0 && ov_sub == OvSub::Apps && !app.apps_loaded { app.spawn_apps(); }
-        if nav == 0 && ov_sub == OvSub::Snapshots { app.spawn_suspects(); }
-        if nav == 0 && ov_sub == OvSub::Health { app.spawn_health_meta(); }
-        if nav == 1 {
-            if clean_sub == CleanSub::Orphans { app.spawn_orphans(); }
-            else if clean_sub == CleanSub::Caches { app.spawn_caches(false); }
-            else if clean_sub == CleanSub::DeepFind { app.spawn_heuristic(); }
-            else if clean_sub == CleanSub::Vault { app.vault_items = quarantine::load_active_quarantine(); }
-            else if clean_sub == CleanSub::Domestic { app.spawn_domestic_apps(); }
-        }
-        if nav == 2 && exp_sub == ExpSub::Tree {
-            let p = app.exp_tree_path.clone();
-            app.spawn_exp_tree(&p);
-        }
-        if nav == 2 && exp_sub == ExpSub::Similar { app.spawn_similar_photos(); }
-        if nav == 2 && exp_sub == ExpSub::Hygiene { app.spawn_hygiene(); }
-        if nav == 3 {
-            app.spawn_mig();
-            if mig_sub == MigSub::Software {
-                if app.mig_catalog.is_empty() {
-                    app.mig_catalog = migrator::scan_software_migration_catalog(&app.apps, &app.exclusions);
-                }
-                if !app.apps_loaded { app.spawn_apps(); }
-            }
-            if mig_sub == MigSub::Links { app.spawn_junctions(); }
-            if mig_sub == MigSub::HotCold { app.spawn_hot_cold(); }
-            if mig_sub == MigSub::History { app.spawn_mig_history(); }
-        }
+        app.boot_trace("app_new_done");
         app
+    }
+
+    fn boot_trace(&self, tag: &str) {
+        if std::env::var_os("TIDYDRIVE_BOOT_TRACE").is_some() {
+            let ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+            let lp = std::env::temp_dir().join("tidydrive_boot.log");
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(lp) {
+                let _ = writeln!(f, "{tag}={ms:.1}ms");
+            }
+        }
+    }
+
+    /// Launches disk/registry/index background refreshes strictly AFTER Frame 1 is rendered & visible
+    /// so zero disk or CPU contention slows down window creation, DX12 setup, or first paint!
+    fn kickoff_deferred_startup_bg(&mut self) {
+        if self.bg_started { return; }
+        self.bg_started = true;
+        let active_drive = self.active_drive.clone();
+        self.spawn_breakdown(&active_drive);
+        self.spawn_startup_hydrate();
+        self.spawn_prewarm_drives();
+        if self.nav == 0 && self.ov_sub == OvSub::Apps && !self.apps_loaded { self.spawn_apps(); }
+        if self.nav == 0 && self.ov_sub == OvSub::Snapshots { self.spawn_suspects(); }
+        if self.nav == 0 && self.ov_sub == OvSub::Health && !self.health_meta_loaded { self.spawn_health_meta(); }
+        if self.nav == 1 {
+            if self.clean_sub == CleanSub::Orphans && !self.orphans_loaded { self.spawn_orphans(); }
+            else if self.clean_sub == CleanSub::Caches && !self.cache_loaded { self.spawn_caches(false); }
+            else if self.clean_sub == CleanSub::DeepFind && !self.heur_loaded { self.spawn_heuristic(); }
+            else if self.clean_sub == CleanSub::Vault { self.vault_items = quarantine::load_active_quarantine(); }
+            else if self.clean_sub == CleanSub::Domestic && !self.domestic_loaded { self.spawn_domestic_apps(); }
+        }
+        if self.nav == 2 && self.exp_sub == ExpSub::Tree {
+            let p = self.exp_tree_path.clone();
+            self.spawn_exp_tree(&p);
+        }
+        if self.nav == 2 && self.exp_sub == ExpSub::Similar { self.spawn_similar_photos(); }
+        if self.nav == 2 && self.exp_sub == ExpSub::Hygiene { self.spawn_hygiene(); }
+        if self.nav == 3 {
+            self.spawn_mig();
+            if self.mig_sub == MigSub::Software {
+                if self.mig_catalog.is_empty() {
+                    self.mig_catalog = migrator::scan_software_migration_catalog(&self.apps, &self.exclusions);
+                }
+                if !self.apps_loaded { self.spawn_apps(); }
+            }
+            if self.mig_sub == MigSub::Links { self.spawn_junctions(); }
+            if self.mig_sub == MigSub::HotCold { self.spawn_hot_cold(); }
+            if self.mig_sub == MigSub::History { self.spawn_mig_history(); }
+        }
     }
 
     fn hwnd_raw(&self) -> isize {
@@ -1369,17 +1381,28 @@ impl ApplicationHandler for App {
             }
         }
         self.sync_dwm();
+        self.boot_trace("win_created");
         match GlassRenderer::try_new(win.clone()) {
-            Ok(r) => self.renderer = Some(r),
+            Ok(r) => {
+                if std::env::var_os("TIDYDRIVE_BOOT_TRACE").is_some() {
+                    self.boot_trace(&format!("renderer_ready [{}]", r.adapter_name()));
+                }
+                self.renderer = Some(r);
+            }
             Err(e) => {
                 data::show_message_box("TidyDrive 图形初始化失败", &e, true);
                 event_loop.exit();
                 return;
             }
         }
+        // Paint Frame 1 BEFORE showing the window -> instant crisp glass with zero white/blank flash!
+        self.redraw();
+        self.boot_trace("first_frame_rendered");
         win.set_visible(true);
+        self.boot_trace("win_visible");
         self.startup_ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
         self.self_mem_mb = engine::query_self_memory_mb();
+        self.kickoff_deferred_startup_bg();
         self.request_redraw_once();
     }
 
