@@ -208,7 +208,8 @@ impl App {
 
         // 4. Online AI API + DPAPI Encrypted Key Management + 9 Wrapping Presets + Saved Profiles
         let prof_h = if self.ai_profiles.is_empty() { 0.0 } else { 26.0 + self.ai_profiles.len() as f32 * 30.0 };
-        let ai_blk_h = (if self.ai_test_badge.is_some() { 324.0 } else { 300.0 }) + prof_h;
+        let ollama_h = if self.ai_cfg.provider == "ollama" || !self.ollama_models.is_empty() { 34.0 } else { 0.0 };
+        let ai_blk_h = (if self.ai_test_badge.is_some() { 324.0 } else { 300.0 }) + ollama_h + prof_h;
         if vis(y, ai_blk_h) {
             sc.divider(true, px, y, pw);
             y += 12.0;
@@ -244,6 +245,20 @@ impl App {
             sc.btn(true, [px + pw - 230.0, y, 106.0, 30.0], i18n::tr(l, "存为多方案", "Save Profile"), 0, false, HitAction::SaveAiProfileSlot);
             sc.btn(true, [px + pw - 116.0, y, 116.0, 30.0], i18n::tr(l, "加密保存", "Save Encrypted"), 1, false, HitAction::SaveAiConfig);
             y += 38.0;
+            if self.ai_cfg.provider == "ollama" || !self.ollama_models.is_empty() {
+                let mut ox = px;
+                let det_lbl = if self.ollama_busy { i18n::tr(l, "探测中...", "Scanning...") } else { i18n::tr(l, "检测本地模型", "Detect Ollama") };
+                let dbw = est_text_w(det_lbl, 11.2) + 20.0;
+                sc.btn(true, [ox, y, dbw, 26.0], det_lbl, 0, false, HitAction::DetectOllamaModels);
+                ox += dbw + 8.0;
+                for m in self.ollama_models.iter().take(6) {
+                    let mw_c = (est_text_w(m, 11.0) + 18.0).min(180.0);
+                    if ox + mw_c > px + pw { break; }
+                    sc.btn(true, [ox, y, mw_c, 26.0], &fit_single_line(m, mw_c - 10.0, 11.0, false), 0, self.ai_cfg.model == *m, HitAction::SelectOllamaModel(m.clone()));
+                    ox += mw_c + 6.0;
+                }
+                y += 34.0;
+            }
             if let Some((bmsg, ok)) = &self.ai_test_badge {
                 sc.text(true, format!("{} {bmsg}", i18n::tr(l, "接口状态：", "Status:")), px, y, pw, 11.8, true, if *ok { sc.t.green_u } else { sc.t.amber_u }, false);
                 y += 22.0;

@@ -1031,9 +1031,45 @@ impl App {
         });
     }
 
+    fn build_live_disk_context(&self) -> String {
+        let mut lines = Vec::new();
+        let drives_s: Vec<String> = self
+            .drives
+            .iter()
+            .map(|d| format!("{} free {}/{} ({:.0}% used)", d.drive, engine::fmt_bytes(d.free_bytes), engine::fmt_bytes(d.total_bytes), d.used_pct))
+            .collect();
+        if !drives_s.is_empty() {
+            lines.push(format!("Drives: {}", drives_s.join("; ")));
+        }
+        if self.cache_loaded {
+            let l1_b: u64 = self.caches.iter().filter(|c| c.risk == "L1").map(|c| c.size_bytes).sum();
+            let l1_n = self.caches.iter().filter(|c| c.risk == "L1").count();
+            let l2_b: u64 = self.caches.iter().filter(|c| c.risk != "L1").map(|c| c.size_bytes).sum();
+            lines.push(format!("Scanned safe junk L1: {} ({} items); Review L2: {}", engine::fmt_bytes(l1_b), l1_n, engine::fmt_bytes(l2_b)));
+        }
+        if self.recycle_bin.bytes > 0 {
+            lines.push(format!("Recycle Bin: {} ({} items)", engine::fmt_bytes(self.recycle_bin.bytes), self.recycle_bin.items));
+        }
+        if self.mig_loaded && !self.mig_items.is_empty() {
+            let tot_m: u64 = self.mig_items.iter().map(|m| m.size_bytes).sum();
+            lines.push(format!("Migration candidates: {} folders ({} total)", self.mig_items.len(), engine::fmt_bytes(tot_m)));
+        }
+        lines.join("\n")
+    }
+
     pub(crate) fn run_local_ai_inspect(&mut self, raw: &str) {
+        let changed = raw.trim() != self.ai_path.trim();
         self.ai_path = raw.to_string();
         self.ai_res = Some(engine::explain_path_offline(raw));
+        self.ai_last_error = None;
+        if changed {
+            self.ai_cancel_flag.store(true, Ordering::Relaxed);
+            self.ai_req_epoch = self.ai_req_epoch.wrapping_add(1);
+            self.ai_busy = false;
+            self.ai_deep = None;
+            self.ai_inspect_answer = None;
+            self.ai_inspect_verdict = None;
+        }
         let p = raw.to_string();
         let tx = self.tx.clone();
         self.spawn_guarded("inspect", move || {
@@ -1043,67 +1079,127 @@ impl App {
     }
 
     pub(crate) fn spawn_online_ai_inspect(&mut self) {
-        if !self.ai_cfg.enabled {
-            self.toast("请先在「系统设置」启用在线 AI 并保存配置", true);
+        if !self.ai_cfg.enabled || self.ai_cfg.provider == "offline" {
+            self.toast(i18n::tr(&self.lang, "请先在「系统设置」启用在线 AI 并保存配置", "Enable online AI in Settings first"), true);
             return;
         }
+        if self.ai_busy {
+            return;
+        }
+        self.ai_cancel_flag.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_cancel_flag = cancel.clone();
+        self.ai_req_epoch = self.ai_req_epoch.wrapping_add(1);
+        let epoch = self.ai_req_epoch;
         self.ai_busy = true;
+        self.ai_last_error = None;
+        self.ai_inspect_answer = Some(String::new());
+        self.ai_inspect_verdict = None;
         let cfg = self.ai_cfg.clone();
         let path = self.ai_path.clone();
         let deep = self.ai_deep.clone();
         let hint = self.ai_res.as_ref().map(|r| r.title).unwrap_or("");
+        let excl = self.exclusions.clone();
+        let app_roots = self.installed_app_roots.clone();
+        let is_en = i18n::is_en(&self.lang);
         let tx = self.tx.clone();
+        let tx_d = tx.clone();
         self.spawn_guarded("ai", move || {
             let ext_info = deep.map(|d| {
                 let exts: Vec<String> = d.top_exts.iter().map(|(e, b)| format!("{e} {}", engine::fmt_bytes(*b))).collect();
-                format!("存在={}, 测算体积={}, 文件数={}, 后缀分布=[{}]", d.exists, engine::fmt_bytes(d.total_bytes), d.file_count, exts.join(", "))
+                format!("exists={}, size={}, files={}, top_exts=[{}]", d.exists, engine::fmt_bytes(d.total_bytes), d.file_count, exts.join(", "))
             }).unwrap_or_default();
-            let sys = "你是 Windows 磁盘清理与存储架构专家。请用简洁中文分三点回答：1.这是什么文件/软件数据 2.能否安全删除或是否适合搬家 3.推荐操作（绝不鼓励删除系统目录或聊天/个人媒体原文件）。";
+            let sys = if is_en {
+                "You are a Windows disk safety expert. Reply concisely with a JSON object {\"risk\":\"L1|L2|L3\",\"summary\":\"what it is\",\"advice\":\"safe action\"} followed by brief plain-language notes. Never encourage deleting OS dirs, code repos, or personal chats/media."
+            } else {
+                "你是 Windows 磁盘清理与存储架构专家。请先输出一段 JSON {\"risk\":\"L1|L2|L3\",\"summary\":\"这是什么\",\"advice\":\"推荐操作\"}，再用简洁中文说明能否安全删除或是否适合搬家（绝不鼓励删除系统目录、代码仓库或聊天/个人媒体原文件）。"
+            };
             let usr = format!("路径：{path}\n离线初判：{hint}\n磁盘结构统计：{ext_info}");
-            let res = ai_client::call_chat_completion(&cfg, sys, &usr);
-            let _ = tx.send(BgMsg::AiReply { kind: AiSub::Inspect, question: path, res });
+            let mut on_delta = |delta: &str| {
+                let _ = tx_d.send(BgMsg::AiStreamDelta { epoch, kind: AiSub::Inspect, delta: delta.to_string() });
+            };
+            let res = ai_client::call_chat_completion_messages_stream(&cfg, sys, &[("user", &usr)], Some(&cancel), &mut on_delta);
+            let verdict = res.as_ref().ok().and_then(|raw| {
+                ai_client::parse_structured_ai_verdict_guarded(raw, Path::new(&path), &excl, &app_roots)
+            });
+            let _ = tx.send(BgMsg::AiReply { epoch, kind: AiSub::Inspect, question: path, res, verdict });
         });
     }
 
     pub(crate) fn spawn_ai_ask(&mut self, q: String) {
-        self.ai_question = q.clone();
-        let summary: String = self.drives.iter().map(|d| format!("{} 可用 {}/{}", d.drive, engine::fmt_bytes(d.free_bytes), engine::fmt_bytes(d.total_bytes))).collect::<Vec<_>>().join("；");
-        if !self.ai_cfg.enabled {
-            let ql = q.to_lowercase();
-            let ans = if ql.contains("c 盘") || ql.contains("优先") {
-                format!("【离线小建议】（当前盘符：{summary}）\n1. 点「智能瘦身 → 一键扫垃圾」，绿色「安全」项可以直接清，不会丢登录。\n2. 去「无损搬家」把下载、视频、AI 模型或微信大文件夹挪到别的盘，软件照常能打开。\n3. 去「大文件与去重」一键找出大视频和存了两份的重复文件。")
+        if self.ai_busy {
+            return;
+        }
+        let q_trim = q.trim().to_string();
+        if q_trim.is_empty() {
+            return;
+        }
+        self.ai_question = q_trim.clone();
+        self.ai_last_error = None;
+        let summary = self.build_live_disk_context();
+        let is_en = i18n::is_en(&self.lang);
+        if !self.ai_cfg.enabled || self.ai_cfg.provider == "offline" {
+            let ql = q_trim.to_lowercase();
+            let ans = if is_en {
+                if ql.contains("c:") || ql.contains("first") || ql.contains("low") || ql.contains("clean") {
+                    format!("[Offline Advisor]\n{summary}\n1. Open Smart Clean -> Scan All and recycle green L1 Safe caches first (logins & chats untouched).\n2. Open Migration to move Downloads, Videos, AI models, or big app data to a data drive.\n3. Open Files & Dups to check large cold files and verified duplicates.")
+                } else if ql.contains("move") || ql.contains("migrat") {
+                    "[Best Folders to Move]\n- Downloads, Videos, Pictures, AI models (.ollama / huggingface), CapCut drafts, and Steam libraries.\n- Migration -> Defaults can also route future caches to your data drive automatically.".into()
+                } else if ql.contains("chat") || ql.contains("login") || ql.contains("wechat") {
+                    "[Will chats or logins be deleted?]\n- Green L1 Safe caches never touch WeChat/Feishu chat databases or logins. Never delete the whole WeChat Files folder — use Lossless Migration instead.".into()
+                } else {
+                    format!("[Offline Storage Plan]\n{summary}\n1. Scan & recycle L1 safe junk in Smart Clean.\n2. Inspect what grew recently in Overview -> History.\n3. Move large non-system folders to a data drive in Migration.")
+                }
+            } else if ql.contains("c 盘") || ql.contains("优先") || ql.contains("先清") {
+                format!("【离线小建议】\n{summary}\n1. 点「智能瘦身 → 一键扫垃圾」，绿色「安全」项可以直接清，不会丢登录。\n2. 去「无损搬家」把下载、视频、AI 模型或微信大文件夹挪到别的盘，软件照常能打开。\n3. 去「文件整理」一键找出大视频和存了两份的重复文件。")
             } else if ql.contains("搬") {
-                "【适合搬到 D/E 盘的大文件夹】\n• 推荐：下载(Downloads)、视频(Videos)、图片(Pictures)、AI 模型(.ollama / huggingface)、剪映缓存、Steam 游戏库。\n• 在「无损搬家 → 新文件存D盘」里可以顺手把以后新下载的东西自动指到数据盘。".into()
+                "【适合搬到 D/E 盘的大文件夹】\n• 推荐：下载(Downloads)、视频(Videos)、图片(Pictures)、AI 模型(.ollama / huggingface)、剪映缓存、Steam 游戏库。\n• 在「无损搬家 → 默认存数据盘」里可以顺手把以后新下载的东西自动指到数据盘。".into()
             } else if ql.contains("聊天") || ql.contains("登录") {
                 "【会不会丢聊天记录或登录？】\n• 绿色「安全」缓存和临时文件不会动微信聊天记录和登录状态；千万别直接删整个 WeChat Files 文件夹，用「无损搬家」挪走最稳妥。".into()
             } else {
-                format!("【离线清理建议】（当前：{summary}）\n推荐 3 步走：① 智能瘦身点「一键扫垃圾」清安全项；② 空间变化看看最近什么变大了；③ 无损搬家把占 C 盘的大文件夹挪走。")
+                format!("【离线清理建议】\n{summary}\n推荐 3 步走：① 智能瘦身点「一键扫垃圾」清安全项；② 空间变化看看最近什么变大了；③ 无损搬家把占 C 盘的大文件夹挪走。")
             };
-            self.ai_answer = Some(ans.clone());
-            self.ai_history.insert(0, (q, ans));
-            self.ai_history.truncate(5);
+            self.ai_ask_answer = Some(ans.clone());
+            self.ai_history.insert(0, (q_trim, ans));
+            self.ai_history.truncate(8);
             return;
         }
+        self.ai_cancel_flag.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_cancel_flag = cancel.clone();
+        self.ai_req_epoch = self.ai_req_epoch.wrapping_add(1);
+        let epoch = self.ai_req_epoch;
         self.ai_busy = true;
+        self.ai_ask_answer = Some(String::new());
         let cfg = self.ai_cfg.clone();
-        let prior_ctx: String = self
+        let history_turns: Vec<(String, String)> = self
             .ai_history
             .iter()
-            .take(2)
+            .take(3)
             .rev()
-            .map(|(pq, pa)| format!("上一轮问：{pq}\n答：{}", ellipsize_end(pa, 160)))
-            .collect::<Vec<_>>()
-            .join("\n");
+            .map(|(pq, pa)| (pq.clone(), pa.chars().take(600).collect()))
+            .collect();
         let tx = self.tx.clone();
+        let tx_d = tx.clone();
         self.spawn_guarded("ai", move || {
-            let sys = "你是 TidyDrive Windows 磁盘整理顾问，回答需安全保守：普通清理走回收站，大户推荐无损搬家到数据盘，个人媒体与聊天记录提醒先核对。";
-            let usr = if prior_ctx.is_empty() {
-                format!("本机磁盘概览：{summary}\n用户问题：{q}")
+            let sys = if is_en {
+                "You are TidyDrive's Windows storage advisor. Be conservative and practical: route junk through Recycle Bin, recommend Lossless Migration for big app/media folders, warn users to double-check personal files and chats. Base advice strictly on the redacted machine summary provided."
             } else {
-                format!("本机磁盘概览：{summary}\n近期对话上下文：\n{prior_ctx}\n当前问题：{q}")
+                "你是 TidyDrive Windows 磁盘整理顾问，回答需安全保守且紧扣本机实盘摘要：普通清理走回收站，大户推荐无损搬家到数据盘，个人媒体与聊天记录提醒先核对。"
             };
-            let res = ai_client::call_chat_completion(&cfg, sys, &usr);
-            let _ = tx.send(BgMsg::AiReply { kind: AiSub::Ask, question: q, res });
+            let mut msgs: Vec<(&str, String)> = Vec::new();
+            for (pq, pa) in &history_turns {
+                msgs.push(("user", pq.clone()));
+                msgs.push(("assistant", pa.clone()));
+            }
+            let cur_usr = format!("[Machine Summary — zero filenames/usernames]\n{summary}\n\n[User Question]\n{q_trim}");
+            msgs.push(("user", cur_usr));
+            let msg_refs: Vec<(&str, &str)> = msgs.iter().map(|(r, t)| (*r, t.as_str())).collect();
+            let mut on_delta = |delta: &str| {
+                let _ = tx_d.send(BgMsg::AiStreamDelta { epoch, kind: AiSub::Ask, delta: delta.to_string() });
+            };
+            let res = ai_client::call_chat_completion_messages_stream(&cfg, sys, &msg_refs, Some(&cancel), &mut on_delta);
+            let _ = tx.send(BgMsg::AiReply { epoch, kind: AiSub::Ask, question: q_trim, res, verdict: None });
         });
     }
 
@@ -1654,7 +1750,7 @@ impl App {
                         "dup" => { self.dup_busy = false; self.dup_progress = None; }
                         "cleanup" => self.cleanup_busy = false,
                         "empty_rb" => self.empty_rb_busy = false,
-                        "ai" => { self.ai_busy = false; self.judge_busy = false; }
+                        "ai" => { self.ai_busy = false; self.judge_busy = false; self.ollama_busy = false; }
                         "update" => self.update_checking = false,
                         "rulepack" => self.rulepack_busy = false,
                         _ => {}
@@ -1890,24 +1986,59 @@ impl App {
                         }
                     }
                 }
-                BgMsg::AiReply { kind, question, res } => {
+                BgMsg::AiStreamDelta { epoch, kind, delta } => {
+                    if epoch == self.ai_req_epoch {
+                        if kind == AiSub::Ask {
+                            self.ai_ask_answer.get_or_insert_with(String::new).push_str(&delta);
+                        } else {
+                            self.ai_inspect_answer.get_or_insert_with(String::new).push_str(&delta);
+                        }
+                    }
+                }
+                BgMsg::OllamaModels(res) => {
+                    self.ollama_busy = false;
+                    match res {
+                        Ok(list) if !list.is_empty() => {
+                            let cnt = list.len();
+                            self.ollama_models = list;
+                            if self.ai_cfg.model.trim().is_empty() || !self.ollama_models.iter().any(|m| m == &self.ai_cfg.model) {
+                                self.ai_cfg.model = self.ollama_models[0].clone();
+                            }
+                            self.toast(format!("已检测到 {cnt} 个本地 Ollama 模型"), false);
+                        }
+                        Ok(_) => {
+                            self.ollama_models.clear();
+                            self.toast(i18n::tr(&self.lang, "Ollama 已连接，但尚未下载任何模型", "Ollama reachable, no models pulled yet"), true);
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::AiReply { epoch, kind, question, res, verdict } => {
+                    if epoch != self.ai_req_epoch {
+                        // Discard stale response so slow reply for path A never pollutes path B!
+                        continue;
+                    }
                     self.ai_busy = false;
                     match res {
                         Ok(txt) => {
+                            self.ai_last_error = None;
                             if kind == AiSub::Ask {
-                                self.ai_answer = Some(txt.clone());
+                                self.ai_ask_answer = Some(txt.clone());
                                 self.ai_history.insert(0, (question, txt));
-                                self.ai_history.truncate(5);
-                            } else if self.nav == 4 {
-                                self.ai_answer = Some(txt);
-                            } else {
-                                self.ai_test_badge = Some((format!("连通成功：{}", ellipsize_end(&txt, 24)), true));
-                                self.toast("在线 AI 接口连通成功！", false);
+                                self.ai_history.truncate(8);
+                            } else if question == self.ai_path {
+                                self.ai_inspect_verdict = verdict;
+                                self.ai_inspect_answer = Some(txt);
                             }
                         }
                         Err(e) => {
                             let fe = i18n::friendly_error(&self.lang, &e);
-                            self.ai_test_badge = Some((ellipsize_end(&fe, 28), false));
+                            self.ai_last_error = Some(fe.clone());
+                            if kind == AiSub::Ask && self.ai_ask_answer.as_deref() == Some("") {
+                                self.ai_ask_answer = None;
+                            } else if kind == AiSub::Inspect && self.ai_inspect_answer.as_deref() == Some("") {
+                                self.ai_inspect_answer = None;
+                            }
                             self.toast(fe, true);
                         }
                     }
@@ -2118,7 +2249,9 @@ impl App {
         let sec = self.ai_timeout_in.trim().parse::<u32>().unwrap_or(25).clamp(5, 120);
         self.ai_cfg.timeout_sec = sec;
         self.ai_timeout_in = sec.to_string();
-        let id = format!("slot_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        self.ai_profile_seq = self.ai_profile_seq.wrapping_add(1);
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let id = format!("slot_{ms}_{}", self.ai_profile_seq);
         let label = if self.ai_profile_name.trim().is_empty() {
             format!("{} · {}", self.ai_cfg.provider, self.ai_cfg.model)
         } else {

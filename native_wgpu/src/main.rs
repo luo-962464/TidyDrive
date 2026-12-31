@@ -40,6 +40,7 @@ mod i18n;
 mod icons;
 mod input;
 mod json_min;
+mod mcp_server;
 mod media_sim;
 mod migrator;
 mod ntfs_mft;
@@ -727,9 +728,17 @@ struct App {
     ai_res: Option<FolderHint>,
     ai_deep: Option<DeepPathStats>,
     ai_question: String,
-    ai_answer: Option<String>,
+    ai_inspect_answer: Option<String>,
+    ai_inspect_verdict: Option<ai_client::AiStructuredVerdict>,
+    ai_ask_answer: Option<String>,
+    ai_last_error: Option<String>,
     ai_history: Vec<(String, String)>,
     ai_busy: bool,
+    ai_req_epoch: u64,
+    ai_cancel_flag: Arc<AtomicBool>,
+    ollama_models: Vec<String>,
+    ollama_busy: bool,
+    ai_profile_seq: u64,
     ai_cfg: AiConfig,
     ai_last_ep_fp: String,
     ai_timeout_in: String,
@@ -1051,10 +1060,22 @@ impl App {
             ai_path: dl_dir.clone(),
             ai_res: (!dl_dir.is_empty()).then(|| engine::explain_path_offline(&dl_dir)),
             ai_deep: None,
-            ai_question: "我现在 C 盘空间较紧，优先先清哪些或搬哪些最安全？".into(),
-            ai_answer: None,
+            ai_question: if lang == "en" {
+                "My C: drive is low. What should I clean or move first safely?".into()
+            } else {
+                "我现在 C 盘空间较紧，优先先清哪些或搬哪些最安全？".into()
+            },
+            ai_inspect_answer: None,
+            ai_inspect_verdict: None,
+            ai_ask_answer: None,
+            ai_last_error: None,
             ai_history: Vec::new(),
             ai_busy: false,
+            ai_req_epoch: 0,
+            ai_cancel_flag: Arc::new(AtomicBool::new(false)),
+            ollama_models: Vec::new(),
+            ollama_busy: false,
+            ai_profile_seq: 0,
             ai_timeout_in: ai_cfg.timeout_sec.to_string(),
             ai_profile_name: String::new(),
             ai_quick_tab: 0,
@@ -1914,6 +1935,10 @@ impl ApplicationHandler for App {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp") {
+        mcp_server::run_stdio();
+        return;
+    }
     let is_smoke = args.iter().any(|a| a == "--smoke-shot");
     std::panic::set_hook(Box::new(move |info| {
         let log_path = std::env::temp_dir().join("tidydrive_glass_panic.log");

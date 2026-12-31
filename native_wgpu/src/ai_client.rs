@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
 const ENTROPY: &[u8] = b"TidyDrive::AISecret::v1";
@@ -350,7 +351,7 @@ impl Default for AiConfig {
             base_url: "https://api.deepseek.com/v1".into(),
             model: "deepseek-chat".into(),
             api_key: String::new(),
-            send_filenames: true,
+            send_filenames: false,
             timeout_sec: 25,
         }
     }
@@ -383,22 +384,47 @@ pub fn ai_provider_note(pid: &str) -> &'static str {
     }
 }
 
-/// Redacts ALL occurrences of `X:\Users\<name>` / `X:/Users/<name>` (including multi-word names)
+pub fn redact_secret_echo(msg: &str, api_key: &str) -> String {
+    let k = api_key.trim();
+    if k.len() < 6 || !msg.contains(k) {
+        return msg.to_string();
+    }
+    msg.replace(k, "<REDACTED_KEY>")
+}
+
+/// Redacts ALL occurrences of `X:\Users\<name>`, `c$\Users\<name>`, `\Users\<name>` (including multi-word names)
 /// and UNC `\\host\share\` roots. When `send_filenames` is false, masks path/filename spans too.
 pub fn redact_prompt_for_ai(raw: &str, send_filenames: bool) -> String {
     let bytes = raw.as_bytes();
     let mut user_redacted = String::with_capacity(raw.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if raw.is_char_boundary(i)
+        let drive_users = raw.is_char_boundary(i)
             && i + 9 < bytes.len()
             && bytes[i].is_ascii_alphabetic()
             && (bytes[i + 1..i + 9].eq_ignore_ascii_case(b":\\users\\")
-                || bytes[i + 1..i + 9].eq_ignore_ascii_case(b":/users/"))
-        {
-            user_redacted.push_str(&raw[i..i + 9]);
+                || bytes[i + 1..i + 9].eq_ignore_ascii_case(b":/users/"));
+        let cdollar_users = raw.is_char_boundary(i)
+            && i + 10 < bytes.len()
+            && (bytes[i..i + 10].eq_ignore_ascii_case(b"c$\\users\\")
+                || bytes[i..i + 10].eq_ignore_ascii_case(b"c$/users/"));
+        let bare_users = raw.is_char_boundary(i)
+            && i + 7 < bytes.len()
+            && (bytes[i..i + 7].eq_ignore_ascii_case(b"\\users\\")
+                || bytes[i..i + 7].eq_ignore_ascii_case(b"/users/"));
+        let matched_len = if drive_users {
+            9usize
+        } else if cdollar_users {
+            10usize
+        } else if bare_users {
+            7usize
+        } else {
+            0usize
+        };
+        if matched_len > 0 {
+            user_redacted.push_str(&raw[i..i + matched_len]);
             user_redacted.push_str("<USER>");
-            i += 9;
+            i += matched_len;
             // Look ahead for a path separator to safely capture multi-word usernames (e.g. `John Doe\Desktop`).
             let mut sep_pos = None;
             let mut k = i;
@@ -470,8 +496,8 @@ pub fn redact_prompt_for_ai(raw: &str, send_filenames: bool) -> String {
             && ubytes[j + 1] == b':'
             && (ubytes[j + 2] == b'\\' || ubytes[j + 2] == b'/');
         let is_unc = user_redacted.is_char_boundary(j)
-            && user_redacted[j..].starts_with(r"\\<HOST>")
-            || user_redacted[j..].starts_with("//<HOST>");
+            && (user_redacted[j..].starts_with(r"\\<HOST>")
+                || user_redacted[j..].starts_with("//<HOST>"));
         if is_drv || is_unc {
             let prefix = if is_drv { format!("{}:\\", ubytes[j] as char) } else { r"\\<HOST>\".into() };
             let start = j;
@@ -710,20 +736,35 @@ pub fn parse_url_parts_for(raw: &str, proto: ApiProtocol, model: &str) -> Result
     } else {
         return Err("API URL 必须以 http:// 或 https:// 开头".into());
     };
-    let (host_port, base_path) = match rest.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{}", p.trim_end_matches('/'))),
+    let (before_q, query) = match rest.split_once('?') {
+        Some((b, q)) => (b, format!("?{q}")),
         None => (rest, String::new()),
+    };
+    let (host_port, base_path) = match before_q.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{}", p.trim_end_matches('/'))),
+        None => (before_q, String::new()),
     };
     if host_port.is_empty() {
         return Err("缺少主机名".into());
     }
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (ipv6, tail) = after_open.split_once(']').ok_or("IPv6 地址缺少 ']'")?;
+        if ipv6.is_empty() { return Err("IPv6 主机名为空".into()); }
+        let p_num = if tail.is_empty() {
+            if is_https { 443 } else { 80 }
+        } else if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>().map_err(|_| "端口号无效".to_string())?
+        } else {
+            return Err("IPv6 端口格式无效".into());
+        };
+        (ipv6.to_string(), p_num)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
         let port_num = p.parse::<u16>().map_err(|_| "端口号无效".to_string())?;
         (h.to_string(), port_num)
     } else {
         (host_port.to_string(), if is_https { 443 } else { 80 })
     };
-    let full_path = match proto {
+    let path_core = match proto {
         ApiProtocol::Gemini => {
             if base_path.contains(":generateContent") {
                 base_path
@@ -738,7 +779,7 @@ pub fn parse_url_parts_for(raw: &str, proto: ApiProtocol, model: &str) -> Result
             if base_path.ends_with("/chat/completions") { base_path } else { format!("{base_path}/chat/completions") }
         }
     };
-    Ok((is_https, host, port, full_path))
+    Ok((is_https, host, port, format!("{path_core}{query}")))
 }
 
 #[allow(dead_code)]
@@ -762,26 +803,68 @@ fn json_esc(s: &str) -> String {
     out
 }
 
-pub fn build_payload_for(proto: ApiProtocol, model: &str, system_prompt: &str, user_prompt: &str) -> String {
+pub fn build_messages_payload_for(
+    proto: ApiProtocol,
+    model: &str,
+    system_prompt: &str,
+    messages: &[(&str, &str)],
+    stream: bool,
+) -> String {
     match proto {
-        ApiProtocol::Gemini => format!(
-            "{{\"systemInstruction\":{{\"parts\":[{{\"text\":\"{}\"}}]}},\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":\"{}\"}}]}}],\"generationConfig\":{{\"temperature\":0.2,\"maxOutputTokens\":650}}}}",
-            json_esc(system_prompt),
-            json_esc(user_prompt),
-        ),
-        ApiProtocol::Anthropic => format!(
-            "{{\"model\":\"{}\",\"max_tokens\":650,\"system\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
-            json_esc(model),
-            json_esc(system_prompt),
-            json_esc(user_prompt),
-        ),
-        ApiProtocol::OpenAiCompat => format!(
-            "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}],\"temperature\":0.2,\"max_tokens\":650}}",
-            json_esc(model),
-            json_esc(system_prompt),
-            json_esc(user_prompt),
-        ),
+        ApiProtocol::Gemini => {
+            let contents: Vec<String> = messages
+                .iter()
+                .map(|(role, txt)| {
+                    let gr = if *role == "assistant" { "model" } else { "user" };
+                    format!("{{\"role\":\"{gr}\",\"parts\":[{{\"text\":\"{}\"}}]}} ", json_esc(txt))
+                })
+                .collect();
+            let ml = model.to_ascii_lowercase();
+            let think = if ml.contains("2.5") && ml.contains("flash") {
+                ",\"thinkingConfig\":{\"thinkingBudget\":0}"
+            } else {
+                ""
+            };
+            format!(
+                "{{\"systemInstruction\":{{\"parts\":[{{\"text\":\"{}\"}}]}},\"contents\":[{}],\"generationConfig\":{{\"temperature\":0.2,\"maxOutputTokens\":1200{think}}}}}",
+                json_esc(system_prompt),
+                contents.join(","),
+            )
+        }
+        ApiProtocol::Anthropic => {
+            let msgs: Vec<String> = messages
+                .iter()
+                .map(|(role, txt)| {
+                    let ar = if *role == "assistant" { "assistant" } else { "user" };
+                    format!("{{\"role\":\"{ar}\",\"content\":\"{}\"}}", json_esc(txt))
+                })
+                .collect();
+            format!(
+                "{{\"model\":\"{}\",\"max_tokens\":1024,\"system\":\"{}\",\"messages\":[{}]}}",
+                json_esc(model),
+                json_esc(system_prompt),
+                msgs.join(","),
+            )
+        }
+        ApiProtocol::OpenAiCompat => {
+            let mut msgs = Vec::with_capacity(messages.len() + 1);
+            msgs.push(format!("{{\"role\":\"system\",\"content\":\"{}\"}}", json_esc(system_prompt)));
+            for (role, txt) in messages {
+                let or = if *role == "assistant" { "assistant" } else { "user" };
+                msgs.push(format!("{{\"role\":\"{or}\",\"content\":\"{}\"}}", json_esc(txt)));
+            }
+            let stream_kv = if stream { ",\"stream\":true" } else { "" };
+            format!(
+                "{{\"model\":\"{}\",\"messages\":[{}],\"temperature\":0.2,\"max_tokens\":1024{stream_kv}}}",
+                json_esc(model),
+                msgs.join(","),
+            )
+        }
     }
+}
+
+pub fn build_payload_for(proto: ApiProtocol, model: &str, system_prompt: &str, user_prompt: &str) -> String {
+    build_messages_payload_for(proto, model, system_prompt, &[("user", user_prompt)], false)
 }
 
 #[allow(dead_code)]
@@ -850,14 +933,9 @@ fn read_json_string_at(bytes: &[u8], start_quote_idx: usize) -> Option<String> {
     None
 }
 
-fn find_json_string_for_key(json: &str, key: &str) -> Option<String> {
-    crate::json_min::parse_json(json)
-        .ok()
-        .and_then(|v| v.find_first_str(key).map(|s| s.to_string()))
-}
-
 /// Extracts OpenAI `"choices[0].message.content"`, Ollama native `/api/chat` `"message.content"`,
 /// Gemini `"candidates[0].content.parts[0].text"`, Anthropic `"content[0].text"`, or `"error.message"` safely.
+/// Avoids greedy recursive `"content"` searches and detects reasoning-token exhaustion cleanly.
 pub fn extract_chat_content(json: &str) -> Result<String, String> {
     if let Ok(root) = crate::json_min::parse_json(json) {
         let pick = root
@@ -874,21 +952,15 @@ pub fn extract_chat_content(json: &str) -> Result<String, String> {
                     .and_then(|c| c.get("content"))
                     .and_then(|ct| ct.get("parts"))
                     .and_then(|p| p.as_arr())
-                    .and_then(|a| a.first())
-                    .and_then(|pt| pt.get("text"))
-                    .and_then(|s| s.as_str())
+                    .and_then(|a| a.iter().find_map(|pt| pt.get("text").and_then(|s| s.as_str()).filter(|t| !t.trim().is_empty())))
             })
             .or_else(|| {
                 root.get("content")
                     .and_then(|v| v.as_arr())
-                    .and_then(|a| a.first())
-                    .and_then(|c| c.get("text"))
-                    .and_then(|s| s.as_str())
+                    .and_then(|a| a.iter().find_map(|c| c.get("text").and_then(|s| s.as_str()).filter(|t| !t.trim().is_empty())))
             })
             .or_else(|| root.get("message").and_then(|m| m.get("content")).and_then(|s| s.as_str()))
-            .or_else(|| root.get("response").and_then(|s| s.as_str()))
-            .or_else(|| root.find_first_str("content"))
-            .or_else(|| root.find_first_str("text"));
+            .or_else(|| root.get("response").and_then(|s| s.as_str()));
         if let Some(s) = pick.map(str::trim).filter(|t| !t.is_empty()) {
             return Ok(s.to_string());
         }
@@ -898,8 +970,32 @@ pub fn extract_chat_content(json: &str) -> Result<String, String> {
         if let Some(msg) = root.get("message").and_then(|s| s.as_str()) {
             return Err(format!("接口返回错误: {msg}"));
         }
+        let finish_openai = root.get("choices").and_then(|v| v.as_arr()).and_then(|a| a.first()).and_then(|c| c.get("finish_reason")).and_then(|s| s.as_str());
+        let finish_gem = root.get("candidates").and_then(|v| v.as_arr()).and_then(|a| a.first()).and_then(|c| c.get("finishReason")).and_then(|s| s.as_str());
+        let has_reasoning = root.get("choices").and_then(|v| v.as_arr()).and_then(|a| a.first()).and_then(|c| c.get("message")).and_then(|m| m.get("reasoning_content")).and_then(|s| s.as_str()).is_some_and(|s| !s.trim().is_empty());
+        if has_reasoning || matches!(finish_openai, Some("length")) || matches!(finish_gem, Some("MAX_TOKENS")) {
+            return Err("模型输出为空（可能思考/推理 token 耗尽了输出上限），请换用非推理模型或重试".into());
+        }
+        return Err("模型返回内容为空，请重试或检查模型名称".into());
     }
     Err(format!("未能解析模型响应：{}", &json.chars().take(160).collect::<String>()))
+}
+
+/// Parses one OpenAI SSE `data:` JSON line and returns any streamed delta content chunk.
+pub fn parse_sse_delta_line(line: &str) -> Option<String> {
+    let payload = line.trim().strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let root = crate::json_min::parse_json(payload).ok()?;
+    root.get("choices")
+        .and_then(|v| v.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("delta"))
+        .and_then(|d| d.get("content"))
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 #[derive(Debug, Clone)]
@@ -911,33 +1007,100 @@ pub struct AiStructuredVerdict {
     pub guardrail_overridden: bool,
 }
 
-/// Parses an optional JSON block from an AI response and enforces immutable L3 safety overrides.
-#[allow(dead_code)]
-pub fn parse_structured_ai_verdict(raw: &str, target_path: &Path) -> Option<AiStructuredVerdict> {
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    if end <= start { return None; }
-    let slice = &raw[start..=end];
-    let mut risk = find_json_string_for_key(slice, "risk")?.to_uppercase();
+fn extract_balanced_json_objects(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if esc { esc = false; }
+                    else if b == b'\\' { esc = true; }
+                    else if b == b'"' { in_str = false; }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push(&raw[start..=j]);
+                        i = j;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Parses a structured JSON verdict from an AI response using balanced-brace extraction and
+/// top-level `"risk"` lookup only, enforcing full local guardrails (OS core, whitelist, installed
+/// apps, code repos).
+pub fn parse_structured_ai_verdict_guarded(
+    raw: &str,
+    target_path: &Path,
+    exclusions: &[String],
+    installed_app_roots: &[String],
+) -> Option<AiStructuredVerdict> {
+    let mut parsed_obj = None;
+    for cand in extract_balanced_json_objects(raw) {
+        if let Ok(v) = crate::json_min::parse_json(cand) {
+            if v.get("risk").and_then(|r| r.as_str()).is_some() {
+                parsed_obj = Some(v);
+                break;
+            }
+        }
+    }
+    let root = parsed_obj?;
+    let mut risk = root.get("risk")?.as_str()?.trim().to_uppercase();
     if !matches!(risk.as_str(), "L1" | "L2" | "L3") {
         risk = "L2".into();
     }
-    let summary = find_json_string_for_key(slice, "summary")
-        .or_else(|| find_json_string_for_key(slice, "what_is_it"))
-        .unwrap_or_default();
-    let advice = find_json_string_for_key(slice, "advice")
-        .or_else(|| find_json_string_for_key(slice, "can_delete"))
-        .unwrap_or_default();
+    let summary = root
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .or_else(|| root.get("what_is_it").and_then(|v| v.as_str()))
+        .unwrap_or_default()
+        .to_string();
+    let advice = root
+        .get("advice")
+        .and_then(|v| v.as_str())
+        .or_else(|| root.get("can_delete").and_then(|v| v.as_str()))
+        .unwrap_or_default()
+        .to_string();
     let mut overridden = false;
-    if !target_path.as_os_str().is_empty()
-        && (crate::native_cleanup::is_l3_protected_path(target_path)
-            || !crate::native_cleanup::is_safe_to_recycle(target_path))
-        && risk != "L3"
-    {
-        risk = "L3".into();
-        overridden = true;
+    if !target_path.as_os_str().is_empty() {
+        let p_str = target_path.to_string_lossy();
+        let blocked_os = crate::native_cleanup::is_l3_protected_path(target_path)
+            || !crate::native_cleanup::is_safe_to_recycle(target_path);
+        let blocked_excl = !exclusions.is_empty()
+            && crate::native_cleanup::hits_user_exclusions(target_path, exclusions);
+        let blocked_app = !installed_app_roots.is_empty()
+            && !crate::engine::classify_file_safety(&p_str, installed_app_roots).allow_recycle;
+        let blocked_repo = target_path.is_dir() && crate::engine::dir_has_protected_docs_or_repo(target_path).0;
+        if (blocked_os || blocked_excl || blocked_app || blocked_repo) && risk != "L3" {
+            risk = "L3".into();
+            overridden = true;
+        }
     }
     Some(AiStructuredVerdict { risk, summary, advice, guardrail_overridden: overridden })
+}
+
+/// Parses an optional JSON block from an AI response and enforces immutable L3 safety overrides.
+#[allow(dead_code)]
+pub fn parse_structured_ai_verdict(raw: &str, target_path: &Path) -> Option<AiStructuredVerdict> {
+    parse_structured_ai_verdict_guarded(raw, target_path, &[], &[])
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -964,6 +1127,22 @@ fn validate_ai_request_policy(is_https: bool, host: &str, api_key: &str) -> Resu
 }
 
 pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &str) -> Result<String, String> {
+    call_chat_completion_messages_stream(cfg, system_prompt, &[("user", user_prompt)], None, &mut |_| {})
+        .map_err(|e| redact_secret_echo(&e, &cfg.api_key))
+}
+
+/// Multi-turn chat completion with optional OpenAI-compatible SSE streaming, cancel flag,
+/// 429/503 short backoff retry (max 2 retries), explicit >2 MB error, and API key echo scrubbing.
+pub fn call_chat_completion_messages_stream<F>(
+    cfg: &AiConfig,
+    system_prompt: &str,
+    messages: &[(&str, &str)],
+    cancel: Option<&AtomicBool>,
+    on_delta: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
     if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
         return Err("请先配置 API Base URL 与模型名称".into());
     }
@@ -974,28 +1153,78 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
         return Err("API URL 路径包含非法控制字符".into());
     }
 
-    let safe_user = redact_prompt_for_ai(user_prompt, cfg.send_filenames);
-    let body = build_payload_for(proto, cfg.model.trim(), system_prompt, &safe_user);
-    let agent_w = to_wide("TidyDrive/2.5");
+    let safe_msgs: Vec<(&str, String)> = messages
+        .iter()
+        .map(|(r, t)| (*r, redact_prompt_for_ai(t, cfg.send_filenames)))
+        .collect();
+    let msg_refs: Vec<(&str, &str)> = safe_msgs.iter().map(|(r, t)| (*r, t.as_str())).collect();
+    let want_stream = proto == ApiProtocol::OpenAiCompat;
+    let body = build_messages_payload_for(proto, cfg.model.trim(), system_prompt, &msg_refs, want_stream);
+    let mut last_err = String::new();
+
+    for attempt in 0..=2u32 {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("已取消请求".into());
+        }
+        if attempt > 0 {
+            let ms = if attempt == 1 { 400 } else { 900 };
+            for _ in 0..(ms / 50) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err("已取消请求".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        match execute_chat_once(proto, is_local, is_https, &host, port, &path, cfg, &body, want_stream, cancel, on_delta) {
+            Ok(txt) => return Ok(txt),
+            Err((retryable, msg)) => {
+                last_err = redact_secret_echo(&msg, &cfg.api_key);
+                if !retryable || attempt == 2 {
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_chat_once<F>(
+    proto: ApiProtocol,
+    is_local: bool,
+    is_https: bool,
+    host: &str,
+    port: u16,
+    path: &str,
+    cfg: &AiConfig,
+    body: &str,
+    want_stream: bool,
+    cancel: Option<&AtomicBool>,
+    on_delta: &mut F,
+) -> Result<String, (bool, String)>
+where
+    F: FnMut(&str),
+{
+    let agent_w = to_wide("TidyDrive/2.6");
     let h_sess = if is_local {
         WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0) })
     } else {
         WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0) })
             .or_else(|| WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, std::ptr::null(), std::ptr::null(), 0) }))
-    }.ok_or("WinHttpOpen 初始化失败")?;
+    }.ok_or((false, "WinHttpOpen 初始化失败".into()))?;
     let rcv_ms = (cfg.timeout_sec.clamp(5, 120) * 1000) as i32;
     unsafe { WinHttpSetTimeouts(h_sess.as_ptr(), 5000, 8000, 15000, rcv_ms) };
 
-    let host_w = to_wide(&host);
+    let host_w = to_wide(host);
     let h_conn = WinHttpHandle::new(unsafe { WinHttpConnect(h_sess.as_ptr(), host_w.as_ptr(), port, 0) })
-        .ok_or_else(|| format!("无法连接到 {host}:{port}"))?;
+        .ok_or_else(|| (false, format!("无法连接到 {host}:{port}")))?;
 
     let verb_w = to_wide("POST");
-    let path_w = to_wide(&path);
+    let path_w = to_wide(path);
     let flags = if is_https { WINHTTP_FLAG_SECURE } else { 0 };
     let h_req = WinHttpHandle::new(unsafe {
         WinHttpOpenRequest(h_conn.as_ptr(), verb_w.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), flags)
-    }).ok_or("创建 HTTP 请求失败")?;
+    }).ok_or((false, "创建 HTTP 请求失败".into()))?;
 
     // Never follow HTTP redirects on authenticated POST calls (prevents leaking API keys).
     let no_redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -1009,6 +1238,9 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
     }
 
     let mut hdrs = String::from("Content-Type: application/json\r\n");
+    if want_stream {
+        hdrs.push_str("Accept: text/event-stream, application/json\r\n");
+    }
     let key = cfg.api_key.trim();
     if !key.is_empty() {
         match proto {
@@ -1034,7 +1266,7 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
         )
     };
     if ok_send == 0 || unsafe { WinHttpReceiveResponse(h_req.as_ptr(), std::ptr::null_mut()) } == 0 {
-        return Err("网络请求超时或被拒绝，请检查 URL 与网络连通性".into());
+        return Err((true, "网络请求超时或被拒绝，请检查 URL 与网络连通性".into()));
     }
 
     let mut status_code: u32 = 0;
@@ -1050,11 +1282,17 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
         )
     };
     if q_ok == 0 || status_code == 0 {
-        return Err("未能读取服务端 HTTP 状态码".into());
+        return Err((false, "未能读取服务端 HTTP 状态码".into()));
     }
 
     let mut resp_bytes = Vec::new();
+    let mut line_buf = String::new();
+    let mut stream_acc = String::new();
+    let mut saw_sse = false;
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err((false, "已取消请求".into()));
+        }
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(h_req.as_ptr(), &mut avail) } == 0 || avail == 0 {
             break;
@@ -1064,20 +1302,52 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
         if unsafe { WinHttpReadData(h_req.as_ptr(), chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read) } == 0 || read == 0 {
             break;
         }
-        resp_bytes.extend_from_slice(&chunk[..read as usize]);
+        let slice = &chunk[..read as usize];
+        resp_bytes.extend_from_slice(slice);
         if resp_bytes.len() > 2 * 1024 * 1024 {
-            break;
+            return Err((false, "模型响应超过 2 MB 安全上限，已中止读取".into()));
+        }
+        if want_stream && status_code < 300 {
+            line_buf.push_str(&String::from_utf8_lossy(slice));
+            while let Some(pos) = line_buf.find('\n') {
+                let ln = line_buf[..pos].trim_end_matches('\r').to_string();
+                line_buf.drain(..=pos);
+                if ln.trim_start().starts_with("data:") {
+                    saw_sse = true;
+                    if let Some(delta) = parse_sse_delta_line(&ln) {
+                        stream_acc.push_str(&delta);
+                        on_delta(&delta);
+                    }
+                }
+            }
+        }
+    }
+    if want_stream && status_code < 300 && !line_buf.trim().is_empty() && line_buf.trim_start().starts_with("data:") {
+        saw_sse = true;
+        if let Some(delta) = parse_sse_delta_line(&line_buf) {
+            stream_acc.push_str(&delta);
+            on_delta(&delta);
         }
     }
 
-    let txt = String::from_utf8_lossy(&resp_bytes).into_owned();
     if status_code >= 300 && status_code < 400 {
-        return Err(format!("安全限制：已阻止接口重定向 (HTTP {status_code})，请直接填写最终 HTTPS 地址"));
+        return Err((false, format!("安全限制：已阻止接口重定向 (HTTP {status_code})，请直接填写最终 HTTPS 地址")));
     }
     if status_code >= 400 {
-        return Err(extract_chat_content(&txt).unwrap_or_else(|_| format!("HTTP {status_code}: {}", &txt.chars().take(160).collect::<String>())));
+        let txt = String::from_utf8_lossy(&resp_bytes).into_owned();
+        let retryable = status_code == 429 || status_code == 503 || status_code == 502;
+        let msg = extract_chat_content(&txt).unwrap_or_else(|_| format!("HTTP {status_code}: {}", &txt.chars().take(160).collect::<String>()));
+        return Err((retryable, msg));
     }
-    extract_chat_content(&txt)
+    if saw_sse {
+        let out = stream_acc.trim().to_string();
+        if out.is_empty() {
+            return Err((false, "流式响应为空（可能思考 token 耗尽或被中断），请重试".into()));
+        }
+        return Ok(out);
+    }
+    let txt = String::from_utf8_lossy(&resp_bytes).into_owned();
+    extract_chat_content(&txt).map_err(|e| (false, e))
 }
 
 pub fn http_get_https(url: &str, timeout_sec: u32, max_bytes: usize) -> Result<String, String> {
@@ -1186,40 +1456,37 @@ pub fn parse_ollama_tags_json(json: &str) -> Vec<String> {
     out
 }
 
-/// Fetches installed local model tags from Ollama (`GET <origin>/api/tags`).
-#[allow(dead_code)]
+/// Fetches installed local model tags from Ollama (`GET <origin>/api/tags`) using RAII handles
+/// and `NO_PROXY` for loopback hosts.
 pub fn list_ollama_tags(base_url: &str) -> Result<Vec<String>, String> {
-    let (is_https, host, port, _) = parse_url_parts_for(base_url, ApiProtocol::OpenAiCompat, "x")?;
-    let agent_w = to_wide("TidyDrive/2.5");
-    let h_sess = unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, std::ptr::null(), std::ptr::null(), 0) };
-    if h_sess.is_null() { return Err("WinHttpOpen 失败".into()); }
-    unsafe { WinHttpSetTimeouts(h_sess, 2500, 2500, 3000, 4000) };
+    let url = if base_url.trim().is_empty() { "http://127.0.0.1:11434/v1" } else { base_url.trim() };
+    let (is_https, host, port, _) = parse_url_parts_for(url, ApiProtocol::OpenAiCompat, "x")?;
+    let proxy_mode = if is_loopback_host(&host) { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+    let agent_w = to_wide("TidyDrive/2.6");
+    let h_sess = WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), proxy_mode, std::ptr::null(), std::ptr::null(), 0) })
+        .ok_or("WinHttpOpen 失败")?;
+    unsafe { WinHttpSetTimeouts(h_sess.as_ptr(), 2000, 2000, 3000, 4000) };
     let host_w = to_wide(&host);
-    let h_conn = unsafe { WinHttpConnect(h_sess, host_w.as_ptr(), port, 0) };
-    if h_conn.is_null() { unsafe { WinHttpCloseHandle(h_sess) }; return Err("无法连接 Ollama".into()); }
+    let h_conn = WinHttpHandle::new(unsafe { WinHttpConnect(h_sess.as_ptr(), host_w.as_ptr(), port, 0) })
+        .ok_or("无法连接 Ollama")?;
     let verb_w = to_wide("GET");
     let path_w = to_wide("/api/tags");
-    let h_req = unsafe { WinHttpOpenRequest(h_conn, verb_w.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if is_https { WINHTTP_FLAG_SECURE } else { 0 }) };
-    if h_req.is_null() {
-        unsafe { WinHttpCloseHandle(h_conn); WinHttpCloseHandle(h_sess); }
-        return Err("创建请求失败".into());
-    }
-    let ok = unsafe { WinHttpSendRequest(h_req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } != 0
-        && unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } != 0;
-    let mut resp = Vec::new();
-    if ok {
-        loop {
-            let mut avail = 0u32;
-            if unsafe { WinHttpQueryDataAvailable(h_req, &mut avail) } == 0 || avail == 0 { break; }
-            let mut chunk = vec![0u8; avail.min(65536) as usize];
-            let mut read = 0u32;
-            if unsafe { WinHttpReadData(h_req, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read) } == 0 || read == 0 { break; }
-            resp.extend_from_slice(&chunk[..read as usize]);
-            if resp.len() > 1024 * 1024 { break; }
-        }
-    }
-    unsafe { WinHttpCloseHandle(h_req); WinHttpCloseHandle(h_conn); WinHttpCloseHandle(h_sess); }
+    let h_req = WinHttpHandle::new(unsafe {
+        WinHttpOpenRequest(h_conn.as_ptr(), verb_w.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if is_https { WINHTTP_FLAG_SECURE } else { 0 })
+    }).ok_or("创建请求失败")?;
+    let ok = unsafe { WinHttpSendRequest(h_req.as_ptr(), std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } != 0
+        && unsafe { WinHttpReceiveResponse(h_req.as_ptr(), std::ptr::null_mut()) } != 0;
     if !ok { return Err("Ollama 服务未启动或不可达".into()); }
+    let mut resp = Vec::new();
+    loop {
+        let mut avail = 0u32;
+        if unsafe { WinHttpQueryDataAvailable(h_req.as_ptr(), &mut avail) } == 0 || avail == 0 { break; }
+        let mut chunk = vec![0u8; avail.min(65536) as usize];
+        let mut read = 0u32;
+        if unsafe { WinHttpReadData(h_req.as_ptr(), chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read) } == 0 || read == 0 { break; }
+        resp.extend_from_slice(&chunk[..read as usize]);
+        if resp.len() > 1024 * 1024 { return Err("Ollama 响应过大".into()); }
+    }
     Ok(parse_ollama_tags_json(&String::from_utf8_lossy(&resp)))
 }
 
@@ -1318,5 +1585,35 @@ mod tests {
         let mw_red = redact_prompt_for_ai(mw, true);
         assert!(!mw_red.contains("John Doe") && !mw_red.contains("nas-box") && !mw_red.contains("secret"));
         assert!(mw_red.contains("<USER>") && mw_red.contains(r"\\<HOST>\<SHARE>"));
+
+        // Privacy-by-default & C$/bare \Users\ redaction & key scrubbing
+        assert!(!AiConfig::default().send_filenames, "default must not leak filenames");
+        let cdom = r"\\srv\c$\Users\AliceAdmin\Doc.txt and \Users\Bob\x.log";
+        let cdom_red = redact_prompt_for_ai(cdom, true);
+        assert!(!cdom_red.contains("AliceAdmin") && !cdom_red.contains("Bob"));
+        assert_eq!(redact_secret_echo("bad key sk-secret123456 here", "sk-secret123456"), "bad key <REDACTED_KEY> here");
+
+        // IPv6 URL & query string URL preservation
+        let (lh, ip6, lp, lpath) = parse_url_parts_for("http://[::1]:11434/v1", ApiProtocol::OpenAiCompat, "qwen").unwrap();
+        assert!(!lh && ip6 == "::1" && lp == 11434 && lpath == "/v1/chat/completions");
+        let (_, _, _, qpath) = parse_url_parts_for("https://my.azure.com/openai/deployments/gpt?api-version=2024-08-01", ApiProtocol::OpenAiCompat, "gpt").unwrap();
+        assert_eq!(qpath, "/openai/deployments/gpt/chat/completions?api-version=2024-08-01");
+
+        // Balanced JSON extraction ignores nested risk example & prose braces, respects whitelist
+        let tricky = r#"Note {prose} example={"risk":"L1"} final: {"risk":"L1","summary":"cache","advice":"clean"}"#;
+        let vt = parse_structured_ai_verdict_guarded(tricky, Path::new(r"D:\Work\Private"), &[r"D:\Work\Private".into()], &[]).unwrap();
+        assert_eq!(vt.risk, "L3");
+        assert!(vt.guardrail_overridden);
+
+        // Reasoning-only empty content returns explicit diagnostic error
+        assert!(extract_chat_content(r#"{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"hmm"}}]}"#).unwrap_err().contains("思考"));
+
+        // SSE delta line parsing
+        assert_eq!(parse_sse_delta_line(r#"data: {"choices":[{"delta":{"content":"你好"}}]}"#).as_deref(), Some("你好"));
+        assert!(parse_sse_delta_line("data: [DONE]").is_none());
+
+        // Gemini 2.5 flash disables thinking budget so output tokens aren't starved
+        let gp = build_payload_for(ApiProtocol::Gemini, "gemini-2.5-flash", "sys", "hi");
+        assert!(gp.contains("\"thinkingBudget\":0") && gp.contains("\"maxOutputTokens\":1200"));
     }
 }

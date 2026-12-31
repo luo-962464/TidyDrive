@@ -365,7 +365,8 @@ impl App {
             HitAction::SetAiQuickTab(t) => { self.ai_quick_tab = t; }
             HitAction::ClearAiHistory => {
                 self.ai_history.clear();
-                self.ai_answer = None;
+                self.ai_ask_answer = None;
+                self.ai_last_error = None;
                 self.toast(i18n::tr(&self.lang, "已清空本次 AI 对话记录", "AI chat history cleared"), false);
             }
             HitAction::InspectAi(p) => {
@@ -400,9 +401,40 @@ impl App {
             }
             HitAction::RunAiInspect => { let p = self.ai_path.clone(); self.run_local_ai_inspect(&p); }
             HitAction::CallOnlineAiInspect => self.spawn_online_ai_inspect(),
+            HitAction::CancelAi => {
+                self.ai_cancel_flag.store(true, Ordering::Relaxed);
+                self.ai_req_epoch = self.ai_req_epoch.wrapping_add(1);
+                self.ai_busy = false;
+                self.toast(i18n::tr(&self.lang, "已取消当前 AI 请求", "AI request cancelled"), false);
+            }
+            HitAction::RetryLastAi => {
+                self.ai_last_error = None;
+                if self.ai_sub == AiSub::Ask {
+                    let q = self.ai_question.clone();
+                    self.spawn_ai_ask(q);
+                } else {
+                    self.spawn_online_ai_inspect();
+                }
+            }
+            HitAction::DetectOllamaModels => {
+                if !self.ollama_busy {
+                    self.ollama_busy = true;
+                    let url = if self.ai_cfg.base_url.trim().is_empty() { "http://127.0.0.1:11434/v1".to_string() } else { self.ai_cfg.base_url.clone() };
+                    let tx = self.tx.clone();
+                    self.spawn_guarded("ai", move || {
+                        let _ = tx.send(BgMsg::OllamaModels(ai_client::list_ollama_tags(&url)));
+                    });
+                }
+            }
+            HitAction::SelectOllamaModel(m) => {
+                self.ai_cfg.model = m.clone();
+                self.toast(format!("已选择本地模型：{m}"), false);
+            }
             HitAction::RememberAsRule => {
                 let p = self.ai_path.trim().to_string();
-                if p.len() < 4 || !self.is_safe_ui(&p) {
+                let is_l3 = self.ai_res.as_ref().is_some_and(|r| r.risk == "L3")
+                    || self.ai_inspect_verdict.as_ref().is_some_and(|v| v.risk == "L3");
+                if p.len() < 4 || !self.is_safe_ui(&p) || is_l3 {
                     self.toast("受保护路径或无效路径，禁止记入清理规则", true);
                 } else {
                     let name = Path::new(&p).file_name().and_then(|s| s.to_str()).unwrap_or("自定义规则").to_string();
@@ -1090,6 +1122,18 @@ impl App {
                 let sec = self.ai_timeout_in.trim().parse::<u32>().unwrap_or(25).clamp(5, 120);
                 self.ai_cfg.timeout_sec = sec;
                 self.ai_timeout_in = sec.to_string();
+                if self.ai_cfg.provider != "offline" {
+                    if self.ai_cfg.model.trim().is_empty() {
+                        self.toast(i18n::tr(&self.lang, "请先填写模型名称（Model）", "Please enter a model name"), true);
+                        return;
+                    }
+                    let u_low = self.ai_cfg.base_url.trim().to_ascii_lowercase();
+                    let is_local = u_low.contains("://127.0.0.1") || u_low.contains("://localhost") || u_low.contains("://[::1]");
+                    if !u_low.starts_with("https://") && !(u_low.starts_with("http://") && is_local) {
+                        self.toast(i18n::tr(&self.lang, "非本地接口必须以 https:// 开头", "Remote API URL must use https://"), true);
+                        return;
+                    }
+                }
                 self.ai_last_ep_fp = ai_client::endpoint_fingerprint(&self.ai_cfg.provider, &self.ai_cfg.base_url);
                 match ai_client::save_ai_config(&self.ai_cfg) {
                     Ok(()) => self.toast(i18n::tr(&self.lang, "AI 配置已保存（密钥仅本机加密）", "AI config saved (encrypted locally)"), false),
@@ -1564,16 +1608,19 @@ impl App {
                         let _ = self.tx.send(BgMsg::JudgeReply { text });
                     } else {
                         self.judge_busy = true;
-                        let dossier = heuristic::build_grey_zone_dossier(&f);
+                        let include_names = self.ai_cfg.send_filenames;
+                        let dossier = heuristic::build_grey_zone_dossier_opts(&f, include_names);
                         let cfg = self.ai_cfg.clone();
+                        let excl = self.exclusions.clone();
+                        let app_roots = self.installed_app_roots.clone();
                         let target = PathBuf::from(&f.path);
                         let tx = self.tx.clone();
                         self.spawn_guarded("ai", move || {
                             let sys = "你是 TidyDrive Windows 文件安全助手。请用普通人看得懂的大白话，仅根据结构信息判断能否清理，严禁把个人数据判为安全，严格返回 JSON。";
                             let text = match ai_client::call_chat_completion(&cfg, sys, &dossier) {
                                 Ok(raw) => {
-                                    if let Some(v) = ai_client::parse_structured_ai_verdict(&raw, &target) {
-                                        let ov = if v.guardrail_overridden { "\n⚠ 已触发系统安全保护，不允许自动删除！" } else { "" };
+                                    if let Some(v) = ai_client::parse_structured_ai_verdict_guarded(&raw, &target, &excl, &app_roots) {
+                                        let ov = if v.guardrail_overridden { "\n⚠ 已触发系统/白名单安全保护，不允许自动删除！" } else { "" };
                                         format!("【AI 建议 · {}{ov}】\n说明：{}\n建议：{}\n\n原始分析：\n{raw}", if v.risk == "L1" { "可安全清理" } else if v.risk == "L3" { "重要文件别删" } else { "建议先看看" }, v.summary, v.advice)
                                     } else {
                                         raw
@@ -1711,27 +1758,14 @@ impl App {
                 Err(e) => self.toast(e, true),
             },
             HitAction::CopyMcpConfig => {
-                let mut src_dir = String::from("<TIDYDRIVE_SRC_DIR>");
-                if let Ok(exe) = std::env::current_exe() {
-                    let mut cur = exe.parent();
-                    for _ in 0..5 {
-                        if let Some(d) = cur {
-                            let cand = d.join("src").join("disk_cleaner").join("__main__.py");
-                            if cand.is_file() {
-                                src_dir = d.join("src").to_string_lossy().replace('\\', "\\\\");
-                                break;
-                            }
-                            cur = d.parent();
-                        } else {
-                            break;
-                        }
-                    }
-                }
+                let exe_path = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().replace('\\', "\\\\"))
+                    .unwrap_or_else(|_| "TidyDriveGlass.exe".to_string());
                 let json = format!(
-                    "{{\n  \"mcpServers\": {{\n    \"tidydrive\": {{\n      \"command\": \"python\",\n      \"args\": [\"-m\", \"disk_cleaner\", \"--mcp\"],\n      \"env\": {{ \"PYTHONUTF8\": \"1\", \"PYTHONPATH\": \"{src_dir}\" }}\n    }}\n  }}\n}}"
+                    "{{\n  \"mcpServers\": {{\n    \"tidydrive\": {{\n      \"command\": \"{exe_path}\",\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}"
                 );
                 if data::write_clipboard_text(&json) {
-                    self.toast(i18n::tr(&self.lang, "已复制外部 AI 工具连接配置", "Copied external AI tool config"), false);
+                    self.toast(i18n::tr(&self.lang, "已复制纯 Rust 只读 MCP 配置（无需 Python）", "Copied pure-Rust read-only MCP config"), false);
                 }
             }
         }

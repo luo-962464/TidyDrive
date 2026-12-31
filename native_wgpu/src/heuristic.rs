@@ -757,9 +757,16 @@ pub fn scan_heuristic_all_drives(
     }
 }
 
-/// Builds a strictly privacy-redacted structural dossier for the AI grey-zone judge (zero file contents, zero username!).
-pub fn build_grey_zone_dossier(f: &HeuristicFinding) -> String {
-    let safe_path = engine::redact_username_in_text(&f.path);
+/// Builds a strictly privacy-redacted structural dossier for the AI grey-zone judge.
+/// When `include_names` is false (default!), omits child filenames completely and only shares numeric stats & extensions.
+pub fn build_grey_zone_dossier_opts(f: &HeuristicFinding, include_names: bool) -> String {
+    let safe_path = if include_names {
+        engine::redact_username_in_text(&f.path)
+    } else {
+        let drv = Path::new(&f.path).to_string_lossy().chars().take(2).collect::<String>();
+        format!("{drv}\\<已隐私脱敏目录>")
+    };
+    let mut child_count = 0usize;
     let mut top_children = Vec::new();
     if let Ok(rd) = fs::read_dir(&f.path) {
         let mut ents: Vec<(String, u64, bool)> = rd
@@ -770,12 +777,15 @@ pub fn build_grey_zone_dossier(f: &HeuristicFinding) -> String {
                 Some((e.file_name().to_string_lossy().into_owned(), if m.is_dir() { 0 } else { m.len() }, m.is_dir()))
             })
             .collect();
-        ents.sort_by(|a, b| b.1.cmp(&a.1));
-        for (nm, sz, is_d) in ents.into_iter().take(10) {
-            if is_d {
-                top_children.push(format!("[DIR] {nm}"));
-            } else {
-                top_children.push(format!("{nm} ({})", engine::fmt_bytes(sz)));
+        child_count = ents.len();
+        if include_names {
+            ents.sort_by(|a, b| b.1.cmp(&a.1));
+            for (nm, sz, is_d) in ents.into_iter().take(10) {
+                if is_d {
+                    top_children.push(format!("[DIR] {nm}"));
+                } else {
+                    top_children.push(format!("{nm} ({})", engine::fmt_bytes(sz)));
+                }
             }
         }
     }
@@ -785,6 +795,11 @@ pub fn build_grey_zone_dossier(f: &HeuristicFinding) -> String {
         .map(|(e, b)| format!("{e}={}", engine::fmt_bytes(*b)))
         .collect::<Vec<_>>()
         .join(", ");
+    let sample_line = if include_names {
+        format!("顶层样例(最多10项)：{}", top_children.join(" | "))
+    } else {
+        format!("顶层项数(已隐藏文件名)：{child_count} 项")
+    };
     format!(
         "请判断该灰区目录是否为可安全隔离清理的缓存/残留，并严格输出 JSON：{{\"risk\":\"L1|L2|L3\",\"summary\":\"是什么\",\"advice\":\"清理/隔离/搬家/保留建议\"}}\n\
          路径(已脱敏)：{safe_path}\n\
@@ -793,7 +808,7 @@ pub fn build_grey_zone_dossier(f: &HeuristicFinding) -> String {
          停更天数：{} 天 · 无扩展名哈希块占比：{}%\n\
          幽灵旧分身：{}{}\n\
          顶层扩展名：{exts}\n\
-         顶层样例(最多10项)：{}",
+         {sample_line}",
         engine::fmt_bytes(f.size_bytes),
         f.file_count,
         f.score,
@@ -805,8 +820,12 @@ pub fn build_grey_zone_dossier(f: &HeuristicFinding) -> String {
         f.hex_hash_pct,
         if f.ghost_twin { "是" } else { "否" },
         if f.ghost_twin { format!(" (更活跃副本领先 {} 天)", f.twin_gap_days) } else { String::new() },
-        top_children.join(" | "),
     )
+}
+
+#[allow(dead_code)]
+pub fn build_grey_zone_dossier(f: &HeuristicFinding) -> String {
+    build_grey_zone_dossier_opts(f, false)
 }
 
 /// Offline deterministic judge when no online LLM API key is configured.
@@ -871,8 +890,12 @@ mod tests {
         assert!(list[0].0.ghost_twin, "older twin must be flagged");
         assert_eq!(list[0].0.twin_gap_days, 120);
         assert!(!list[1].0.ghost_twin, "newest active copy must not be flagged as ghost twin");
-        let dossier = build_grey_zone_dossier(&list[0].0);
-        assert!(dossier.contains("幽灵旧分身：是"));
+        let dossier_strict = build_grey_zone_dossier_opts(&list[0].0, false);
+        assert!(dossier_strict.contains("幽灵旧分身：是"));
+        assert!(dossier_strict.contains("已隐藏文件名"));
+        assert!(!dossier_strict.contains("deadbeef0123456789abcdef"), "strict dossier must omit raw child filenames");
+        let dossier_named = build_grey_zone_dossier_opts(&list[0].0, true);
+        assert!(dossier_named.contains("deadbeef0123456789abcdef"));
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -1130,7 +1130,7 @@ fn extract_path_segment_tokens(raw: &str) -> Vec<String> {
     tokens
 }
 
-fn dir_has_protected_docs_or_repo(p: &Path) -> (bool, bool) {
+pub fn dir_has_protected_docs_or_repo(p: &Path) -> (bool, bool) {
     if !p.is_dir() { return (false, false); }
     let mut has_repo = false;
     let mut has_docs = false;

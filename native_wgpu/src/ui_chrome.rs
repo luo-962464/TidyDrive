@@ -435,12 +435,27 @@ impl App {
                     }
                     sc.hits.push(HitBox { rect: q_r, action: HitAction::FocusInput(FocusField::AiQuestion) });
                     let go_r = [mr[0] + mw2 - 118.0, mr[1] + 150.0, 94.0, 32.0];
-                    sc.ov_i.push(GlassInstance { rect: go_r, radii: [9.5; 4], fill: sc.t.blue_f, border: rgba(255, 255, 255, 0.25), glass: [0.0; 4], meta: [0.0; 4] });
-                    sc.ov_t.push(TextItem { text: i18n::tr(&self.lang, "立即提问", "Ask Now").into(), x: go_r[0] + 20.0, y: go_r[1] + 7.5, max_w: 80.0, size: 11.8, line_h: 17.0, bold: true, color: sc.t.white_u, align_right: false });
-                    sc.hits.push(HitBox { rect: go_r, action: HitAction::AskAi(self.ai_question.clone()) });
-                    let ans = self.ai_answer.as_deref().unwrap_or(i18n::tr(&self.lang, "输入任何问题或点下方「去 AI 完整页」，未配 Key 自动启用离线建议。", "Ask anything — offline advisor runs automatically if no key is set."));
-                    sc.ov_t.push(TextItem { text: ellipsize_end(ans, 240), x: mr[0] + 24.0, y: mr[1] + 194.0, max_w: mw2 - 48.0, size: 11.6, line_h: 16.5, bold: false, color: sc.t.fg1, align_right: false });
-                    if let Some(full_ans) = self.ai_answer.clone() {
+                    if self.ai_busy {
+                        sc.ov_i.push(GlassInstance { rect: go_r, radii: [9.5; 4], fill: sc.t.red_f, border: rgba(255, 255, 255, 0.25), glass: [0.0; 4], meta: [0.0; 4] });
+                        let st_lbl = i18n::tr(&self.lang, "停止", "Stop");
+                        let ew = est_text_w(st_lbl, 11.8);
+                        sc.ov_t.push(TextItem { text: st_lbl.into(), x: go_r[0] + (go_r[2] - ew) * 0.5, y: go_r[1] + 7.5, max_w: 80.0, size: 11.8, line_h: 17.0, bold: true, color: sc.t.white_u, align_right: false });
+                        sc.hits.push(HitBox { rect: go_r, action: HitAction::CancelAi });
+                    } else {
+                        sc.ov_i.push(GlassInstance { rect: go_r, radii: [9.5; 4], fill: sc.t.blue_f, border: rgba(255, 255, 255, 0.25), glass: [0.0; 4], meta: [0.0; 4] });
+                        let ak_lbl = i18n::tr(&self.lang, "立即提问", "Ask Now");
+                        let ew = est_text_w(ak_lbl, 11.8);
+                        sc.ov_t.push(TextItem { text: ak_lbl.into(), x: go_r[0] + (go_r[2] - ew) * 0.5, y: go_r[1] + 7.5, max_w: 80.0, size: 11.8, line_h: 17.0, bold: true, color: sc.t.white_u, align_right: false });
+                        sc.hits.push(HitBox { rect: go_r, action: HitAction::AskAi(self.ai_question.clone()) });
+                    }
+                    let raw_ans = self.ai_ask_answer.as_deref().unwrap_or(i18n::tr(&self.lang, "输入任何问题或点下方「去 AI 完整页」，未配 Key 自动启用离线建议。", "Ask anything — offline advisor runs automatically if no key is set."));
+                    let truncated_note = if raw_ans.chars().count() > 420 {
+                        format!("{}\n{}", ellipsize_end(raw_ans, 420), i18n::tr(&self.lang, "（点右下角「去 AI 完整页」查看全文）", "(Open Full AI Page for complete reply)"))
+                    } else {
+                        raw_ans.to_string()
+                    };
+                    sc.ov_t.push(TextItem { text: truncated_note, x: mr[0] + 24.0, y: mr[1] + 194.0, max_w: mw2 - 48.0, size: 11.4, line_h: 16.0, bold: false, color: sc.t.fg1, align_right: false });
+                    if let Some(full_ans) = self.ai_ask_answer.clone().filter(|s| !s.is_empty()) {
                         let cp_r = [mr[0] + 24.0, mr[1] + mh2 - 52.0, 96.0, 32.0];
                         sc.ov_i.push(GlassInstance { rect: cp_r, radii: [9.5; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0; 4], meta: [0.0; 4] });
                         sc.ov_t.push(TextItem { text: i18n::tr(&self.lang, "复制回复", "Copy Reply").into(), x: cp_r[0] + 18.0, y: cp_r[1] + 7.5, max_w: 84.0, size: 11.8, line_h: 17.0, bold: false, color: sc.t.fg1, align_right: false });
@@ -452,15 +467,18 @@ impl App {
                         "L3" => (sc.t.red_u, rgba(255, 59, 48, 0.16)),
                         _ => (sc.t.amber_u, rgba(255, 159, 10, 0.18)),
                     };
-                    let bw1 = est_text_w(res.badge_label, 11.0) + 20.0;
+                    let b_lbl = i18n::tr_rule_text_en(&self.lang, res.badge_label);
+                    let c_lbl = i18n::tr_rule_text_en(&self.lang, res.category_label);
+                    let bw1 = est_text_w(&b_lbl, 11.0) + 20.0;
                     let pr1 = [mr[0] + 24.0, mr[1] + 148.0, bw1, 23.0];
                     sc.ov_i.push(GlassInstance { rect: pr1, radii: [11.5; 4], fill: bg, border: [0.0; 4], glass: [0.0; 4], meta: [0.0; 4] });
-                    sc.ov_t.push(TextItem { text: res.badge_label.into(), x: pr1[0] + 10.0, y: pr1[1] + 4.5, max_w: bw1, size: 11.0, line_h: 15.0, bold: true, color: fg, align_right: false });
-                    let bw2 = est_text_w(res.category_label, 11.0) + 20.0;
+                    sc.ov_t.push(TextItem { text: b_lbl, x: pr1[0] + 10.0, y: pr1[1] + 4.5, max_w: bw1, size: 11.0, line_h: 15.0, bold: true, color: fg, align_right: false });
+                    let bw2 = est_text_w(&c_lbl, 11.0) + 20.0;
                     let pr2 = [pr1[0] + bw1 + 8.0, mr[1] + 148.0, bw2, 23.0];
                     sc.ov_i.push(GlassInstance { rect: pr2, radii: [11.5; 4], fill: rgba(0, 122, 255, 0.14), border: [0.0; 4], glass: [0.0; 4], meta: [0.0; 4] });
-                    sc.ov_t.push(TextItem { text: res.category_label.into(), x: pr2[0] + 10.0, y: pr2[1] + 4.5, max_w: bw2, size: 11.0, line_h: 15.0, bold: true, color: sc.t.blue_u, align_right: false });
-                    sc.ov_t.push(TextItem { text: res.can_delete.into(), x: mr[0] + 24.0, y: mr[1] + 180.0, max_w: mw2 - 48.0, size: 12.0, line_h: 17.5, bold: false, color: sc.t.fg1, align_right: false });
+                    sc.ov_t.push(TextItem { text: c_lbl, x: pr2[0] + 10.0, y: pr2[1] + 4.5, max_w: bw2, size: 11.0, line_h: 15.0, bold: true, color: sc.t.blue_u, align_right: false });
+                    let cd_txt = i18n::tr_folder_hint_action_en(&self.lang, res.risk, res.can_delete);
+                    sc.ov_t.push(TextItem { text: cd_txt, x: mr[0] + 24.0, y: mr[1] + 180.0, max_w: mw2 - 48.0, size: 12.0, line_h: 17.5, bold: false, color: sc.t.fg1, align_right: false });
                     if let Some(d) = &self.ai_deep {
                         let st = if !d.exists { i18n::tr(&self.lang, "实体状态：当前磁盘未找到或无权限", "Status: not found or no access").into() } else { format!("{} {} · {} {}", i18n::tr(&self.lang, "实盘扫描：", "On disk: "), engine::fmt_bytes(d.total_bytes), d.file_count, i18n::tr(&self.lang, "个文件", "files")) };
                         sc.ov_t.push(TextItem { text: st, x: mr[0] + 24.0, y: mr[1] + 216.0, max_w: mw2 - 48.0, size: 11.2, line_h: 16.0, bold: false, color: sc.t.fg2, align_right: false });

@@ -183,6 +183,12 @@ pub fn tr_rule_text_en(lang: &str, zh: &str) -> String {
     // Concise rule-name & hint translation without risking wrong facts
     let mut s = zh.to_string();
     for (k, v) in [
+        ("可整理/搬家 · 别整夹删", "Organize / Move · Keep Root"),
+        ("个人常用文件夹（不要整文件夹删除）", "Personal User Folder (Do Not Delete Whole Dir)"),
+        ("个人常用目录", "Personal Library"),
+        ("硬保护 · 禁止删", "Hard-Blocked · Protected"),
+        ("硬保护 · 已搬家联接", "Protected · Migrated Link"),
+        ("受保护 · 工程仓库", "Protected · Code Repo"),
         ("夸克浏览器离线脚本缓存", "Quark PWA CacheStorage"),
         ("夸克浏览器 JS 编译缓存", "Quark JS Code Cache"),
         ("飞书本地资源缓存", "Feishu / Lark Local Cache"),
@@ -444,6 +450,48 @@ pub fn tr_toast_en(lang: &str, msg: &str) -> String {
         }
     }
     s
+}
+
+pub fn tr_folder_hint_what_en(lang: &str, risk: &str, zh: &str) -> String {
+    if !is_en(lang) { return zh.to_string(); }
+    if zh.contains("无损迁移") || zh.contains("软连接映射") {
+        "NTFS Junction redirect created by lossless migration; real data lives on a data drive.".into()
+    } else if zh.contains("下载/文档/桌面") {
+        "Personal user library folder (Downloads/Documents/Desktop/Media). Do not delete the whole folder.".into()
+    } else if zh.contains("不可变保护名单") {
+        "Protected OS core, Program Files, code repository, or user root directory.".into()
+    } else if zh.contains("代码仓库") || zh.contains("开发项目") {
+        "Software source repository or active development project folder.".into()
+    } else if zh.contains("缓存") || zh.contains("临时") {
+        "Regenerable app or system cache/temporary data.".into()
+    } else if zh.contains("模型") || zh.contains("LLM") {
+        "AI/ML model weights cache directory.".into()
+    } else if zh.contains("聊天") || zh.contains("微信") {
+        "Messaging app data directory containing chats or attachments.".into()
+    } else if risk == "L1" {
+        "Low-risk regenerable cache/temporary path safe to route to Recycle Bin.".into()
+    } else if risk == "L3" {
+        "Protected system, repo, or personal root directory — do not delete.".into()
+    } else {
+        "General directory or file — review disk stats below before moving or cleaning.".into()
+    }
+}
+
+pub fn tr_folder_hint_action_en(lang: &str, risk: &str, zh: &str) -> String {
+    if !is_en(lang) { return zh.to_string(); }
+    if zh.contains("搬回原位") {
+        "Never delete this link directly; use Migration -> Links -> Restore to move back.".into()
+    } else if zh.contains("自动整理") {
+        "Use Smart Clean -> Organize by type, or Migrate the entire folder to D:/E:.".into()
+    } else if zh.contains("禁止直接删除") {
+        "Do not delete directly. Clean Temp/Cache subfolders or uninstall via Windows Settings.".into()
+    } else if risk == "L1" {
+        "Safe to move to Recycle Bin (recoverable if needed).".into()
+    } else if risk == "L3" {
+        "Keep intact; protected by TidyDrive guardrails.".into()
+    } else {
+        "Review contents first, or move to a data drive via Lossless Migration.".into()
+    }
 }
 
 #[cfg(test)]
