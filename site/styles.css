@@ -1532,7 +1532,8 @@ footer {
 @media (max-width: 920px) {
   .nav-left { gap: 18px; }
   .nav-links { gap: 14px; font-size: 12px; }
-  .spec-bar { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 18px; }
+  .spec-bar { display: flex; flex-wrap: wrap; justify-content: center; row-gap: 18px; }
+  .spec-item { flex: 0 0 33.333%; }
   .spec-item:nth-child(4)::before { display: none; }
   .bento-card { padding: 28px 24px; }
   .feature-row, .feature-row.reverse, .dl-grid { grid-template-columns: 1fr; gap: 24px; }
@@ -1566,7 +1567,9 @@ footer {
   .compare-bezel { padding: 7px; border-radius: 22px; }
   .compare-window { border-radius: 16px; }
   .cta-row .btn-lg { width: 100%; }
-  .spec-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 36px; padding: 20px 10px; }
+  .spec-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 36px; padding: 20px 10px; }
+  .spec-item { flex: initial; }
+  .spec-item:last-child { grid-column: 1 / -1; }
   .spec-item::before { display: none; }
   .section { padding: 62px 0; }
   .section-header { margin-bottom: 36px; }
