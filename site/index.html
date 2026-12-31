@@ -73,18 +73,52 @@
         </div>
         <a id="nav-download" class="btn btn-primary btn-sm" href="https://cnb.cool/luo-962464/TidyDrive/-/releases/download/v2.3.1/TidyDrive-Glass-win64.exe">下载</a>
         <button type="button" id="menu-btn" class="menu-btn" aria-expanded="false" aria-controls="mobile-nav" aria-label="打开导航菜单">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <path d="M4 7h16M4 12h16M4 17h16"/>
+          <svg class="icon-menu" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M5 7h14M5 12h14M5 17h14"/>
+          </svg>
+          <svg class="icon-close" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18"/>
           </svg>
         </button>
       </div>
     </div>
     <nav id="mobile-nav" class="mobile-nav" aria-label="窄屏导航" hidden>
-      <a href="#features">功能演示</a>
-      <a href="#demo">演示视频</a>
-      <a href="#download">下载与校验</a>
-      <a href="#faq">常见问题</a>
-      <a id="mobile-nav-repo" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">GitHub</a>
+      <a href="#features">
+        <span class="mnav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>功能演示</span>
+        </span>
+        <span class="mnav-arrow" aria-hidden="true">›</span>
+      </a>
+      <a href="#demo">
+        <span class="mnav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 8.8l5.2 3.2-5.2 3.2V8.8z"/></svg>
+          <span>演示视频</span>
+        </span>
+        <span class="mnav-arrow" aria-hidden="true">›</span>
+      </a>
+      <a href="#download">
+        <span class="mnav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>
+          <span>下载与校验</span>
+        </span>
+        <span class="mnav-arrow" aria-hidden="true">›</span>
+      </a>
+      <a href="#faq">
+        <span class="mnav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.5a2.4 2.4 0 1 1 3.7 2c-.8.5-1.3 1-1.3 1.9M12 16.8h.01"/></svg>
+          <span>常见问题</span>
+        </span>
+        <span class="mnav-arrow" aria-hidden="true">›</span>
+      </a>
+      <div class="mnav-sep" role="separator"></div>
+      <a id="mobile-nav-repo" class="mnav-ext" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">
+        <span class="mnav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.25 14.9 8.1l6.45.94-4.67 4.55 1.1 6.42L12 16.98l-5.78 3.03 1.1-6.42-4.67-4.55 6.45-.94L12 2.25Z"/></svg>
+          <span>GitHub 源码</span>
+        </span>
+        <span class="mnav-arrow" aria-hidden="true">↗</span>
+      </a>
     </nav>
     <div class="scroll-progress" aria-hidden="true"></div>
   </header>

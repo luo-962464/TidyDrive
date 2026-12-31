@@ -657,20 +657,20 @@
     }
   });
 
-  // Navbar active section scrollspy
-  const navLinks = [...document.querySelectorAll('.nav-links a[href^="#"]')];
+  // Navbar active section scrollspy (synced across desktop + mobile popover)
+  const navLinks = [...document.querySelectorAll('.nav-links a[href^="#"], .mobile-nav a[href^="#"]')];
   if ('IntersectionObserver' in window && navLinks.length) {
-    const map = new Map(navLinks.map((a) => [a.getAttribute('href').slice(1), a]));
+    const ids = [...new Set(navLinks.map((a) => a.getAttribute('href').slice(1)))];
     const io = new IntersectionObserver((entries) => {
       entries.forEach((entry) => {
         if (entry.isIntersecting) {
-          navLinks.forEach((a) => a.classList.remove('active'));
-          const hit = map.get(entry.target.id);
-          if (hit) hit.classList.add('active');
+          navLinks.forEach((a) => {
+            a.classList.toggle('active', a.getAttribute('href') === `#${entry.target.id}`);
+          });
         }
       });
     }, { rootMargin: '-25% 0px -60% 0px', threshold: 0 });
-    map.forEach((_, id) => {
+    ids.forEach((id) => {
       const el = document.getElementById(id);
       if (el) io.observe(el);
     });
