@@ -185,20 +185,49 @@
   const simFreeLabel = document.getElementById('sim-free-label');
   const simSegCache = document.getElementById('sim-seg-cache');
   const simSegVault = document.getElementById('sim-seg-vault');
+  const treemapGrid = document.getElementById('treemap-grid');
+  const treemapTip = document.getElementById('treemap-tip');
+  const tmCache1 = document.getElementById('tm-cache1');
+  const tmCache2 = document.getElementById('tm-cache2');
+  const tmVault = document.getElementById('tm-vault');
+  const tmFree = document.getElementById('tm-free');
+  const tmFreeGb = document.getElementById('tm-free-gb');
+  const TOTAL = 200.0;
+  const BASE_USED = 174.7;
+  let cleanedGb = 0;
+  let vaulted = false;
+  let scanTimer = null;
+  const cleanedKeys = new Set();
+
+  const updateTreemap = () => {
+    const used = Math.max(100, BASE_USED - cleanedGb);
+    const free = TOTAL - used;
+    if (tmFreeGb) tmFreeGb.textContent = `${free.toFixed(1)} GB`;
+    if (tmFree) {
+      tmFree.dataset.tmGb = free.toFixed(1);
+      tmFree.style.flexGrow = String(Math.max(0.72, (free / TOTAL) * 5.6));
+    }
+    if (tmCache1) tmCache1.classList.toggle('is-collapsed', cleanedKeys.has('cache1'));
+    if (tmCache2) tmCache2.classList.toggle('is-collapsed', cleanedKeys.has('cache2'));
+    if (tmVault) {
+      tmVault.classList.toggle('is-vaulted', vaulted);
+      const sp = tmVault.querySelector('strong');
+      if (sp) sp.textContent = vaulted ? '已暂存 7 天' : '临时缓存';
+      tmVault.dataset.tmNote = vaulted ? '点击模拟放回原位' : '点击切换 7 天暂存箱';
+    }
+  };
+
   if (simScanBtn && simList && simActions) {
-    const TOTAL = 200.0;
-    const BASE_USED = 174.7;
-    let cleanedGb = 0;
-    let vaulted = false;
     const updateMeter = () => {
       const used = Math.max(100, BASE_USED - cleanedGb);
       const free = TOTAL - used;
-      const pct = ((used / TOTAL) * 100).toFixed(1);
+      const pct = (Math.round((used / TOTAL) * 1000 + 1e-6) / 10).toFixed(1);
       if (simUsageLabel) simUsageLabel.textContent = `已用 ${used.toFixed(1)} GB / ${TOTAL.toFixed(1)} GB（${pct}%）`;
       if (simFreeLabel) simFreeLabel.textContent = `可用 ${free.toFixed(1)} GB`;
       const cacheLeft = Math.max(0, 6.2 - cleanedGb);
       if (simSegCache) simSegCache.style.width = `${(cacheLeft / TOTAL) * 100}%`;
       if (simSegVault) simSegVault.style.width = vaulted ? '0%' : '2.6%';
+      updateTreemap();
     };
     const syncSimSelection = () => {
       if (!simCleanBtn || simCleanBtn.disabled) return;
@@ -212,13 +241,39 @@
           : '当前未勾选任何项，点至少一项后再模拟清理';
       }
     };
+    const cleanRowByKey = (key) => {
+      const row = simList.querySelector(`[data-sim-row="${key}"]`);
+      const cb = row?.querySelector('input[data-sim-gb]');
+      if (!cb || cb.disabled || cleanedKeys.has(key)) return 0;
+      cleanedKeys.add(key);
+      const gb = Number(cb.dataset.simGb || 0);
+      cb.checked = false;
+      cb.disabled = true;
+      row?.classList.add('done');
+      return gb;
+    };
+    const toggleVault = () => {
+      vaulted = !vaulted;
+      updateMeter();
+      if (simVaultPill) {
+        simVaultPill.textContent = vaulted ? '暂存中 1/7 天' : '建议先存 7 天';
+        simVaultPill.classList.toggle('safe', vaulted);
+        simVaultPill.classList.toggle('warn', !vaulted);
+      }
+      if (simVaultBtn) simVaultBtn.textContent = vaulted ? '模拟放回原位' : '模拟先存 7 天';
+      showToast(vaulted ? '已模拟放入 7 天暂存箱' : '已模拟放回原位');
+    };
     simList.querySelectorAll('input[data-sim-gb]').forEach((cb) => {
       cb.addEventListener('change', syncSimSelection);
     });
     simScanBtn.addEventListener('click', () => {
       simScanBtn.disabled = true;
       simScanBtn.textContent = '扫描中…';
-      setTimeout(() => {
+      treemapGrid?.classList.add('scanning');
+      clearTimeout(scanTimer);
+      scanTimer = setTimeout(() => {
+        scanTimer = null;
+        treemapGrid?.classList.remove('scanning');
         simList.hidden = false;
         simActions.hidden = false;
         simScanBtn.hidden = true;
@@ -228,12 +283,10 @@
     });
     simCleanBtn?.addEventListener('click', () => {
       let sum = 0;
-      simList.querySelectorAll('input[data-sim-gb]').forEach((cb) => {
-        if (cb.checked && !cb.disabled) {
-          sum += Number(cb.dataset.simGb || 0);
-          cb.disabled = true;
-          cb.closest('.sim-row')?.classList.add('done');
-        }
+      ['cache1', 'cache2'].forEach((key) => {
+        const row = simList.querySelector(`[data-sim-row="${key}"]`);
+        const cb = row?.querySelector('input[data-sim-gb]');
+        if (cb && cb.checked && !cb.disabled) sum += cleanRowByKey(key);
       });
       if (sum === 0) {
         showToast('请先勾选至少一项要模拟清理的缓存');
@@ -241,24 +294,60 @@
       }
       cleanedGb += sum;
       updateMeter();
-      if (simStatus) simStatus.textContent = `✓ 已模拟移入 Windows 回收站 ${sum.toFixed(1)} GB，随时可找回`;
-      simCleanBtn.disabled = true;
+      if (simStatus) simStatus.textContent = `✓ 已模拟移入 Windows 回收站 ${cleanedGb.toFixed(1)} GB，随时可找回`;
+      if (cleanedKeys.size >= 2) simCleanBtn.disabled = true;
       showToast(`已模拟释放 ${sum.toFixed(1)} GB（演示）`);
     });
-    simVaultBtn?.addEventListener('click', () => {
-      vaulted = !vaulted;
-      updateMeter();
-      if (simVaultPill) {
-        simVaultPill.textContent = vaulted ? '暂存中 1/7 天' : '建议先存 7 天';
-        simVaultPill.classList.toggle('safe', vaulted);
-        simVaultPill.classList.toggle('warn', !vaulted);
-      }
-      simVaultBtn.textContent = vaulted ? '模拟放回原位' : '模拟先存 7 天';
-      showToast(vaulted ? '已模拟放入 7 天暂存箱' : '已模拟放回原位');
-    });
+    simVaultBtn?.addEventListener('click', toggleVault);
+
+    if (treemapGrid) {
+      treemapGrid.querySelectorAll('.tm-block').forEach((blk) => {
+        const showTip = () => {
+          if (!treemapTip) return;
+          const gb = Number(blk.dataset.tmGb || 0);
+          const pct = ((gb / TOTAL) * 100).toFixed(1);
+          treemapTip.textContent = `${blk.dataset.tmName} · ${gb.toFixed(1)} GB（${pct}%）· ${blk.dataset.tmNote}`;
+        };
+        blk.addEventListener('pointerenter', showTip);
+        blk.addEventListener('focus', showTip);
+        if (blk.tagName === 'BUTTON') {
+          blk.addEventListener('click', () => {
+            const act = blk.dataset.tmAction;
+            if (act === 'cache1' || act === 'cache2') {
+              const gb = cleanRowByKey(act);
+              if (gb > 0) {
+                cleanedGb += gb;
+                if (simResetBtn) simResetBtn.hidden = false;
+                updateMeter();
+                if (simStatus) simStatus.textContent = `✓ 已模拟移入 Windows 回收站 ${cleanedGb.toFixed(1)} GB，随时可找回`;
+                if (cleanedKeys.size >= 2 && simCleanBtn) simCleanBtn.disabled = true;
+                showToast(`已模拟清理 ${gb.toFixed(1)} GB（演示）`);
+              }
+            } else if (act === 'vault') {
+              if (simResetBtn) simResetBtn.hidden = false;
+              toggleVault();
+              showTip();
+            } else {
+              blk.classList.remove('is-pulse');
+              void blk.offsetWidth;
+              blk.classList.add('is-pulse');
+              showToast(`${blk.dataset.tmName} · ${blk.dataset.tmNote}`);
+            }
+          });
+        }
+      });
+      treemapGrid.addEventListener('pointerleave', () => {
+        if (treemapTip) treemapTip.textContent = '悬停看占比，点彩色缓存块直接体验清理';
+      });
+    }
+
     simResetBtn?.addEventListener('click', () => {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+      treemapGrid?.classList.remove('scanning');
       cleanedGb = 0;
       vaulted = false;
+      cleanedKeys.clear();
       updateMeter();
       simList.hidden = true;
       simActions.hidden = true;
@@ -266,6 +355,7 @@
       simScanBtn.hidden = false;
       simScanBtn.disabled = false;
       simScanBtn.textContent = '模拟扫描 C 盘';
+      if (simStatus) simStatus.textContent = '已自动勾选 6.2 GB 安全缓存';
       if (simCleanBtn) simCleanBtn.disabled = false;
       if (simVaultBtn) simVaultBtn.textContent = '模拟先存 7 天';
       if (simVaultPill) {
@@ -273,6 +363,7 @@
         simVaultPill.classList.remove('safe');
         simVaultPill.classList.add('warn');
       }
+      if (treemapTip) treemapTip.textContent = '悬停看占比，点彩色缓存块直接体验清理';
       simList.querySelectorAll('input[data-sim-gb]').forEach((cb) => {
         cb.disabled = false;
         cb.checked = true;
@@ -281,14 +372,62 @@
     });
   }
 
-  // #3 Ultra-subtle Linear-style mouse spotlight
-  if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // #1 Scroll-driven perspective un-tilt on Hero compare bezel
+  const compareBezel = document.querySelector('.compare-bezel');
+  let heroDragging = false;
+  if (compareBezel && !reducedMotion) {
+    let rafId = 0;
+    const syncHeroTilt = () => {
+      rafId = 0;
+      if (heroDragging) {
+        compareBezel.style.setProperty('--tilt-rx', '0deg');
+        compareBezel.style.setProperty('--hero-scale', '1');
+        return;
+      }
+      const p = Math.max(0, Math.min(1, window.scrollY / 280));
+      const rx = ((1 - p) * 5.2).toFixed(2);
+      const sc = (0.974 + p * 0.026).toFixed(4);
+      compareBezel.style.setProperty('--tilt-rx', `${rx}deg`);
+      compareBezel.style.setProperty('--hero-scale', sc);
+    };
+    const queueHeroTilt = () => {
+      if (!rafId) rafId = requestAnimationFrame(syncHeroTilt);
+    };
+    window.addEventListener('scroll', queueHeroTilt, { passive: true });
+    compareRange?.addEventListener('pointerdown', () => { heroDragging = true; queueHeroTilt(); });
+    window.addEventListener('pointerup', () => { if (heroDragging) { heroDragging = false; queueHeroTilt(); } });
+    syncHeroTilt();
+  }
+
+  // #2 Subtle acrylic tilt + diagonal specular sheen (desktop fine pointer only)
+  if (!reducedMotion && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
     document.querySelectorAll('.spotlight').forEach((card) => {
+      const tiltAble = card.matches('.bento-card, .bento-tile, .panel');
+      const maxDeg = card.matches('.bento-tile') ? 2.1 : 1.1;
       card.addEventListener('pointermove', (e) => {
         const r = card.getBoundingClientRect();
-        card.style.setProperty('--mx', `${e.clientX - r.left}px`);
-        card.style.setProperty('--my', `${e.clientY - r.top}px`);
+        const x = e.clientX - r.left;
+        const y = e.clientY - r.top;
+        card.style.setProperty('--mx', `${x}px`);
+        card.style.setProperty('--my', `${y}px`);
+        const nx = Math.max(-1, Math.min(1, (x / r.width) * 2 - 1));
+        const ny = Math.max(-1, Math.min(1, (y / r.height) * 2 - 1));
+        card.style.setProperty('--glare-x', `${(nx * 28).toFixed(1)}%`);
+        if (tiltAble) {
+          card.classList.add('is-tilting');
+          card.style.setProperty('--ry', `${(nx * maxDeg).toFixed(2)}deg`);
+          card.style.setProperty('--rx', `${(-ny * maxDeg).toFixed(2)}deg`);
+        }
       });
+      if (tiltAble) {
+        card.addEventListener('pointerleave', () => {
+          card.classList.remove('is-tilting');
+          card.style.setProperty('--rx', '0deg');
+          card.style.setProperty('--ry', '0deg');
+        });
+      }
     });
   }
 
@@ -325,7 +464,6 @@
   });
 
   // #6 Subtle scroll reveal + spec count-up
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const runCountUp = (el) => {
     if (reducedMotion || el.dataset.counted) return;
     el.dataset.counted = '1';

@@ -349,6 +349,48 @@
             <div class="sim-seg vault" id="sim-seg-vault"></div>
           </div>
 
+          <!-- #4 Interactive Mini Treemap (100% mock, synced with simulator) -->
+          <div class="treemap-wrap">
+            <div class="treemap-head">
+              <span class="treemap-title">空间区块图 · 演示数据</span>
+              <span id="treemap-tip" class="treemap-tip">悬停看占比，点彩色缓存块直接体验清理</span>
+            </div>
+            <div class="treemap-grid" id="treemap-grid" role="group" aria-label="C 盘模拟空间区块图">
+              <button type="button" class="tm-block tm-sys" data-tm-name="系统保留（Windows / Program Files）" data-tm-gb="68.0" data-tm-note="默认硬保护，不可删除">
+                <strong>系统保留</strong>
+                <span>68.0 GB</span>
+              </button>
+              <div class="tm-col-mid">
+                <button type="button" class="tm-block tm-app" data-tm-name="软件与游戏" data-tm-gb="62.4" data-tm-note="支持无损搬家到 D/E 盘">
+                  <strong>软件与游戏</strong>
+                  <span>62.4 GB</span>
+                </button>
+                <button type="button" class="tm-block tm-dev" data-tm-name="聊天记录 / 照片 / 开发文件" data-tm-gb="33.0" data-tm-note="默认受保护，不会误选">
+                  <strong>文档与照片</strong>
+                  <span>33.0 GB</span>
+                </button>
+              </div>
+              <div class="tm-col-action">
+                <button type="button" class="tm-block tm-cache" id="tm-cache1" data-tm-action="cache1" data-tm-name="系统与浏览器日常缓存" data-tm-gb="3.4" data-tm-note="点击模拟移入回收站">
+                  <strong>日常缓存</strong>
+                  <span>3.4 GB</span>
+                </button>
+                <button type="button" class="tm-block tm-cache-alt" id="tm-cache2" data-tm-action="cache2" data-tm-name="旧软件更新与安装残留" data-tm-gb="2.8" data-tm-note="点击模拟移入回收站">
+                  <strong>更新残留</strong>
+                  <span>2.8 GB</span>
+                </button>
+                <button type="button" class="tm-block tm-vault" id="tm-vault" data-tm-action="vault" data-tm-name="大模型 / 渲染临时缓存" data-tm-gb="5.1" data-tm-note="点击切换 7 天暂存箱">
+                  <strong>临时缓存</strong>
+                  <span>5.1 GB</span>
+                </button>
+              </div>
+              <div class="tm-block tm-free" id="tm-free" data-tm-name="可用空间" data-tm-gb="25.3" data-tm-note="清理后自动变大">
+                <strong>可用空间</strong>
+                <span id="tm-free-gb">25.3 GB</span>
+              </div>
+            </div>
+          </div>
+
           <div id="sim-list" class="sim-list" hidden>
             <div class="sim-row" data-sim-row="cache1">
               <label><input type="checkbox" checked data-sim-gb="3.4"> 系统与浏览器日常缓存</label>
@@ -650,6 +692,17 @@ cargo build --release
       <button type="button" class="btn btn-outline btn-sm" id="star-nudge-later">下次再说</button>
     </div>
   </div>
+
+  <!-- Hidden SVG optical refraction filter (Chromium Liquid Glass knob) -->
+  <svg class="svg-filters" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="liquid-refract" x="-15%" y="-15%" width="130%" height="130%">
+        <feTurbulence type="fractalNoise" baseFrequency="0.014 0.018" numOctaves="2" seed="7" result="noise"/>
+        <feGaussianBlur in="noise" stdDeviation="2.5" result="smooth"/>
+        <feDisplacementMap in="SourceGraphic" in2="smooth" scale="7" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+    </defs>
+  </svg>
 
   <script src="./app.js" defer></script>
 </body>
