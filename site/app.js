@@ -114,8 +114,20 @@
   const initialTheme = savedTheme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
   applyTheme(initialTheme, false);
 
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const switchThemeSmooth = (nextMode) => {
+    if (!reducedMotion && typeof document.startViewTransition === 'function') {
+      document.startViewTransition(() => applyTheme(nextMode, true));
+    } else {
+      applyTheme(nextMode, true);
+    }
+  };
   themeBtns.forEach((btn) => {
-    btn.addEventListener('click', () => applyTheme(btn.dataset.setTheme, true));
+    btn.addEventListener('click', () => {
+      if (root.getAttribute('data-theme') !== btn.dataset.setTheme) {
+        switchThemeSmooth(btn.dataset.setTheme);
+      }
+    });
   });
 
   // Responsive dropdown menu for narrow viewports (≤760px)
@@ -197,12 +209,42 @@
   let cleanedGb = 0;
   let vaulted = false;
   let scanTimer = null;
+  let displayedUsed = BASE_USED;
+  let meterRaf = 0;
   const cleanedKeys = new Set();
+
+  const renderUsedNumbers = (used) => {
+    const free = TOTAL - used;
+    const pct = (Math.round((used / TOTAL) * 1000 + 1e-6) / 10).toFixed(1);
+    if (simUsageLabel) simUsageLabel.textContent = `已用 ${used.toFixed(1)} GB / ${TOTAL.toFixed(1)} GB（${pct}%）`;
+    if (simFreeLabel) simFreeLabel.textContent = `可用 ${free.toFixed(1)} GB`;
+    if (tmFreeGb) tmFreeGb.textContent = `${free.toFixed(1)} GB`;
+  };
+
+  const tweenUsedNumbers = (targetUsed) => {
+    cancelAnimationFrame(meterRaf);
+    if (reducedMotion || Math.abs(targetUsed - displayedUsed) < 0.05) {
+      displayedUsed = targetUsed;
+      renderUsedNumbers(targetUsed);
+      return;
+    }
+    const startVal = displayedUsed;
+    const t0 = performance.now();
+    const dur = 420;
+    const step = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const eased = 1 - Math.pow(1 - p, 3);
+      displayedUsed = startVal + (targetUsed - startVal) * eased;
+      renderUsedNumbers(displayedUsed);
+      if (p < 1) meterRaf = requestAnimationFrame(step);
+      else { displayedUsed = targetUsed; renderUsedNumbers(targetUsed); }
+    };
+    meterRaf = requestAnimationFrame(step);
+  };
 
   const updateTreemap = () => {
     const used = Math.max(100, BASE_USED - cleanedGb);
     const free = TOTAL - used;
-    if (tmFreeGb) tmFreeGb.textContent = `${free.toFixed(1)} GB`;
     if (tmFree) {
       tmFree.dataset.tmGb = free.toFixed(1);
       tmFree.style.flexGrow = String(Math.max(0.72, (free / TOTAL) * 5.6));
@@ -220,10 +262,7 @@
   if (simScanBtn && simList && simActions) {
     const updateMeter = () => {
       const used = Math.max(100, BASE_USED - cleanedGb);
-      const free = TOTAL - used;
-      const pct = (Math.round((used / TOTAL) * 1000 + 1e-6) / 10).toFixed(1);
-      if (simUsageLabel) simUsageLabel.textContent = `已用 ${used.toFixed(1)} GB / ${TOTAL.toFixed(1)} GB（${pct}%）`;
-      if (simFreeLabel) simFreeLabel.textContent = `可用 ${free.toFixed(1)} GB`;
+      tweenUsedNumbers(used);
       const cacheLeft = Math.max(0, 6.2 - cleanedGb);
       if (simSegCache) simSegCache.style.width = `${(cacheLeft / TOTAL) * 100}%`;
       if (simSegVault) simSegVault.style.width = vaulted ? '0%' : '2.6%';
@@ -372,33 +411,65 @@
     });
   }
 
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-  // #1 Scroll-driven perspective un-tilt on Hero compare bezel
+  // #1 Scroll-driven damped lerp perspective un-tilt on Hero compare bezel (0% idle CPU)
   const compareBezel = document.querySelector('.compare-bezel');
   let heroDragging = false;
   if (compareBezel && !reducedMotion) {
+    let curRx = 5.2;
+    let curSc = 0.974;
+    let targetRx = 5.2;
+    let targetSc = 0.974;
     let rafId = 0;
-    const syncHeroTilt = () => {
-      rafId = 0;
-      if (heroDragging) {
-        compareBezel.style.setProperty('--tilt-rx', '0deg');
-        compareBezel.style.setProperty('--hero-scale', '1');
+    const applyBezel = () => {
+      compareBezel.style.setProperty('--tilt-rx', `${curRx.toFixed(3)}deg`);
+      compareBezel.style.setProperty('--hero-scale', curSc.toFixed(4));
+    };
+    const computeTarget = () => {
+      if (heroDragging) { targetRx = 0; targetSc = 1; return; }
+      const p = Math.max(0, Math.min(1, window.scrollY / 280));
+      targetRx = (1 - p) * 5.2;
+      targetSc = 0.974 + p * 0.026;
+    };
+    const stepLerp = () => {
+      curRx += (targetRx - curRx) * 0.16;
+      curSc += (targetSc - curSc) * 0.16;
+      if (Math.abs(targetRx - curRx) < 0.02 && Math.abs(targetSc - curSc) < 0.0004) {
+        curRx = targetRx;
+        curSc = targetSc;
+        applyBezel();
+        rafId = 0;
         return;
       }
-      const p = Math.max(0, Math.min(1, window.scrollY / 280));
-      const rx = ((1 - p) * 5.2).toFixed(2);
-      const sc = (0.974 + p * 0.026).toFixed(4);
-      compareBezel.style.setProperty('--tilt-rx', `${rx}deg`);
-      compareBezel.style.setProperty('--hero-scale', sc);
+      applyBezel();
+      rafId = requestAnimationFrame(stepLerp);
     };
     const queueHeroTilt = () => {
-      if (!rafId) rafId = requestAnimationFrame(syncHeroTilt);
+      computeTarget();
+      if (!rafId) rafId = requestAnimationFrame(stepLerp);
     };
     window.addEventListener('scroll', queueHeroTilt, { passive: true });
     compareRange?.addEventListener('pointerdown', () => { heroDragging = true; queueHeroTilt(); });
     window.addEventListener('pointerup', () => { if (heroDragging) { heroDragging = false; queueHeroTilt(); } });
-    syncHeroTilt();
+    computeTarget();
+    curRx = targetRx;
+    curSc = targetSc;
+    applyBezel();
+  }
+
+  // Subtle magnetic pull on primary Hero CTA (desktop fine pointer only)
+  const primaryCta = document.getElementById('primary-download');
+  if (primaryCta && !reducedMotion && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+    primaryCta.addEventListener('pointermove', (e) => {
+      const r = primaryCta.getBoundingClientRect();
+      const nx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
+      const ny = (e.clientY - (r.top + r.height / 2)) / (r.height / 2);
+      primaryCta.style.setProperty('--mag-x', `${(nx * 3.5).toFixed(2)}px`);
+      primaryCta.style.setProperty('--mag-y', `${(ny * 2.2).toFixed(2)}px`);
+    });
+    primaryCta.addEventListener('pointerleave', () => {
+      primaryCta.style.setProperty('--mag-x', '0px');
+      primaryCta.style.setProperty('--mag-y', '0px');
+    });
   }
 
   // #2 Subtle acrylic tilt + diagonal specular sheen (desktop fine pointer only)
@@ -438,6 +509,7 @@
       const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       const p = Math.max(0, Math.min(1, window.scrollY / max));
       headerEl.style.setProperty('--scroll-p', p.toFixed(4));
+      headerEl.classList.toggle('is-scrolled', window.scrollY > 24);
     };
     window.addEventListener('scroll', syncScroll, { passive: true });
     window.addEventListener('resize', syncScroll, { passive: true });
@@ -454,7 +526,7 @@
     const k = e.key.toLowerCase();
     if (k === 't') {
       const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-      applyTheme(next, true);
+      switchThemeSmooth(next);
       showToast(next === 'dark' ? '已切换至深色模式' : '已切换至浅色模式');
     } else if (k === 'd') {
       document.getElementById('download')?.scrollIntoView({ behavior: 'smooth' });
