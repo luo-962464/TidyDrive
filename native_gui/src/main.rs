@@ -7,6 +7,10 @@
 //! - 所有扫描任务均在后台线程执行，界面绝不卡死；删除操作始终经过不可变保护名单 + 回收站
 
 #[allow(dead_code)]
+#[path = "../../native_wgpu/src/json_min.rs"]
+mod json_min;
+
+#[allow(dead_code)]
 #[path = "../../native_shell/src/sha256.rs"]
 mod sha256;
 
