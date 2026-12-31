@@ -1,0 +1,106 @@
+name: Update Site Stats (GitHub)
+
+on:
+  schedule:
+    # Every 6 hours (UTC)
+    - cron: "17 */6 * * *"
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-stats:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Fetch GitHub stars and release downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, urllib.request
+
+          repo = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "User-Agent": "tidydrive-stats-updater",
+          }
+
+          def get_json(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          repo_info = get_json(f"https://api.github.com/repos/{repo}")
+          stars = int(repo_info.get("stargazers_count", 0))
+
+          total_dl = 0
+          page = 1
+          while page <= 5:
+              rels = get_json(f"https://api.github.com/repos/{repo}/releases?per_page=30&page={page}")
+              if not rels:
+                  break
+              for rel in rels:
+                  for asset in rel.get("assets") or []:
+                      name = asset.get("name") or ""
+                      if name.lower().endswith((".exe", ".zip")):
+                          total_dl += int(asset.get("download_count", 0))
+              if len(rels) < 30:
+                  break
+              page += 1
+
+          path = "site/stats.json"
+          prev = {}
+          if os.path.exists(path):
+              with open(path, encoding="utf-8") as f:
+                  prev = json.load(f)
+
+          today = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d")
+          data = {
+              "stars": stars,
+              "githubDownloads": total_dl,
+              # CNB Release API (api.ReleaseAsset) does not expose download_count yet; keep null honestly.
+              "cnbDownloads": prev.get("cnbDownloads", None),
+              "minStarDisplay": int(prev.get("minStarDisplay", 10)),
+              "minDownloadDisplay": int(prev.get("minDownloadDisplay", 50)),
+              "sourceNote": prev.get(
+                  "sourceNote",
+                  "GitHub 数据由定时工作流自动更新；暂不含 CNB 镜像下载（CNB Release API 未提供 download_count）",
+              ),
+              "updatedAt": today if (stars != prev.get("stars") or total_dl != prev.get("githubDownloads")) else prev.get("updatedAt", today),
+          }
+
+          changed = (
+              data["stars"] != prev.get("stars")
+              or data["githubDownloads"] != prev.get("githubDownloads")
+          )
+          if changed or not os.path.exists(path):
+              with open(path, "w", encoding="utf-8") as f:
+                  json.dump(data, f, ensure_ascii=False, indent=2)
+                  f.write("\n")
+              print(f"Updated stats.json: stars={stars}, githubDownloads={total_dl}")
+          else:
+              print(f"No stat changes (stars={stars}, githubDownloads={total_dl}); skipping write.")
+          PY
+
+      - name: Commit and push if changed
+        run: |
+          if git diff --quiet site/stats.json; then
+            echo "Nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add site/stats.json
+          git commit -m "chore(site): update GitHub stats"
+          git push origin main

@@ -627,50 +627,24 @@
     });
   });
 
-  // Optional live GitHub star count (30-min localStorage cache)
-  const renderStarCount = (count) => {
-    if (typeof count === 'number' && count > 0) {
+  // Load GitHub stats from static ./stats.json (fast in Mainland China, no browser API timeout)
+  // Only show Star count once it reaches minStarDisplay (default 10) so early self-star stays clean.
+  const applyStats = (stats) => {
+    if (!stats || typeof stats !== 'object') return;
+    const minStars = Number.isFinite(stats.minStarDisplay) ? stats.minStarDisplay : 10;
+    const stars = Number(stats.stars);
+    if (Number.isFinite(stars) && stars >= minStars) {
       document.querySelectorAll('[data-star-count]').forEach((el) => {
-        el.textContent = count.toLocaleString('en-US');
+        el.textContent = stars.toLocaleString('en-US');
         el.hidden = false;
       });
     }
   };
   if (window.location.protocol !== 'file:') {
-    const CACHE_TTL = 30 * 60 * 1000;
-    const readCache = (key) => {
-      try {
-        const raw = localStorage.getItem(key);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.count === 'number' && Date.now() - parsed.ts < CACHE_TTL) return parsed.count;
-      } catch {}
-      return null;
-    };
-    const writeCache = (key, count) => {
-      try { localStorage.setItem(key, JSON.stringify({ count, ts: Date.now() })); } catch {}
-    };
-    const fetchWithTimeout = (url) => {
-      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
-      return fetch(url, ctrl ? { signal: ctrl.signal } : {})
-        .then((res) => (res.ok ? res.json() : null))
-        .finally(() => { if (timer) clearTimeout(timer); });
-    };
-
-    const cachedStar = readCache('tidydrive_star_cache');
-    if (cachedStar !== null) {
-      renderStarCount(cachedStar);
-    } else {
-      fetchWithTimeout('https://api.github.com/repos/luo-962464/TidyDrive')
-        .then((repo) => {
-          if (repo && typeof repo.stargazers_count === 'number') {
-            writeCache('tidydrive_star_cache', repo.stargazers_count);
-            renderStarCount(repo.stargazers_count);
-          }
-        })
-        .catch(() => {});
-    }
+    fetch('./stats.json', { cache: 'no-cache' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(applyStats)
+      .catch(() => {});
   }
 
   if (window.location.protocol !== 'file:') {
