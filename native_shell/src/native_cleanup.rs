@@ -746,7 +746,7 @@ fn fold_lexical_dots(s: &str) -> String {
             }
             continue;
         }
-        stack.push(seg.trim_end_matches('.'));
+        stack.push(seg.trim_end_matches(['.', ' ']));
     }
     if prefix.is_empty() {
         stack.join("\\")
@@ -794,15 +794,19 @@ pub fn has_ads_or_dos_device_name(raw: &str) -> bool {
 
 pub fn normalize_win_path_strict(path: &Path) -> String {
     let mut s = path.to_string_lossy().trim().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
-        s = format!(r"\\{rest}");
-    } else if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")) {
-        s = rest.to_string();
+    if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        s = format!(r"\\{}", &s[8..]);
+    } else if s.get(..4).is_some_and(|p| p == r"\\?\" || p == r"\\.\") {
+        let rest = &s[4..];
+        let rl = rest.to_ascii_lowercase();
+        if !rl.starts_with("volume{") && !rl.starts_with("globalroot\\") {
+            s = rest.to_string();
+        }
     }
     if let Some(mapped) = map_local_admin_share(&s) {
         s = mapped;
     }
-    // Fold `.`/`..` and strip trailing dots on segments (e.g. `C:\Windows.` or `C:\x\..\Windows`)
+    // Fold `.`/`..` and strip trailing dots/spaces on segments
     s = fold_lexical_dots(&s);
     if s.contains('~') {
         s = resolve_long_win_path(&s);
@@ -812,15 +816,20 @@ pub fn normalize_win_path_strict(path: &Path) -> String {
 
 pub fn prepare_recycle_path(raw: &str) -> String {
     let mut s = raw.trim().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
-        s = format!(r"\\{rest}");
-    } else if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")) {
-        s = rest.to_string();
+    if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        s = format!(r"\\{}", &s[8..]);
+    } else if s.get(..4).is_some_and(|p| p == r"\\?\" || p == r"\\.\") {
+        let rest = &s[4..];
+        let rl = rest.to_ascii_lowercase();
+        if !rl.starts_with("volume{") && !rl.starts_with("globalroot\\") {
+            s = rest.to_string();
+        }
     }
     if let Some(mapped) = map_local_admin_share(&s) {
         s = mapped;
     }
-    if s.len() >= 248 {
+    let utf16_len = s.encode_utf16().count();
+    if utf16_len >= 248 {
         let w: Vec<u16> = OsStr::new(&s).encode_wide().chain(std::iter::once(0)).collect();
         let mut buf = vec![0u16; 512];
         let mut n = unsafe { GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
@@ -860,22 +869,34 @@ pub fn contains_nested_reparse_point(root: &Path) -> bool {
     if is_reparse_point_attr(root) {
         return true;
     }
-    if !root.is_dir() {
+    let Ok(rm) = std::fs::symlink_metadata(root) else {
+        return true; // Fail-closed on unreadable root
+    };
+    if !rm.is_dir() {
         return false;
     }
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     while let Some(cur) = stack.pop() {
-        if visited >= 10_000 { break; }
-        let Ok(rd) = std::fs::read_dir(&cur) else { continue; };
-        for ent in rd.flatten() {
+        if visited >= 25_000 {
+            return true; // Fail-closed when too deep/large to verify safely
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            return true; // Fail-closed on unreadable subdirectory
+        };
+        for ent in rd {
+            let Ok(ent) = ent else {
+                return true;
+            };
             visited += 1;
-            if visited >= 10_000 { break; }
+            if visited >= 25_000 {
+                return true;
+            }
             let cp = ent.path();
             if is_reparse_point_attr(&cp) {
                 return true;
             }
-            if cp.is_dir() {
+            if ent.file_type().is_ok_and(|ft| ft.is_dir()) {
                 stack.push(cp);
             }
         }
@@ -892,7 +913,13 @@ fn is_under_drive_prefix(trimmed: &str, suffix: &str) -> bool {
 }
 
 fn is_core_system_blocked(trimmed: &str) -> bool {
-    if trimmed.len() <= 3 || trimmed.starts_with(r"\\") {
+    // Reject non-canonical, relative, drive-relative, UNC, Volume{guid}, or GLOBALROOT paths.
+    if trimmed.len() <= 3
+        || trimmed.starts_with(r"\\")
+        || !trimmed.as_bytes()[0].is_ascii_alphabetic()
+        || trimmed.as_bytes()[1] != b':'
+        || trimmed.as_bytes()[2] != b'\\'
+    {
         return true;
     }
     if trimmed.contains(r"\..\") || trimmed.ends_with(r"\..") {
@@ -1220,8 +1247,11 @@ fn measure_target_bytes(path: &Path) -> u64 {
 
 fn check_recycle_policy_capacity(raw: &str, est_bytes: u64) -> Result<(), String> {
     let norm = normalize_win_path_strict(Path::new(raw));
-    if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
+    if norm.len() >= 3 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':' {
         let drv = norm[..2].to_uppercase();
+        if !win_native::list_fixed_drives().iter().any(|d| d.eq_ignore_ascii_case(&drv)) {
+            return Err(format!("{drv} 不是本机固定硬盘（U 盘/网络盘可能无回收站，为防永久抹除已拦截）"));
+        }
         if let Some(pol) = inspect_recycle_bin_policy(&[drv.clone()]).into_iter().next() {
             if pol.nuke_on_delete {
                 return Err(format!("{drv} 盘回收站已设为「直接删除不经回收站」，为防永久抹除已拦截"));
@@ -1246,6 +1276,8 @@ fn check_recycle_policy_capacity(raw: &str, est_bytes: u64) -> Result<(), String
                 }
             }
         }
+    } else {
+        return Err("仅允许回收本机固定盘符路径".into());
     }
     Ok(())
 }
@@ -1394,26 +1426,8 @@ fn recycle_one_path(raw: &str) -> Result<u64, String> {
     if let Some(res) = try_recycle_via_ifileoperation(&clean_raw) {
         return res.map(|()| est_bytes);
     }
-    // Legacy fallback only when COM IFileOperation cannot be instantiated.
-    let mut wide: Vec<u16> = OsStr::new(&clean_raw).encode_wide().collect();
-    wide.push(0);
-    wide.push(0); // double-null terminated
-    let mut op = ShFileOpStructW {
-        hwnd: std::ptr::null_mut(),
-        w_func: FO_DELETE,
-        p_from: wide.as_ptr(),
-        p_to: std::ptr::null(),
-        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
-        f_any_operations_aborted: 0,
-        h_name_mappings: std::ptr::null_mut(),
-        lpsz_progress_title: std::ptr::null(),
-    };
-    let ret = unsafe { SHFileOperationW(&mut op) };
-    if ret == 0 && op.f_any_operations_aborted == 0 {
-        Ok(est_bytes)
-    } else {
-        Err(format!("文件被占用或无权限 (code={ret})"))
-    }
+    // Fail-closed: never fall back to legacy SHFileOperationW (lacks strict FOFX_RECYCLEONDELETE guarantee).
+    Err("系统回收站 COM 接口不可用，已安全中止（防止误走永久删除）".to_string())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1702,7 +1716,12 @@ pub fn execute_cleanup_items_with_exclusions(items: &[CleanupItem], exclusions: 
                     continue;
                 }
                 let child_str = child.to_string_lossy().into_owned();
-                if hits_user_exclusions(&child, exclusions) || !is_safe_to_recycle(&child) || is_cloud_placeholder(&child) || contains_nested_reparse_point(&child) {
+                if hits_user_exclusions(&child, exclusions)
+                    || !is_safe_to_recycle(&child)
+                    || is_game_or_program_asset_blocked(&child)
+                    || is_cloud_placeholder(&child)
+                    || contains_nested_reparse_point(&child)
+                {
                     skipped.push((child_str, "命中保护名单/白名单/云占位符或嵌套联接".to_string()));
                     continue;
                 }
@@ -1741,29 +1760,25 @@ pub fn execute_cleanup_items_with_exclusions(items: &[CleanupItem], exclusions: 
                 &mut recycled_bytes,
                 &mut skipped,
             );
-        } else if p.is_dir() && contains_excluded_descendant(&p, exclusions) {
-            recycle_dir_children_safe(
-                &p,
-                exclusions,
-                u64::MAX,
-                dry_run,
-                &mut moved_count,
-                &mut recycled_bytes,
-                &mut skipped,
-            );
-        } else if contains_nested_reparse_point(&p) {
-            skipped.push((item.path.clone(), "包含嵌套软连接/联接点，已安全阻断".to_string()));
-        } else if dry_run {
-            moved_count += 1;
-            recycled_bytes = recycled_bytes.saturating_add(measure_target_bytes(&p));
-        } else {
-            match recycle_one_path(&item.path) {
-                Ok(b) => {
-                    moved_count += 1;
-                    recycled_bytes = recycled_bytes.saturating_add(b);
+        } else if item.action == "clean_file" {
+            if p.is_dir() && contains_excluded_descendant(&p, exclusions) {
+                recycle_dir_children_safe(&p, exclusions, u64::MAX, dry_run, &mut moved_count, &mut recycled_bytes, &mut skipped);
+            } else if contains_nested_reparse_point(&p) {
+                skipped.push((item.path.clone(), "包含嵌套软连接/联接点，已安全阻断".to_string()));
+            } else if dry_run {
+                moved_count += 1;
+                recycled_bytes = recycled_bytes.saturating_add(measure_target_bytes(&p));
+            } else {
+                match recycle_one_path(&item.path) {
+                    Ok(b) => {
+                        moved_count += 1;
+                        recycled_bytes = recycled_bytes.saturating_add(b);
+                    }
+                    Err(reason) => skipped.push((item.path.clone(), reason)),
                 }
-                Err(reason) => skipped.push((item.path.clone(), reason)),
             }
+        } else {
+            skipped.push((item.path.clone(), format!("未知清理动作 {}，已安全跳过", item.action)));
         }
     }
 
@@ -2021,23 +2036,30 @@ fn mini_json_str(obj: &str, key: &str) -> Option<String> {
     i += 1;
     let mut out = String::new();
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            let nxt = bytes[i + 1];
-            match nxt {
-                b'\\' => out.push('\\'),
-                b'"' => out.push('"'),
-                b'n' => out.push('\n'),
-                b't' => out.push('\t'),
-                _ => out.push(nxt as char),
+        let ch = obj[i..].chars().next()?;
+        i += ch.len_utf8();
+        if ch == '\\' {
+            let esc = obj[i..].chars().next()?;
+            i += esc.len_utf8();
+            match esc {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex = obj.get(i..i + 4)?;
+                    let cp = u32::from_str_radix(hex, 16).ok()?;
+                    if let Some(c) = char::from_u32(cp) { out.push(c); }
+                    i += 4;
+                }
+                other => out.push(other),
             }
-            i += 2;
             continue;
         }
-        if b == b'"' { break; }
-        let ch = obj[i..].chars().next()?;
+        if ch == '"' { break; }
         out.push(ch);
-        i += ch.len_utf8();
     }
     Some(out)
 }

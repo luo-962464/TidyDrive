@@ -578,6 +578,8 @@ struct App {
     drill_cache: HashMap<String, (Instant, Vec<BreakdownItem>, f64)>,
     drill_epoch: u64,
     drill_cancel: Arc<AtomicBool>,
+    exp_tree_epoch: u64,
+    exp_tree_cancel: Arc<AtomicBool>,
     bd_used_mft: bool,
     bd_mft_recs: u64,
     bd_busy: bool,
@@ -909,6 +911,8 @@ impl App {
             drill_cache: HashMap::new(),
             drill_epoch: 0,
             drill_cancel: Arc::new(AtomicBool::new(false)),
+            exp_tree_epoch: 0,
+            exp_tree_cancel: Arc::new(AtomicBool::new(false)),
             bd_used_mft: false,
             bd_mft_recs: 0,
             bd_busy: false,
@@ -1246,6 +1250,22 @@ impl App {
         self.toast = Some((translated, err, Instant::now()));
     }
 
+    pub(crate) fn indexed_count(&self) -> usize {
+        self.arena
+            .as_ref()
+            .map(|a| a.len())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| self.file_index.len())
+    }
+
+    pub(crate) fn has_active_mutation(&self) -> bool {
+        self.cleanup_busy || self.empty_rb_busy || self.mig_busy || self.junctions_busy
+    }
+
+    pub(crate) fn require_writable_live(&mut self) -> bool {
+        !(self.block_if_readonly() || self.block_if_dry_run())
+    }
+
     fn block_if_readonly(&mut self) -> bool {
         if self.readonly_mode {
             self.toast(i18n::tr(&self.lang, "只读急救模式：已拦截写入操作", "Read-only rescue mode: write blocked"), true);
@@ -1409,10 +1429,17 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                if self.is_user_task_busy() && self.smoke_shot.is_none() {
+                if self.is_busy() && self.smoke_shot.is_none() {
+                    let line1 = if self.has_active_mutation() {
+                        i18n::tr(&self.lang, "正在执行清理/搬家写入任务！此时退出可能导致操作中断，确定强行退出吗？", "A file cleanup or migration write is active! Closing now may leave it interrupted. Quit anyway?")
+                    } else if self.hydrate_busy && !self.is_user_task_busy() {
+                        i18n::tr(&self.lang, "正在后台加载索引与安全状态，确定立即退出吗？", "Still loading startup index and safety state. Quit now?")
+                    } else {
+                        i18n::tr(&self.lang, "此时关闭窗口将中断当前扫描任务，确定退出吗？", "Closing now interrupts active scan tasks. Exit anyway?")
+                    };
                     self.modal = Some(PendingModal {
                         title: i18n::tr(&self.lang, "后台任务仍在运行中", "Background Task Running").into(),
-                        line1: i18n::tr(&self.lang, "此时关闭窗口将中断当前扫描/搬家任务，确定退出吗？", "Closing now interrupts active tasks. Exit anyway?").into(),
+                        line1: line1.into(),
                         line2: String::new(),
                         confirm_label: i18n::tr(&self.lang, "确认退出", "Quit Now").into(),
                         is_danger: true,
@@ -1862,9 +1889,12 @@ fn main() {
     let is_smoke = args.iter().any(|a| a == "--smoke-shot");
     std::panic::set_hook(Box::new(move |info| {
         let log_path = std::env::temp_dir().join("tidydrive_glass_panic.log");
-        let msg = format!("PANIC: {info}\n");
-        let _ = std::fs::write(&log_path, &msg);
-        if !is_smoke {
+        let cur = std::thread::current();
+        let tname = cur.name().unwrap_or("worker");
+        let msg = format!("PANIC[{tname}]: {info}");
+        let _ = atomic_io::append_line_locked(&log_path, &msg);
+        // Never invoke MessageBoxW from a background thread (deadlocks / corrupts UI pump).
+        if tname == "main" && !is_smoke {
             data::show_message_box(
                 "TidyDrive 发生意外错误",
                 &format!("已写入日志：{}\n\n{info}", log_path.display()),

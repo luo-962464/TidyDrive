@@ -107,13 +107,38 @@ extern "system" {
         lpdw_number_of_bytes_read: *mut u32,
     ) -> i32;
     fn WinHttpCloseHandle(h_internet: *mut core::ffi::c_void) -> i32;
+    fn WinHttpSetOption(
+        h_internet: *mut core::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *const core::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
 }
 
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
+
+struct WinHttpHandle(*mut core::ffi::c_void);
+impl WinHttpHandle {
+    fn new(ptr: *mut core::ffi::c_void) -> Option<Self> {
+        if ptr.is_null() { None } else { Some(Self(ptr)) }
+    }
+    fn as_ptr(&self) -> *mut core::ffi::c_void { self.0 }
+}
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -349,8 +374,8 @@ pub fn ai_provider_note(pid: &str) -> &'static str {
     }
 }
 
-/// P1-6: Redacts ALL occurrences of `X:\Users\<name>` / `X:/Users/<name>` across ANY drive letter.
-/// When `send_filenames` is false, masks only path/filename spans so volume & extension stats survive!
+/// Redacts ALL occurrences of `X:\Users\<name>` / `X:/Users/<name>` (including multi-word names)
+/// and UNC `\\host\share\` roots. When `send_filenames` is false, masks path/filename spans too.
 pub fn redact_prompt_for_ai(raw: &str, send_filenames: bool) -> String {
     let bytes = raw.as_bytes();
     let mut user_redacted = String::with_capacity(raw.len());
@@ -365,11 +390,56 @@ pub fn redact_prompt_for_ai(raw: &str, send_filenames: bool) -> String {
             user_redacted.push_str(&raw[i..i + 9]);
             user_redacted.push_str("<USER>");
             i += 9;
-            while i < bytes.len()
-                && !matches!(bytes[i], b'\\' | b'/' | b'\r' | b'\n' | b' ' | b'\t' | b',' | b';' | b'"' | b'\'')
-            {
-                i += 1;
+            // Look ahead for a path separator to safely capture multi-word usernames (e.g. `John Doe\Desktop`).
+            let mut sep_pos = None;
+            let mut k = i;
+            while k < bytes.len() && k - i <= 64 {
+                let b = bytes[k];
+                if b == b'\\' || b == b'/' {
+                    sep_pos = Some(k);
+                    break;
+                }
+                if matches!(b, b'\r' | b'\n' | b'\t' | b',' | b';' | b'"' | b'\'' | b'|' | b')' | b']' | b':') {
+                    break;
+                }
+                k += 1;
             }
+            if let Some(sp) = sep_pos {
+                i = sp;
+            } else {
+                while i < bytes.len()
+                    && !matches!(bytes[i], b'\\' | b'/' | b'\r' | b'\n' | b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b'|' | b')' | b']')
+                {
+                    i += 1;
+                }
+            }
+        } else if raw.is_char_boundary(i)
+            && i + 3 < bytes.len()
+            && ((bytes[i] == b'\\' && bytes[i + 1] == b'\\') || (bytes[i] == b'/' && bytes[i + 1] == b'/'))
+            && bytes[i + 2].is_ascii_alphanumeric()
+            && !(i >= 5 && bytes[i - 1] == b':')
+        {
+            let sep = if bytes[i] == b'\\' { '\\' } else { '/' };
+            user_redacted.push(sep);
+            user_redacted.push(sep);
+            user_redacted.push_str("<HOST>");
+            let mut k = i + 2;
+            while k < bytes.len()
+                && !matches!(bytes[k], b'\\' | b'/' | b'\r' | b'\n' | b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b'|' | b')' | b']')
+            {
+                k += 1;
+            }
+            if k < bytes.len() && (bytes[k] == b'\\' || bytes[k] == b'/') {
+                user_redacted.push(bytes[k] as char);
+                user_redacted.push_str("<SHARE>");
+                k += 1;
+                while k < bytes.len()
+                    && !matches!(bytes[k], b'\\' | b'/' | b'\r' | b'\n' | b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b'|' | b')' | b']')
+                {
+                    k += 1;
+                }
+            }
+            i = k;
         } else {
             let Some(ch) = raw[i..].chars().next() else { break; };
             user_redacted.push(ch);
@@ -380,22 +450,25 @@ pub fn redact_prompt_for_ai(raw: &str, send_filenames: bool) -> String {
         return user_redacted;
     }
 
-    // Strict mode: mask only each Windows path token, preserving stats/labels/extension info on the same line
+    // Strict mode: mask each Windows drive or UNC path token while preserving stats/labels/extension info.
     let ubytes = user_redacted.as_bytes();
     let mut out = String::with_capacity(user_redacted.len());
     let mut j = 0usize;
     while j < ubytes.len() {
-        if user_redacted.is_char_boundary(j)
+        let is_drv = user_redacted.is_char_boundary(j)
             && j + 2 < ubytes.len()
             && ubytes[j].is_ascii_alphabetic()
             && ubytes[j + 1] == b':'
-            && (ubytes[j + 2] == b'\\' || ubytes[j + 2] == b'/')
-        {
-            let drv = ubytes[j] as char;
+            && (ubytes[j + 2] == b'\\' || ubytes[j + 2] == b'/');
+        let is_unc = user_redacted.is_char_boundary(j)
+            && user_redacted[j..].starts_with(r"\\<HOST>")
+            || user_redacted[j..].starts_with("//<HOST>");
+        if is_drv || is_unc {
+            let prefix = if is_drv { format!("{}:\\", ubytes[j] as char) } else { r"\\<HOST>\".into() };
             let start = j;
-            j += 3;
+            j += if is_drv { 3 } else { 8 };
             while j < ubytes.len()
-                && !matches!(ubytes[j], b'\r' | b'\n' | b'\t' | b',' | b';' | b'"' | b'\'' | b'|')
+                && !matches!(ubytes[j], b'\r' | b'\n' | b'\t' | b',' | b';' | b'"' | b'\'' | b'|' | b')' | b']')
             {
                 j += 1;
             }
@@ -406,7 +479,7 @@ pub fn redact_prompt_for_ai(raw: &str, send_filenames: bool) -> String {
                 .filter(|e| e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
                 .map(|e| format!(" (.{e})"))
                 .unwrap_or_default();
-            out.push_str(&format!("{drv}:\\<已隐私脱敏路径与文件名>{ext_hint}"));
+            out.push_str(&format!("{prefix}<已隐私脱敏路径与文件名>{ext_hint}"));
         } else {
             let Some(ch) = user_redacted[j..].chars().next() else { break; };
             out.push(ch);
@@ -878,52 +951,77 @@ pub fn parse_structured_ai_verdict(raw: &str, target_path: &Path) -> Option<AiSt
     Some(AiStructuredVerdict { risk, summary, advice, guardrail_overridden: overridden })
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+fn validate_ai_request_policy(is_https: bool, host: &str, api_key: &str) -> Result<bool, String> {
+    if host.contains(['\r', '\n', '\0']) {
+        return Err("API URL 主机名包含非法控制字符".into());
+    }
+    let key = api_key.trim();
+    if key.contains(['\r', '\n', '\0']) {
+        return Err("API Key 包含非法换行或控制字符，已拒绝发送".into());
+    }
+    let is_local = is_loopback_host(host);
+    if !is_https && !is_local {
+        return Err("安全限制：非本地接口仅允许 https:// 加密连接（防止密钥明文传输）".into());
+    }
+    if key.is_empty() && !is_local {
+        return Err("非本地模型必须填写 API Key".into());
+    }
+    Ok(is_local)
+}
+
 pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &str) -> Result<String, String> {
     if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
         return Err("请先配置 API Base URL 与模型名称".into());
     }
     let proto = detect_protocol(cfg);
     let (is_https, host, port, path) = parse_url_parts_for(&cfg.base_url, proto, cfg.model.trim())?;
-    let is_local = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
-    if cfg.api_key.trim().is_empty() && !is_local {
-        return Err("非本地模型必须填写 API Key".into());
+    let is_local = validate_ai_request_policy(is_https, &host, &cfg.api_key)?;
+    if path.contains(['\r', '\n', '\0']) {
+        return Err("API URL 路径包含非法控制字符".into());
     }
 
     let safe_user = redact_prompt_for_ai(user_prompt, cfg.send_filenames);
     let body = build_payload_for(proto, cfg.model.trim(), system_prompt, &safe_user);
     let agent_w = to_wide("TidyDrive/2.5");
-    let mut h_sess = unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0) };
-    if h_sess.is_null() {
-        h_sess = unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, std::ptr::null(), std::ptr::null(), 0) };
-    }
-    if h_sess.is_null() {
-        return Err("WinHttpOpen 初始化失败".into());
-    }
+    let h_sess = if is_local {
+        WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0) })
+    } else {
+        WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0) })
+            .or_else(|| WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, std::ptr::null(), std::ptr::null(), 0) }))
+    }.ok_or("WinHttpOpen 初始化失败")?;
     let rcv_ms = (cfg.timeout_sec.clamp(5, 120) * 1000) as i32;
-    unsafe { WinHttpSetTimeouts(h_sess, 5000, 8000, 15000, rcv_ms) };
+    unsafe { WinHttpSetTimeouts(h_sess.as_ptr(), 5000, 8000, 15000, rcv_ms) };
 
     let host_w = to_wide(&host);
-    let h_conn = unsafe { WinHttpConnect(h_sess, host_w.as_ptr(), port, 0) };
-    if h_conn.is_null() {
-        unsafe { WinHttpCloseHandle(h_sess) };
-        return Err(format!("无法连接到 {host}:{port}"));
-    }
+    let h_conn = WinHttpHandle::new(unsafe { WinHttpConnect(h_sess.as_ptr(), host_w.as_ptr(), port, 0) })
+        .ok_or_else(|| format!("无法连接到 {host}:{port}"))?;
 
     let verb_w = to_wide("POST");
     let path_w = to_wide(&path);
     let flags = if is_https { WINHTTP_FLAG_SECURE } else { 0 };
-    let h_req = unsafe { WinHttpOpenRequest(h_conn, verb_w.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), flags) };
-    if h_req.is_null() {
-        unsafe {
-            WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_sess);
-        }
-        return Err("创建 HTTP 请求失败".into());
+    let h_req = WinHttpHandle::new(unsafe {
+        WinHttpOpenRequest(h_conn.as_ptr(), verb_w.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), flags)
+    }).ok_or("创建 HTTP 请求失败")?;
+
+    // Never follow HTTP redirects on authenticated POST calls (prevents leaking API keys).
+    let no_redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    unsafe {
+        WinHttpSetOption(
+            h_req.as_ptr(),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            &no_redirect as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 
     let mut hdrs = String::from("Content-Type: application/json\r\n");
-    if !cfg.api_key.trim().is_empty() {
-        let key = cfg.api_key.trim();
+    let key = cfg.api_key.trim();
+    if !key.is_empty() {
         match proto {
             ApiProtocol::Gemini => hdrs.push_str(&format!("x-goog-api-key: {key}\r\n")),
             ApiProtocol::Anthropic => {
@@ -937,7 +1035,7 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
     let body_bytes = body.as_bytes();
     let ok_send = unsafe {
         WinHttpSendRequest(
-            h_req,
+            h_req.as_ptr(),
             hdrs_w.as_ptr(),
             (hdrs_w.len() - 1) as u32,
             body_bytes.as_ptr() as *const core::ffi::c_void,
@@ -946,37 +1044,35 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
             0,
         )
     };
-    if ok_send == 0 || unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } == 0 {
-        unsafe {
-            WinHttpCloseHandle(h_req);
-            WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_sess);
-        }
+    if ok_send == 0 || unsafe { WinHttpReceiveResponse(h_req.as_ptr(), std::ptr::null_mut()) } == 0 {
         return Err("网络请求超时或被拒绝，请检查 URL 与网络连通性".into());
     }
 
     let mut status_code: u32 = 0;
     let mut sc_len: u32 = 4;
-    unsafe {
+    let q_ok = unsafe {
         WinHttpQueryHeaders(
-            h_req,
+            h_req.as_ptr(),
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             std::ptr::null(),
             &mut status_code as *mut u32 as *mut core::ffi::c_void,
             &mut sc_len,
             std::ptr::null_mut(),
-        );
+        )
+    };
+    if q_ok == 0 || status_code == 0 {
+        return Err("未能读取服务端 HTTP 状态码".into());
     }
 
     let mut resp_bytes = Vec::new();
     loop {
         let mut avail: u32 = 0;
-        if unsafe { WinHttpQueryDataAvailable(h_req, &mut avail) } == 0 || avail == 0 {
+        if unsafe { WinHttpQueryDataAvailable(h_req.as_ptr(), &mut avail) } == 0 || avail == 0 {
             break;
         }
         let mut chunk = vec![0u8; avail.min(65536) as usize];
         let mut read: u32 = 0;
-        if unsafe { WinHttpReadData(h_req, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read) } == 0 || read == 0 {
+        if unsafe { WinHttpReadData(h_req.as_ptr(), chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read) } == 0 || read == 0 {
             break;
         }
         resp_bytes.extend_from_slice(&chunk[..read as usize]);
@@ -985,13 +1081,10 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
         }
     }
 
-    unsafe {
-        WinHttpCloseHandle(h_req);
-        WinHttpCloseHandle(h_conn);
-        WinHttpCloseHandle(h_sess);
-    }
-
     let txt = String::from_utf8_lossy(&resp_bytes).into_owned();
+    if status_code >= 300 && status_code < 400 {
+        return Err(format!("安全限制：已阻止接口重定向 (HTTP {status_code})，请直接填写最终 HTTPS 地址"));
+    }
     if status_code >= 400 {
         return Err(extract_chat_content(&txt).unwrap_or_else(|_| format!("HTTP {status_code}: {}", &txt.chars().take(160).collect::<String>())));
     }
@@ -1000,6 +1093,9 @@ pub fn call_chat_completion(cfg: &AiConfig, system_prompt: &str, user_prompt: &s
 
 pub fn http_get_https(url: &str, timeout_sec: u32, max_bytes: usize) -> Result<String, String> {
     let trimmed = url.trim();
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return Err("URL 包含非法控制字符".into());
+    }
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return Err("仅允许 https:// 安全链接".into());
     };
@@ -1015,59 +1111,59 @@ pub fn http_get_https(url: &str, timeout_sec: u32, max_bytes: usize) -> Result<S
         return Err("URL 主机名无效".into());
     }
     let agent_w = to_wide("TidyDrive/2.6");
-    let mut h_sess = unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0) };
-    if h_sess.is_null() {
-        h_sess = unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, std::ptr::null(), std::ptr::null(), 0) };
-    }
-    if h_sess.is_null() {
-        return Err("WinHttpOpen 初始化失败".into());
-    }
+    let h_sess = WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0) })
+        .or_else(|| WinHttpHandle::new(unsafe { WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, std::ptr::null(), std::ptr::null(), 0) }))
+        .ok_or("WinHttpOpen 初始化失败")?;
     let rcv_ms = (timeout_sec.clamp(3, 60) * 1000) as i32;
-    unsafe { WinHttpSetTimeouts(h_sess, 5000, 8000, 10000, rcv_ms) };
+    unsafe { WinHttpSetTimeouts(h_sess.as_ptr(), 5000, 8000, 10000, rcv_ms) };
     let host_w = to_wide(&host);
-    let h_conn = unsafe { WinHttpConnect(h_sess, host_w.as_ptr(), port, 0) };
-    if h_conn.is_null() {
-        unsafe { WinHttpCloseHandle(h_sess) };
-        return Err(format!("无法连接到 {host}:{port}"));
-    }
+    let h_conn = WinHttpHandle::new(unsafe { WinHttpConnect(h_sess.as_ptr(), host_w.as_ptr(), port, 0) })
+        .ok_or_else(|| format!("无法连接到 {host}:{port}"))?;
     let verb_w = to_wide("GET");
     let path_w = to_wide(path);
-    let h_req = unsafe { WinHttpOpenRequest(h_conn, verb_w.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) };
-    if h_req.is_null() {
-        unsafe { WinHttpCloseHandle(h_conn); WinHttpCloseHandle(h_sess); }
-        return Err("创建 HTTPS GET 请求失败".into());
+    let h_req = WinHttpHandle::new(unsafe {
+        WinHttpOpenRequest(h_conn.as_ptr(), verb_w.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE)
+    }).ok_or("创建 HTTPS GET 请求失败")?;
+    let redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    unsafe {
+        WinHttpSetOption(
+            h_req.as_ptr(),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            &redir as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
     }
-    let ok = unsafe { WinHttpSendRequest(h_req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) };
-    if ok == 0 || unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } == 0 {
-        unsafe { WinHttpCloseHandle(h_req); WinHttpCloseHandle(h_conn); WinHttpCloseHandle(h_sess); }
+    let ok = unsafe { WinHttpSendRequest(h_req.as_ptr(), std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) };
+    if ok == 0 || unsafe { WinHttpReceiveResponse(h_req.as_ptr(), std::ptr::null_mut()) } == 0 {
         return Err("拉取超时或网络不可达".into());
     }
     let mut status_code: u32 = 0;
     let mut sc_len: u32 = 4;
-    unsafe {
+    let q_ok = unsafe {
         WinHttpQueryHeaders(
-            h_req,
+            h_req.as_ptr(),
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             std::ptr::null(),
             &mut status_code as *mut u32 as *mut core::ffi::c_void,
             &mut sc_len,
             std::ptr::null_mut(),
-        );
+        )
+    };
+    if q_ok == 0 || status_code == 0 {
+        return Err("未能读取订阅 HTTP 状态码".into());
     }
     let mut resp_bytes = Vec::new();
     loop {
         let mut avail: u32 = 0;
-        if unsafe { WinHttpQueryDataAvailable(h_req, &mut avail) } == 0 || avail == 0 { break; }
+        if unsafe { WinHttpQueryDataAvailable(h_req.as_ptr(), &mut avail) } == 0 || avail == 0 { break; }
         let mut chunk = vec![0u8; avail.min(65536) as usize];
         let mut read: u32 = 0;
-        if unsafe { WinHttpReadData(h_req, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read) } == 0 || read == 0 { break; }
+        if unsafe { WinHttpReadData(h_req.as_ptr(), chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read) } == 0 || read == 0 { break; }
         resp_bytes.extend_from_slice(&chunk[..read as usize]);
         if resp_bytes.len() > max_bytes {
-            unsafe { WinHttpCloseHandle(h_req); WinHttpCloseHandle(h_conn); WinHttpCloseHandle(h_sess); }
-            return Err("规则包超过大小上限 (512 KB)".into());
+            return Err(format!("规则包超过大小上限 ({} KB)", max_bytes / 1024));
         }
     }
-    unsafe { WinHttpCloseHandle(h_req); WinHttpCloseHandle(h_conn); WinHttpCloseHandle(h_sess); }
     if status_code >= 400 {
         return Err(format!("订阅返回 HTTP {status_code}"));
     }
@@ -1231,5 +1327,17 @@ mod tests {
         assert!(v.guardrail_overridden);
         let tags = parse_ollama_tags_json(r#"{"models":[{"name":"qwen2.5:7b"},{"name":"deepseek-r1:8b"}]}"#);
         assert_eq!(tags, vec!["qwen2.5:7b".to_string(), "deepseek-r1:8b".to_string()]);
+
+        // Security policy: block cleartext remote HTTP and CRLF header injection in API key
+        assert!(validate_ai_request_policy(false, "api.example.com", "sk-123").is_err());
+        assert!(validate_ai_request_policy(true, "api.example.com", "sk-123\r\nX-Evil: 1").is_err());
+        assert_eq!(validate_ai_request_policy(false, "127.0.0.1", "").unwrap(), true);
+        assert_eq!(validate_ai_request_policy(true, "api.deepseek.com", "sk-123").unwrap(), false);
+
+        // Multi-word username & UNC path redaction
+        let mw = r"Paths: C:\Users\John Doe\Desktop\tax.xlsx and \\nas-box\secret\file.pdf";
+        let mw_red = redact_prompt_for_ai(mw, true);
+        assert!(!mw_red.contains("John Doe") && !mw_red.contains("nas-box") && !mw_red.contains("secret"));
+        assert!(mw_red.contains("<USER>") && mw_red.contains(r"\\<HOST>\<SHARE>"));
     }
 }

@@ -194,6 +194,7 @@ pub struct StartupEntry {
 }
 
 /// Pure parser for `reg.exe query ...\Run` output (read-only).
+#[allow(dead_code)]
 pub fn parse_reg_run_output(raw: &str, scope: &'static str) -> Vec<StartupEntry> {
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -223,33 +224,109 @@ pub fn parse_reg_run_output(raw: &str, scope: &'static str) -> Vec<StartupEntry>
     out
 }
 
-/// Read-only inspection of `HKCU` / `HKLM` Run keys. Never modifies the registry.
+/// Read-only inspection of `HKCU` / `HKLM` Run keys via direct Win32 `advapi32` (UTF-16, zero subprocess).
 pub fn query_startup_apps() -> Vec<StartupEntry> {
-    let keys = [
-        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "当前用户"),
-        (r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", "系统全局"),
-        (r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "系统全局"),
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegEnumValueW(
+            h_key: isize,
+            dw_index: u32,
+            lp_value_name: *mut u16,
+            lpcch_value_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_NO_MORE_ITEMS: i32 = 259;
+
+    let keys: &[(isize, &str, &'static str)] = &[
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "当前用户"),
+        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "系统全局"),
+        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "系统全局"),
     ];
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (key, scope) in keys {
-        let Ok(res) = Command::new("reg")
-            .args(["query", key])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
-            continue;
-        };
-        if !res.status.success() {
+    for &(hive, subkey, scope) in keys {
+        let wide: Vec<u16> = OsStr::new(subkey).encode_wide().chain(std::iter::once(0)).collect();
+        let mut hkey: isize = 0;
+        if unsafe { RegOpenKeyExW(hive, wide.as_ptr(), 0, KEY_READ, &mut hkey) } != ERROR_SUCCESS || hkey == 0 {
             continue;
         }
-        let text = String::from_utf8_lossy(&res.stdout);
-        for item in parse_reg_run_output(&text, scope) {
-            let dk = format!("{}|{}", item.scope, item.name.to_lowercase());
+        let mut idx = 0u32;
+        let mut name_buf = vec![0u16; 1024];
+        let mut data_buf = vec![0u8; 4096];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_len = data_buf.len() as u32;
+            let mut val_type = 0u32;
+            let rc = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if rc == ERROR_MORE_DATA {
+                if name_len as usize >= name_buf.len() {
+                    name_buf.resize((name_len as usize + 2).min(32_768), 0);
+                }
+                if data_len as usize > data_buf.len() {
+                    data_buf.resize((data_len as usize + 4).min(65_536), 0);
+                }
+                continue;
+            }
+            if rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            idx += 1;
+            if rc != ERROR_SUCCESS || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&name_buf[..(name_len as usize).min(name_buf.len())]).trim().to_string();
+            if name.is_empty() || name.eq_ignore_ascii_case("(Default)") || name == "(默认)" {
+                continue;
+            }
+            let u16_cnt = (data_len as usize).min(data_buf.len()) / 2;
+            let mut u16s = Vec::with_capacity(u16_cnt);
+            for chunk in data_buf[..u16_cnt * 2].chunks_exact(2) {
+                let w = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if w == 0 { break; }
+                u16s.push(w);
+            }
+            let cmd = String::from_utf16_lossy(&u16s).trim().to_string();
+            if cmd.is_empty() {
+                continue;
+            }
+            let dk = format!("{}|{}", scope, name.to_lowercase());
             if seen.insert(dk) {
-                out.push(item);
+                out.push(StartupEntry { name, scope, command: cmd });
             }
         }
+        unsafe { RegCloseKey(hkey) };
     }
     out.sort_by(|a, b| a.scope.cmp(b.scope).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
@@ -300,11 +377,12 @@ pub fn is_forbidden_browser_state_path(path: &Path) -> bool {
     if BLOCKED.iter().any(|t| low.contains(t)) {
         return true;
     }
-    // Block Telegram `tdata` root & login keys, while explicitly allowing `tdata\user_data\cache` & `media_cache`.
+    // Block Telegram `tdata` root & login keys, while explicitly allowing `tdata\user_data\cache` & `media_cache` (including numbered `user_data#N`).
     if low.contains("\\tdata\\") {
         let is_tg_cache = low.contains("\\tdata\\user_data\\cache\\")
             || low.contains("\\tdata\\user_data\\media_cache\\")
-            || low.contains("\\tdata\\user_data#");
+            || (low.contains("\\tdata\\user_data#")
+                && (low.contains("\\cache\\") || low.contains("\\media_cache\\")));
         if !is_tg_cache {
             return true;
         }
@@ -623,7 +701,7 @@ pub fn weekly_reminder_script_path() -> Option<PathBuf> {
 pub fn build_weekly_check_script(threshold_gb: u64, exe_path: &Path) -> String {
     let exe_esc = exe_path.to_string_lossy().replace('\'', "''");
     format!(
-        "$free = [math]::Round((New-Object System.IO.DriveInfo 'C').AvailableFreeSpace / 1GB, 1)\r\n\
+        "\u{FEFF}$free = [math]::Round((New-Object System.IO.DriveInfo 'C').AvailableFreeSpace / 1GB, 1)\r\n\
 if ($free -lt {threshold_gb}) {{\r\n\
   Add-Type -AssemblyName System.Windows.Forms\r\n\
   $r = [System.Windows.Forms.MessageBox]::Show(\"C 盘仅剩 $free GB（低于 {threshold_gb} GB），是否打开 TidyDrive 安全清理？\", \"TidyDrive 空间提醒\", 'YesNo', 'Warning')\r\n\

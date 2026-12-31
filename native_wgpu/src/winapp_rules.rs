@@ -23,10 +23,9 @@ pub struct RuleSchemaReport {
 pub fn validate_rules_windows_schema(json: &str) -> RuleSchemaReport {
     match native_cleanup::parse_rules_windows_json(json) {
         Ok(specs) => {
-            let total_objs = json.matches('{').count();
             let mut rejected = Vec::new();
-            if total_objs > specs.len() {
-                rejected.push(format!("{} 条规则因越界路径、未知环境变量或无效字段被安全过滤", total_objs - specs.len()));
+            if specs.is_empty() && json.contains("\"rel\"") {
+                rejected.push("所有规则均因越界路径、未知环境变量或无效字段被安全过滤".into());
             }
             RuleSchemaReport { valid_count: specs.len(), rejected }
         }
@@ -35,11 +34,13 @@ pub fn validate_rules_windows_schema(json: &str) -> RuleSchemaReport {
 }
 
 /// Safely parses a `winapp2.ini`-style snippet into read-only previewable `L2` cache paths.
-/// Strictly ignores `RegKey*`, `ExcludeKey*`, `Program Files`, `Windows`, `System32`, and `..`.
+/// Strictly ignores `RegKey*`, `ExcludeKey*`, `Program Files`, `Windows`, `System32`, `.ssh`, `.git`, and `..`.
 pub fn parse_winapp2_safe_rules(ini_text: &str) -> Vec<ParsedWinappRule> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut cur_section = String::new();
-    for raw in ini_text.lines() {
+    for raw in ini_text.lines().take(4_000) {
+        if out.len() >= 200 { break; }
         let line = raw.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
@@ -49,12 +50,27 @@ pub fn parse_winapp2_safe_rules(ini_text: &str) -> Vec<ParsedWinappRule> {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else { continue; };
-        if !k.trim().to_lowercase().starts_with("filekey") {
+        if !k.trim().to_ascii_lowercase().starts_with("filekey") {
             continue; // strictly ignore RegKey / Default / LangSecRef / ExcludeKey
         }
-        let dir_part = v.split('|').next().unwrap_or("").trim().replace('/', "\\");
-        let low = dir_part.to_lowercase();
-        if low.contains("..") || low.contains("\\windows\\") || low.contains("\\program files") || low.contains("system32") {
+        let mut parts = v.split('|');
+        let dir_part = parts.next().unwrap_or("").trim().replace('/', "\\");
+        let mask = parts.next().unwrap_or("*.*").trim();
+        // Skip narrow file-glob rules (e.g. `|*.log`) from whole-dir measurement to avoid misreporting!
+        if !mask.is_empty() && mask != "*.*" && mask != "*" && !mask.eq_ignore_ascii_case("RECURSE") && !mask.eq_ignore_ascii_case("REMOVESELF") {
+            continue;
+        }
+        let low = format!("{}\\", dir_part.to_lowercase().trim_end_matches('\\'));
+        if low.contains("..")
+            || low.contains("\\windows\\")
+            || low.contains("\\program files")
+            || low.contains("\\system32\\")
+            || low.contains("\\.ssh\\")
+            || low.contains("\\.git\\")
+            || low.contains("\\desktop\\")
+            || low.contains("\\xwechat_files\\")
+            || low.contains("\\wechat files\\")
+        {
             continue;
         }
         let (env_base, rel) = if let Some(r) = strip_env_ci(&dir_part, "%LocalAppData%\\") {
@@ -66,9 +82,25 @@ pub fn parse_winapp2_safe_rules(ini_text: &str) -> Vec<ParsedWinappRule> {
         } else {
             continue;
         };
-        if rel.is_empty() || rel.contains(':') || rel.contains('*') {
+        let rel = rel.trim().to_string();
+        if rel.is_empty()
+            || rel.contains([':', '*', '?'])
+            || rel.bytes().any(|b| b < 0x20)
+            || rel.split('\\').any(|s| matches!(s.trim().to_ascii_uppercase().as_str(), "CON" | "PRN" | "AUX" | "NUL" | ""))
+        {
             continue;
         }
+        if let Ok(base) = std::env::var(&env_base) {
+            let full = PathBuf::from(base).join(&rel);
+            if !native_cleanup::is_safe_to_recycle(&full)
+                || native_cleanup::is_l3_protected_path(&full)
+                || native_cleanup::is_game_or_program_asset_blocked(&full)
+            {
+                continue;
+            }
+        }
+        let dk = format!("{}|{}", env_base, rel.to_lowercase());
+        if !seen.insert(dk) { continue; }
         out.push(ParsedWinappRule {
             section: if cur_section.is_empty() { "Custom".into() } else { cur_section.clone() },
             env_base,
@@ -80,8 +112,8 @@ pub fn parse_winapp2_safe_rules(ini_text: &str) -> Vec<ParsedWinappRule> {
 }
 
 fn strip_env_ci(s: &str, prefix: &str) -> Option<String> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(s[prefix.len()..].trim_start_matches('\\').to_string())
+    if s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+        s.get(prefix.len()..).map(|rest| rest.trim_start_matches('\\').to_string())
     } else {
         None
     }
@@ -94,7 +126,11 @@ pub fn preview_winapp_audit_markdown(rules: &[ParsedWinappRule]) -> String {
     for r in rules.iter().take(60) {
         if let Ok(base) = std::env::var(&r.env_base) {
             let p = PathBuf::from(base).join(&r.rel);
-            if p.is_dir() && native_cleanup::is_safe_to_recycle(&p) {
+            if p.is_dir()
+                && !native_cleanup::is_reparse_point_path(&p)
+                && !native_cleanup::is_game_or_program_asset_blocked(&p)
+                && native_cleanup::is_safe_to_recycle(&p)
+            {
                 let m = win_native::measure_dir_fast(&p, 3_000);
                 if m.total_bytes > 0 {
                     hits += 1;
@@ -120,16 +156,19 @@ mod tests {
 LangSecRef=3021
 FileKey1=%LocalAppData%\DemoApp\Cache|*.*
 FileKey2=%AppData%\DemoApp\Logs|*.log
+FileKey3=%AppData%\DemoApp\Temp|RECURSE
 RegKey1=HKCU\Software\DemoApp\Dangerous
-FileKey3=%LocalAppData%\..\Windows\System32|*.*
-FileKey4=%ProgramFiles%\MyApp|*.*
+FileKey4=%LocalAppData%\..\Windows\System32|*.*
+FileKey5=%ProgramFiles%\MyApp|*.*
+FileKey6=%UserProfile%\.ssh|*.*
+FileKey7=中文前缀\Demo|*.*
 "#;
         let rules = parse_winapp2_safe_rules(sample);
-        assert_eq!(rules.len(), 2);
+        assert_eq!(rules.len(), 2, "must skip narrow |*.log mask, system/ssh, and non-ASCII prefix without panic");
         assert_eq!(rules[0].env_base, "LOCALAPPDATA");
         assert_eq!(rules[0].rel, r"DemoApp\Cache");
         assert_eq!(rules[0].risk, "L2");
         assert_eq!(rules[1].env_base, "APPDATA");
-        assert_eq!(rules[1].rel, r"DemoApp\Logs");
+        assert_eq!(rules[1].rel, r"DemoApp\Temp");
     }
 }

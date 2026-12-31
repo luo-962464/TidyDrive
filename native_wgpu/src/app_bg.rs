@@ -26,9 +26,27 @@ impl Drop for SleepGuard {
 }
 
 impl App {
-    pub(crate) fn spawn_overview_refresh(&self) {
+    pub(crate) fn spawn_guarded<F>(&self, task: &'static str, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let tx = self.tx.clone();
         thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            if let Err(payload) = res {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown worker panic".into());
+                let _ = tx.send(BgMsg::WorkerPanic { task, msg });
+            }
+        });
+    }
+
+    pub(crate) fn spawn_overview_refresh(&self) {
+        let tx = self.tx.clone();
+        self.spawn_guarded("overview", move || {
             let drives: Vec<VolumeStats> = win_native::list_fixed_drives()
                 .into_iter()
                 .filter_map(|d| win_native::get_volume_stats(&d))
@@ -62,20 +80,21 @@ impl App {
         let tx = self.tx.clone();
         let elev = self.is_elevated;
         let cancel = self.cancel_flag.clone();
-        thread::spawn(move || {
+        let epoch = self.cancel_epoch;
+        self.spawn_guarded("breakdown", move || {
             let usn = ntfs_mft::query_usn_status(&d);
             let _ = tx.send(BgMsg::Usn(usn));
             if cancel.load(Ordering::Relaxed) { return; }
             if elev {
                 if let Ok(mft) = ntfs_mft::scan_drive_mft(&d) {
                     if !cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(BgMsg::Breakdown { bd: mft.breakdown, used_mft: true, mft_recs: mft.record_count, mft_index: mft.index_entries });
+                        let _ = tx.send(BgMsg::Breakdown { epoch, bd: mft.breakdown, used_mft: true, mft_recs: mft.record_count, mft_index: mft.index_entries });
                     }
                     return;
                 }
             }
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMsg::Breakdown { bd: engine::scan_drive_breakdown(&d), used_mft: false, mft_recs: 0, mft_index: Vec::new() });
+                let _ = tx.send(BgMsg::Breakdown { epoch, bd: engine::scan_drive_breakdown(&d), used_mft: false, mft_recs: 0, mft_index: Vec::new() });
             }
         });
     }
@@ -187,18 +206,19 @@ impl App {
         let p = self.drill_path.clone();
         let min_mb = self.large_min_mb.min(50);
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        let epoch = self.drill_epoch;
+        self.spawn_guarded("drill", move || {
             let (files, elapsed_ms) = engine::scan_large_files(Path::new(&p), min_mb, 40);
-            let _ = tx.send(BgMsg::DrillLarge { path: p, files, elapsed_ms });
+            let _ = tx.send(BgMsg::DrillLarge { epoch, path: p, files, elapsed_ms });
         });
     }
 
     pub(crate) fn spawn_exp_tree(&mut self, path: &str) {
         self.exp_tree_path = path.to_string();
         self.reset_scroll(0.0);
-        self.drill_cancel.store(true, Ordering::Relaxed);
-        self.drill_cancel = Arc::new(AtomicBool::new(false));
-        self.drill_epoch = self.drill_epoch.wrapping_add(1);
+        self.exp_tree_cancel.store(true, Ordering::Relaxed);
+        self.exp_tree_cancel = Arc::new(AtomicBool::new(false));
+        self.exp_tree_epoch = self.exp_tree_epoch.wrapping_add(1);
         let key = path.trim_end_matches('\\').to_lowercase();
         if let Some((ts, cached, ms)) = self.drill_cache.get(&key) {
             if ts.elapsed().as_secs() < 60 {
@@ -219,10 +239,10 @@ impl App {
         self.exp_tree_busy = true;
         let p = path.to_string();
         let excl = self.exclusions.clone();
-        let cancel = self.drill_cancel.clone();
+        let cancel = self.exp_tree_cancel.clone();
         let tx = self.tx.clone();
-        let epoch = self.drill_epoch;
-        thread::spawn(move || {
+        let epoch = self.exp_tree_epoch;
+        self.spawn_guarded("exp_tree", move || {
             let (items, elapsed_ms) = engine::list_children_measured_opts(Path::new(&p), 14_000, 30, &excl, Some(&cancel));
             if !cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(BgMsg::Children { epoch, path: p, items, elapsed_ms, is_exp: true });
@@ -236,12 +256,13 @@ impl App {
         self.reset_scroll(0.0);
         let excl = self.exclusions.clone();
         let cancel = self.cancel_flag.clone();
+        let epoch = self.cancel_epoch;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("apps", move || {
             let (apps, elapsed_ms) = engine::scan_installed_apps_and_sizes_cancel(Some(&cancel));
             if cancel.load(Ordering::Relaxed) { return; }
             let catalog = migrator::scan_software_migration_catalog(&apps, &excl);
-            let _ = tx.send(BgMsg::Apps { apps, catalog, elapsed_ms });
+            let _ = tx.send(BgMsg::Apps { epoch, apps, catalog, elapsed_ms });
         });
     }
 
@@ -322,10 +343,11 @@ impl App {
         let excl = self.exclusions.clone();
         let covered: Vec<String> = self.caches.iter().map(|c| c.path.clone()).collect();
         let cancel = self.cancel_flag.clone();
+        let epoch = self.cancel_epoch;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("heuristic", move || {
             let stats = heuristic::scan_heuristic_all_drives(&allowed, &excl, 100, &covered, Some(&cancel));
-            let _ = tx.send(BgMsg::Heuristic(stats));
+            let _ = tx.send(BgMsg::Heuristic { epoch, stats });
         });
     }
 
@@ -407,11 +429,12 @@ impl App {
             PathBuf::from(format!("{}\\", self.active_drive))
         };
         let cancel = self.cancel_flag.clone();
+        let epoch = self.cancel_epoch;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("similar", move || {
             let (groups, elapsed_ms) = media_sim::scan_similar_photos(&scan_dir, 6, 320, Some(&cancel));
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMsg::SimilarPhotos { groups, elapsed_ms });
+                let _ = tx.send(BgMsg::SimilarPhotos { epoch, groups, elapsed_ms });
             }
         });
     }
@@ -739,13 +762,13 @@ impl App {
         let cancel = self.cancel_flag.clone();
         let tx = self.tx.clone();
         let epoch = self.cancel_epoch;
-        thread::spawn(move || {
+        self.spawn_guarded("index", move || {
             match store::rebuild_file_index_with_opts(&drives, 25_000, &excl, &cancel, None) {
                 Ok((entries, summary)) => {
                     let _ = tx.send(BgMsg::IndexRebuilt { epoch, entries, summary });
                 }
                 Err(e) => {
-                    let _ = tx.send(BgMsg::IndexErr(e));
+                    let _ = tx.send(BgMsg::IndexErr { epoch, msg: e });
                 }
             }
         });
@@ -754,12 +777,13 @@ impl App {
     pub(crate) fn spawn_hot_cold(&mut self) {
         self.hot_cold_busy = true;
         let cancel = self.cancel_flag.clone();
+        let epoch = self.cancel_epoch;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("hot_cold", move || {
             if cancel.load(Ordering::Relaxed) { return; }
             let list = pro::scan_hot_cold_presets();
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMsg::HotCold(list));
+                let _ = tx.send(BgMsg::HotCold { epoch, list });
             }
         });
     }
@@ -771,12 +795,13 @@ impl App {
             cands.push(self.mig_custom_src.trim().to_string());
         }
         let cancel = self.cancel_flag.clone();
+        let epoch = self.cancel_epoch;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("junctions", move || {
             if cancel.load(Ordering::Relaxed) { return; }
             let list = pro::scan_junction_inventory(&cands);
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMsg::Junctions(list));
+                let _ = tx.send(BgMsg::Junctions { epoch, list });
             }
         });
     }
@@ -791,12 +816,13 @@ impl App {
             .map(|p| (p.name.clone(), p.path.clone()))
             .collect();
         let cancel = self.cancel_flag.clone();
+        let epoch = self.cancel_epoch;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("mig", move || {
             if cancel.load(Ordering::Relaxed) { return; }
             let (items, elapsed_ms) = engine::scan_migration_candidates_with_pins(&pins);
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMsg::Migration { items, elapsed_ms });
+                let _ = tx.send(BgMsg::Migration { epoch, items, elapsed_ms });
             }
         });
     }
@@ -934,22 +960,26 @@ impl App {
     }
 
     pub(crate) fn spawn_hardlink(&mut self, keep: String, dup: String) {
-        if self.block_if_readonly() || self.block_if_dry_run() { return; }
+        if !self.require_writable_live() { return; }
         self.dup_busy = true;
+        let excl = self.exclusions.clone();
         let tx = self.tx.clone();
-        thread::spawn(move || { let _ = tx.send(BgMsg::HardlinkDone(extras::merge_duplicate_hardlink(&keep, &dup))); });
+        self.spawn_guarded("dup", move || {
+            let _ = tx.send(BgMsg::HardlinkDone(extras::merge_duplicate_hardlink_guarded(&keep, &dup, &excl)));
+        });
     }
 
     pub(crate) fn spawn_batch_hardlink(&mut self, pairs: Vec<(String, String)>) {
-        if self.block_if_readonly() || self.block_if_dry_run() { return; }
+        if !self.require_writable_live() { return; }
         self.dup_busy = true;
+        let excl = self.exclusions.clone();
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("dup", move || {
             let mut merged = 0usize;
             let mut bytes = 0u64;
             let mut skipped = 0usize;
             for (k, d) in pairs {
-                match extras::merge_duplicate_hardlink(&k, &d) {
+                match extras::merge_duplicate_hardlink_guarded(&k, &d, &excl) {
                     Ok(b) => { merged += 1; bytes = bytes.saturating_add(b); }
                     Err(_) => { skipped += 1; }
                 }
@@ -1077,7 +1107,7 @@ impl App {
                     self.rb_policy = rb_pol;
                     self.refresh_recycle_bin_now();
                     self.index_freshness = store::check_index_freshness(self.index_summary.as_ref()).1;
-                    self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.file_index.len());
+                    self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.indexed_count());
                     if self.app_cfg.low_space_alert && !self.low_space_warned {
                         if let Some(low) = self.drives.iter().find(|d| (d.free_bytes / (1024 * 1024 * 1024)) < self.app_cfg.low_space_gb) {
                             self.low_space_warned = true;
@@ -1104,9 +1134,10 @@ impl App {
                         let _ = arena_index::ArenaTree::save_usn_cursors(&cursors);
                     }
                     self.usn_status = Some(u);
-                    self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.file_index.len());
+                    self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.indexed_count());
                 }
-                BgMsg::Breakdown { bd, used_mft, mft_recs, mft_index } => {
+                BgMsg::Breakdown { epoch, bd, used_mft, mft_recs, mft_index } => {
+                    if epoch != self.cancel_epoch { continue; }
                     store::save_ui_breakdown_cache(&bd);
                     let _ = engine::maybe_auto_snapshot(&bd);
                     // R-2: merge ONLY this drive's MFT entries & preserve all other drives + USN cursors!
@@ -1116,7 +1147,7 @@ impl App {
                             self.file_index = merged.clone();
                             self.index_summary = Some(msum);
                             self.spawn_arena_rebuild(merged);
-                            self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.file_index.len());
+                            self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.indexed_count());
                         }
                     }
                     self.bd_cache.insert(bd.volume.drive.clone(), bd.clone());
@@ -1136,7 +1167,8 @@ impl App {
                     self.bd_cache.insert(drive, bd);
                 }
                 BgMsg::Children { epoch, path, items, elapsed_ms, is_exp } => {
-                    if epoch == self.drill_epoch {
+                    let expected = if is_exp { self.exp_tree_epoch } else { self.drill_epoch };
+                    if epoch == expected {
                         let key = path.trim_end_matches('\\').to_lowercase();
                         if self.drill_cache.len() > 64 {
                             self.drill_cache.clear();
@@ -1162,12 +1194,14 @@ impl App {
                     }
                     self.drill_cache.insert(key, (Instant::now(), items, elapsed_ms));
                 }
-                BgMsg::DrillLarge { path, files, elapsed_ms } => {
-                    if path == self.drill_path {
-                        self.drill_files = files;
-                        self.drill_ms = elapsed_ms;
+                BgMsg::DrillLarge { epoch, path, files, elapsed_ms } => {
+                    if epoch == self.drill_epoch {
+                        if path == self.drill_path {
+                            self.drill_files = files;
+                            self.drill_ms = elapsed_ms;
+                        }
+                        self.bd_busy = false;
                     }
-                    self.bd_busy = false;
                 }
                 BgMsg::CacheChildren { parent_path, items } => {
                     self.cache_sub_parent = Some(parent_path);
@@ -1179,12 +1213,14 @@ impl App {
                     }
                     self.cache_sub_items = items;
                 }
-                BgMsg::Apps { apps, catalog, elapsed_ms } => {
-                    store::save_apps_cache(&apps);
-                    self.apps = apps;
-                    self.mig_catalog = catalog;
-                    self.apps_ms = elapsed_ms;
-                    self.apps_busy = false;
+                BgMsg::Apps { epoch, apps, catalog, elapsed_ms } => {
+                    if epoch == self.cancel_epoch {
+                        store::save_apps_cache(&apps);
+                        self.apps = apps;
+                        self.mig_catalog = catalog;
+                        self.apps_ms = elapsed_ms;
+                        self.apps_busy = false;
+                    }
                 }
                 BgMsg::Caches { epoch, items, elapsed_ms, is_eod } => {
                     if epoch == self.cancel_epoch {
@@ -1252,15 +1288,24 @@ impl App {
                         self.run_search(q);
                     }
                 }
-                BgMsg::IndexErr(e) => {
-                    self.index_busy = false;
-                    self.toast(e, true);
+                BgMsg::IndexErr { epoch, msg: e } => {
+                    if epoch == self.cancel_epoch {
+                        self.index_busy = false;
+                        self.toast(e, true);
+                    }
                 }
-                BgMsg::HotCold(list) => { self.hot_cold = list; self.hot_cold_busy = false; }
-                BgMsg::Junctions(list) => {
-                    self.junction_broken_count = list.iter().filter(|h| !h.healthy).count();
-                    self.junctions = list;
-                    self.junctions_busy = false;
+                BgMsg::HotCold { epoch, list } => {
+                    if epoch == self.cancel_epoch {
+                        self.hot_cold = list;
+                        self.hot_cold_busy = false;
+                    }
+                }
+                BgMsg::Junctions { epoch, list } => {
+                    if epoch == self.cancel_epoch {
+                        self.junction_broken_count = list.iter().filter(|h| !h.healthy).count();
+                        self.junctions = list;
+                        self.junctions_busy = false;
+                    }
                 }
                 BgMsg::Backups(baks) => {
                     self.mig_backups = baks;
@@ -1278,13 +1323,15 @@ impl App {
                     }
                     self.suspects_busy = false;
                 }
-                BgMsg::Migration { items, elapsed_ms } => {
-                    let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-                    let health = pro::check_junction_health(&paths);
-                    self.junction_broken_count = health.iter().filter(|h| !h.healthy).count();
-                    self.mig_items = items;
-                    self.mig_ms = elapsed_ms;
-                    self.mig_busy = false;
+                BgMsg::Migration { epoch, items, elapsed_ms } => {
+                    if epoch == self.cancel_epoch {
+                        let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+                        let health = pro::check_junction_health(&paths);
+                        self.junction_broken_count = health.iter().filter(|h| !h.healthy).count();
+                        self.mig_items = items;
+                        self.mig_ms = elapsed_ms;
+                        self.mig_busy = false;
+                    }
                 }
                 BgMsg::MigrationDone(res) => {
                     self.mig_busy = false;
@@ -1378,7 +1425,8 @@ impl App {
                         }
                     }
                 }
-                BgMsg::Heuristic(stats) => {
+                BgMsg::Heuristic { epoch, stats } => {
+                    if epoch != self.cancel_epoch { continue; }
                     let n = stats.findings.len();
                     let gb = stats.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                     self.heur_stats = Some(stats);
@@ -1493,7 +1541,8 @@ impl App {
                         self.spawn_large();
                     }
                 }
-                BgMsg::SimilarPhotos { groups, elapsed_ms } => {
+                BgMsg::SimilarPhotos { epoch, groups, elapsed_ms } => {
+                    if epoch != self.cancel_epoch { continue; }
                     let n = groups.len();
                     self.sim_groups = groups;
                     self.sim_ms = elapsed_ms;
@@ -1544,16 +1593,41 @@ impl App {
                         Err(e) => self.toast(i18n::friendly_error(&self.lang, &e), true),
                     }
                 }
+                BgMsg::WorkerPanic { task, msg } => {
+                    match task {
+                        "breakdown" | "drill" => self.bd_busy = false,
+                        "exp_tree" => self.exp_tree_busy = false,
+                        "apps" => self.apps_busy = false,
+                        "heuristic" => self.heur_busy = false,
+                        "similar" => self.sim_busy = false,
+                        "index" => self.index_busy = false,
+                        "hot_cold" => self.hot_cold_busy = false,
+                        "junctions" => self.junctions_busy = false,
+                        "mig" => self.mig_busy = false,
+                        "dup" => { self.dup_busy = false; self.dup_progress = None; }
+                        "cleanup" => self.cleanup_busy = false,
+                        "empty_rb" => self.empty_rb_busy = false,
+                        _ => {}
+                    }
+                    self.toast(format!("后台任务 ({task}) 异常已安全隔离：{}", ellipsize_end(&msg, 48)), true);
+                }
                 BgMsg::UpdateChecked(res) => {
                     self.update_checking = false;
                     match res {
-                        Ok((tag, _url, newer)) => {
+                        Ok((tag, url, newer)) => {
                             let msg = if newer {
-                                self.update_download_url = Some(everyday_helpers::CNB_RELEASES_URL.to_string());
+                                let safe_dl = if url.starts_with("https://cnb.cool/luo-962464/TidyDrive/")
+                                    || url.starts_with("https://github.com/luo-962464/TidyDrive/")
+                                {
+                                    url
+                                } else {
+                                    everyday_helpers::CNB_RELEASES_URL.to_string()
+                                };
+                                self.update_download_url = Some(safe_dl);
                                 if i18n::is_en(&self.lang) {
                                     format!("New version {tag} available — click Download below")
                                 } else {
-                                    format!("发现新版本 {tag}（点下方按钮前往国内加速下载）")
+                                    format!("发现新版本 {tag}（点下方按钮前往下载）")
                                 }
                             } else {
                                 self.update_download_url = None;
@@ -1675,7 +1749,7 @@ impl App {
                         FocusField::DupRef => self.recompute_dup_selection(),
                         FocusField::ArchiveDir => {
                             self.archive_excluded.clear();
-                            self.archive_preview = extras::preview_smart_archive_filtered(Path::new(&clean), &self.exclusions, 0);
+                            self.archive_preview = extras::preview_smart_archive_filtered(Path::new(&clean), &self.exclusions, self.archive_min_age_days);
                         }
                         FocusField::MigSrc => {
                             let leaf = Path::new(&clean).file_name().and_then(|s| s.to_str()).unwrap_or("Custom");

@@ -33,10 +33,11 @@ pub fn export_redacted_diag_log(
     arena_nodes: usize,
     cfg: &store::AppSettings,
 ) -> Result<PathBuf, String> {
-    let out_path = export_dir().join(format!("tidydrive_diag_{}.txt", ts_now()));
+    let now = ts_now();
+    let out_path = export_dir().join(format!("tidydrive_diag_{now}.txt"));
     let mut lines = Vec::new();
     lines.push(format!("TidyDrive Diagnostic Report v{version}"));
-    lines.push(format!("timestamp_unix={}", ts_now()));
+    lines.push(format!("timestamp_unix={now}"));
     lines.push(format!("elevated={is_elevated}"));
     lines.push(format!("gpu_adapter={adapter_name}"));
     lines.push(format!("startup_ms={startup_ms:.1}"));
@@ -65,53 +66,100 @@ pub fn export_redacted_diag_log(
         lines.push(format!("[{}] {} | {} | {} | {}", le.ts_secs, le.op, le.status, tgt, note));
     }
     let body = lines.join("\r\n");
-    fs::write(&out_path, body).map_err(|e| format!("写出诊断日志失败: {e}"))?;
+    crate::atomic_io::write_text_atomic(&out_path, &body).map_err(|e| format!("写出诊断日志失败: {e}"))?;
     Ok(out_path)
 }
 
-/// Exports operation ledger as UTF-8 CSV (BOM included so Excel opens Chinese cleanly).
-pub fn export_ledger_csv(entries: &[extras::LedgerEntry]) -> Result<PathBuf, String> {
-    let out_path = export_dir().join(format!("tidydrive_ledger_{}.csv", ts_now()));
-    let esc = |s: &str| {
-        let clean = s.replace('"', "\"\"");
+/// Escapes a CSV cell and neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
+pub fn csv_cell_safe(s: &str) -> String {
+    let needs_prefix = s
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'));
+    let clean = s.replace('"', "\"\"");
+    if needs_prefix {
+        format!("\"'{clean}\"")
+    } else {
         format!("\"{clean}\"")
-    };
+    }
+}
+
+/// Exports operation ledger as UTF-8 CSV (BOM included so Excel opens Chinese cleanly).
+/// Local user audit file: paths remain readable while formula prefixes are neutralized for Excel safety.
+pub fn export_ledger_csv(entries: &[extras::LedgerEntry]) -> Result<PathBuf, String> {
+    let now = ts_now();
+    let out_path = export_dir().join(format!("tidydrive_ledger_{now}.csv"));
     let mut out = String::from("\u{FEFF}timestamp_unix,operation,status,bytes,target,note\r\n");
     for le in entries {
         out.push_str(&format!(
             "{},{},{},{},{},{}\r\n",
             le.ts_secs,
-            esc(&le.op),
-            esc(&le.status),
+            csv_cell_safe(&le.op),
+            csv_cell_safe(&le.status),
             le.bytes,
-            esc(&le.target),
-            esc(&le.note),
+            csv_cell_safe(&le.target),
+            csv_cell_safe(&le.note),
         ));
     }
-    fs::write(&out_path, out).map_err(|e| format!("导出账本 CSV 失败: {e}"))?;
+    crate::atomic_io::write_text_atomic(&out_path, &out).map_err(|e| format!("导出账本 CSV 失败: {e}"))?;
     Ok(out_path)
 }
 
-/// Minimal semver comparison: returns true if `latest` (e.g. "v2.3.0") is strictly newer than `current` ("2.2.0").
+/// Minimal SemVer 2.0 comparison: returns true if `latest` (e.g. "v2.3.0") is strictly newer than `current` ("2.3.0-rc.1").
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    let parse = |s: &str| -> Vec<u32> {
-        s.trim()
-            .trim_start_matches(['v', 'V'])
-            .split('.')
-            .take(3)
-            .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
-            .collect()
-    };
-    let cur = parse(current);
-    let lat = parse(latest);
-    for i in 0..3 {
-        let a = cur.get(i).copied().unwrap_or(0);
-        let b = lat.get(i).copied().unwrap_or(0);
-        if b != a {
-            return b > a;
+    let split_ver = |s: &str| -> ([u32; 3], Option<String>) {
+        let s = s.trim().trim_start_matches(['v', 'V']);
+        let no_build = s.split('+').next().unwrap_or(s);
+        let (core, pre) = match no_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+            _ => (no_build, None),
+        };
+        let mut nums = [0u32; 3];
+        for (i, part) in core.split('.').take(3).enumerate() {
+            nums[i] = part
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .unwrap_or(0);
         }
+        (nums, pre)
+    };
+    let cmp_pre = |a: &str, b: &str| -> std::cmp::Ordering {
+        let mut ia = a.split('.');
+        let mut ib = b.split('.');
+        loop {
+            match (ia.next(), ib.next()) {
+                (None, None) => return std::cmp::Ordering::Equal,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (Some(pa), Some(pb)) => {
+                    let na = pa.parse::<u64>();
+                    let nb = pb.parse::<u64>();
+                    let ord = match (na, nb) {
+                        (Ok(x), Ok(y)) => x.cmp(&y),
+                        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                        (Err(_), Err(_)) => pa.cmp(pb),
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+            }
+        }
+    };
+    let (cur, cur_pre) = split_ver(current);
+    let (lat, lat_pre) = split_ver(latest);
+    if lat != cur {
+        return lat > cur;
     }
-    false
+    match (cur_pre, lat_pre) {
+        (None, None) => false,
+        (None, Some(_)) => false,
+        (Some(_), None) => true,
+        (Some(a), Some(b)) => cmp_pre(&b, &a) == std::cmp::Ordering::Greater,
+    }
 }
 
 /// Opt-in GitHub Releases latest version check (never downloads or runs binaries!).
@@ -119,8 +167,13 @@ pub fn check_github_latest_release(current_version: &str) -> Result<(String, Str
     let url = "https://api.github.com/repos/luo-962464/TidyDrive/releases/latest";
     let body = crate::ai_client::http_get_https(url, 8, 256 * 1024)?;
     let tag = extract_json_str(&body, "tag_name").ok_or("未能解析 GitHub 最新版本号")?;
+    let fallback_url = "https://github.com/luo-962464/TidyDrive/releases";
     let html_url = extract_json_str(&body, "html_url")
-        .unwrap_or_else(|| "https://github.com/luo-962464/TidyDrive/releases".to_string());
+        .filter(|u| {
+            u.starts_with("https://github.com/luo-962464/TidyDrive/")
+                || u.starts_with("https://cnb.cool/luo-962464/TidyDrive/")
+        })
+        .unwrap_or_else(|| fallback_url.to_string());
     let newer = is_newer_version(current_version, &tag);
     Ok((tag, html_url, newer))
 }
@@ -239,6 +292,16 @@ mod tests {
         assert!(is_newer_version("2.2.0", "2.2.1"));
         assert!(!is_newer_version("2.2.0", "v2.2.0"));
         assert!(!is_newer_version("2.2.0", "v2.1.9"));
+        assert!(is_newer_version("2.3.0-rc.1", "2.3.0"));
+        assert!(!is_newer_version("2.3.0", "2.3.0-rc.1"));
+        assert!(is_newer_version("2.3.0-alpha.2", "2.3.0-alpha.10"));
+        assert!(is_newer_version("2.3.0-alpha.1", "2.3.0-beta.1"));
+        assert!(!is_newer_version("2.3.0+build.1", "2.3.0+build.2"));
+        assert_eq!(csv_cell_safe("=cmd|' /C calc'!A0"), "\"'=cmd|' /C calc'!A0\"");
+        assert_eq!(csv_cell_safe("+1+1"), "\"'+1+1\"");
+        assert_eq!(csv_cell_safe("-2+3"), "\"'-2+3\"");
+        assert_eq!(csv_cell_safe("@SUM(A1)"), "\"'@SUM(A1)\"");
+        assert_eq!(csv_cell_safe("normal \"q\""), "\"normal \"\"q\"\"\"");
         assert_eq!(extract_json_str("{\"tag_name\":\"v2.3.0\"}", "tag_name"), Some("v2.3.0".into()));
     }
 

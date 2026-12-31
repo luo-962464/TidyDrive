@@ -60,57 +60,120 @@ fn json_str(obj: &str, key: &str) -> Option<String> {
     i += 1;
     let mut out = String::new();
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            let nxt = bytes[i + 1];
-            match nxt {
-                b'\\' => out.push('\\'),
-                b'"' => out.push('"'),
-                _ => out.push(nxt as char),
+        let ch = obj[i..].chars().next()?;
+        i += ch.len_utf8();
+        if ch == '\\' {
+            let esc = obj[i..].chars().next()?;
+            i += esc.len_utf8();
+            match esc {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex = obj.get(i..i + 4)?;
+                    let cp = u32::from_str_radix(hex, 16).ok()?;
+                    if let Some(c) = char::from_u32(cp) { out.push(c); }
+                    i += 4;
+                }
+                other => out.push(other),
             }
-            i += 2;
             continue;
         }
-        if b == b'"' { break; }
-        let ch = obj[i..].chars().next()?;
+        if ch == '"' { break; }
         out.push(ch);
-        i += ch.len_utf8();
     }
     Some(out)
 }
 
+fn json_bool(obj: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let rest = obj.get(pos + needle.len()..)?;
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") { Some(true) }
+    else if rest.starts_with("false") { Some(false) }
+    else { None }
+}
+
 pub fn parse_rulepack_json(json: &str) -> Vec<RulePackEntry> {
     let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     let Some(arr_pos) = json.find("\"rules\"") else { return out; };
     let tail = &json[arr_pos..];
+    let Some(arr_open) = tail.find('[') else { return out; };
+    let arr = &tail[arr_open..];
     let mut cur = 0usize;
-    while let Some(rel_s) = tail[cur..].find('{') {
-        let start = cur + rel_s;
-        let Some(rel_e) = tail[start..].find('}') else { break; };
-        let obj = &tail[start..=start + rel_e];
-        cur = start + rel_e + 1;
-
-        let Some(id) = json_str(obj, "id") else { continue; };
-        let Some(rel_pattern) = json_str(obj, "rel_pattern") else { continue; };
-        // Security invariant: disallow `..`, rooted paths, or empty wildcards in external packs.
-        if rel_pattern.trim().is_empty()
-            || rel_pattern.contains("..")
-            || rel_pattern.trim() == "*"
-            || rel_pattern.contains(':')
-        {
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth_arr = 0usize;
+    let mut obj_start: Option<usize> = None;
+    let bytes = arr.as_bytes();
+    while cur < bytes.len() {
+        let b = bytes[cur];
+        if in_str {
+            if esc { esc = false; }
+            else if b == b'\\' { esc = true; }
+            else if b == b'"' { in_str = false; }
+            cur += 1;
             continue;
         }
-        let env_base = json_str(obj, "env_base").unwrap_or_else(|| "LOCALAPPDATA".into()).to_uppercase();
-        let name = json_str(obj, "name").unwrap_or_else(|| id.clone());
-        let enabled = !obj.contains("\"enabled\": false") && !obj.contains("\"enabled\":false");
-        out.push(RulePackEntry {
-            id,
-            name,
-            env_base,
-            rel_pattern,
-            risk: "L2".into(), // External packs are ALWAYS clamped to L2 (never auto-checked!)
-            enabled,
-        });
+        match b {
+            b'"' => in_str = true,
+            b'[' => depth_arr += 1,
+            b']' => {
+                depth_arr = depth_arr.saturating_sub(1);
+                if depth_arr == 0 { break; }
+            }
+            b'{' if obj_start.is_none() => obj_start = Some(cur),
+            b'}' => {
+                if let Some(st) = obj_start.take() {
+                    let obj = &arr[st..=cur];
+                    if out.len() >= 128 { break; }
+                    let Some(id) = json_str(obj, "id") else { cur += 1; continue; };
+                    let Some(rel_pattern) = json_str(obj, "rel_pattern") else { cur += 1; continue; };
+                    let rt = rel_pattern.trim();
+                    if rt.is_empty()
+                        || rt.len() > 220
+                        || rt.contains("..")
+                        || rt.contains(':')
+                        || rt.starts_with(['\\', '/'])
+                        || rt == "*"
+                        || rt.contains("**")
+                        || rt.split(['\\', '/']).any(|s| s == "." || s.trim().is_empty())
+                        || rt.to_lowercase().contains("program files")
+                        || rt.to_lowercase().contains("windows\\")
+                    {
+                        cur += 1;
+                        continue;
+                    }
+                    let env_base = json_str(obj, "env_base").unwrap_or_else(|| "LOCALAPPDATA".into()).to_uppercase();
+                    if !matches!(env_base.as_str(), "LOCALAPPDATA" | "APPDATA" | "USERPROFILE" | "ALL_DRIVES") {
+                        cur += 1;
+                        continue;
+                    }
+                    if !seen_ids.insert(id.to_lowercase()) {
+                        cur += 1;
+                        continue;
+                    }
+                    let name = json_str(obj, "name").unwrap_or_else(|| id.clone());
+                    let enabled = json_bool(obj, "enabled").unwrap_or(true);
+                    out.push(RulePackEntry {
+                        id,
+                        name,
+                        env_base,
+                        rel_pattern: rt.to_string(),
+                        risk: "L2".into(), // External packs are ALWAYS clamped to L2 (never auto-checked!)
+                        enabled,
+                    });
+                }
+            }
+            _ => {}
+        }
+        cur += 1;
     }
     out
 }
@@ -124,6 +187,10 @@ pub fn load_active_rulepack() -> Vec<RulePackEntry> {
 
 #[allow(dead_code)]
 pub fn import_rulepack_from_file(src: &Path) -> Result<usize, String> {
+    let len = fs::metadata(src).map(|m| m.len()).map_err(|e| format!("读取规则包失败: {e}"))?;
+    if len > 512 * 1024 {
+        return Err("规则包超过大小上限 (512 KB)".into());
+    }
     let txt = fs::read_to_string(src).map_err(|e| format!("读取规则包失败: {e}"))?;
     import_rulepack_json_verified(&txt, None)
 }
@@ -153,7 +220,7 @@ pub fn import_rulepack_json_verified(txt: &str, expected_sha256: Option<&str>) -
     }
     let dst = rulepack_file_path().ok_or("未找到 LOCALAPPDATA")?;
     crate::atomic_io::write_text_atomic(&dst, txt)?;
-    Ok(parsed.len())
+    Ok(parsed.iter().filter(|r| r.enabled).count())
 }
 
 pub fn fetch_rulepack_from_https(url: &str, expected_sha256: &str) -> Result<usize, String> {
@@ -177,10 +244,19 @@ fn match_simple_glob(pattern: &str, name: &str) -> bool {
     if parts.len() == 2 {
         return nl.starts_with(parts[0]) && nl.ends_with(parts[1]) && nl.len() >= parts[0].len() + parts[1].len();
     }
-    let mut idx = 0usize;
-    for part in parts {
+    let first = parts[0];
+    if !first.is_empty() && !nl.starts_with(first) {
+        return false;
+    }
+    let last = parts[parts.len() - 1];
+    if !last.is_empty() && !nl.ends_with(last) {
+        return false;
+    }
+    let mut idx = first.len();
+    let end_limit = nl.len().saturating_sub(last.len());
+    for part in &parts[1..parts.len() - 1] {
         if part.is_empty() { continue; }
-        match nl[idx..].find(part) {
+        match nl.get(idx..end_limit).and_then(|s| s.find(part)) {
             Some(off) => idx += off + part.len(),
             None => return false,
         }
@@ -188,7 +264,13 @@ fn match_simple_glob(pattern: &str, name: &str) -> bool {
     true
 }
 
-fn expand_glob_rel(base: &Path, segs: &[&str], out: &mut Vec<PathBuf>) {
+fn expand_glob_rel(base: &Path, segs: &[&str], visited: &mut usize, out: &mut Vec<PathBuf>) {
+    if *visited >= 2_500 || out.len() >= 120 {
+        return;
+    }
+    if native_cleanup::is_reparse_point_path(base) {
+        return;
+    }
     if segs.is_empty() {
         if base.is_dir() { out.push(base.to_path_buf()); }
         return;
@@ -197,24 +279,31 @@ fn expand_glob_rel(base: &Path, segs: &[&str], out: &mut Vec<PathBuf>) {
     let rest = &segs[1..];
     if !head.contains('*') {
         let next = base.join(head);
-        if next.is_dir() { expand_glob_rel(&next, rest, out); }
+        *visited += 1;
+        if !native_cleanup::is_reparse_point_path(&next) && next.is_dir() {
+            expand_glob_rel(&next, rest, visited, out);
+        }
         return;
     }
     let Ok(rd) = fs::read_dir(base) else { return; };
     for ent in rd.flatten() {
+        if *visited >= 2_500 || out.len() >= 120 { break; }
+        *visited += 1;
         let p = ent.path();
-        if !p.is_dir() || native_cleanup::is_reparse_point_path(&p) { continue; }
+        if native_cleanup::is_reparse_point_path(&p) || !p.is_dir() { continue; }
         let nm = ent.file_name().to_string_lossy().into_owned();
         if match_simple_glob(head, &nm) {
-            expand_glob_rel(&p, rest, out);
+            expand_glob_rel(&p, rest, visited, out);
         }
     }
 }
 
 pub fn scan_rulepack_hits(allowed_drives: &[String], exclusions: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for rule in load_active_rulepack() {
         let segs: Vec<&str> = rule.rel_pattern.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        if segs.len() > 8 { continue; }
         let bases: Vec<PathBuf> = match rule.env_base.as_str() {
             "ALL_DRIVES" => crate::win_native::list_fixed_drives()
                 .into_iter()
@@ -228,10 +317,18 @@ pub fn scan_rulepack_hits(allowed_drives: &[String], exclusions: &[String]) -> V
         };
         for b in bases {
             let mut hits = Vec::new();
-            expand_glob_rel(&b, &segs, &mut hits);
+            let mut visited = 0usize;
+            expand_glob_rel(&b, &segs, &mut visited, &mut hits);
             for h in hits {
-                if !native_cleanup::hits_user_exclusions(&h, exclusions) && native_cleanup::is_safe_to_recycle(&h) {
-                    out.push(h);
+                if !native_cleanup::hits_user_exclusions(&h, exclusions)
+                    && !native_cleanup::is_game_or_program_asset_blocked(&h)
+                    && !native_cleanup::is_cloud_placeholder(&h)
+                    && native_cleanup::is_safe_to_recycle(&h)
+                {
+                    let key = native_cleanup::normalize_win_path_strict(&h);
+                    if seen.insert(key) {
+                        out.push(h);
+                    }
                 }
             }
         }
@@ -258,5 +355,19 @@ mod tests {
         assert!(!parse_rulepack_json(STARTER_RULEPACK_JSON).is_empty());
         assert!(fetch_rulepack_from_https("http://example.com/r.json", "0").is_err(), "non-https must be rejected");
         assert!(import_rulepack_json_verified(STARTER_RULEPACK_JSON, Some("0000000000000000000000000000000000000000000000000000000000000000")).is_err(), "bad sha256 must fail");
+
+        // Regression: spaced `"enabled" : false` must be honored, multi-`*` must stay anchored, UTF-8 must not panic.
+        let spaced = r#"{"schema_version":1,"rules":[
+            {"id":"off","name":"中文测试","env_base":"LOCALAPPDATA","rel_pattern":"*-cache","enabled" : false},
+            {"id":"on","name":"中文开启","env_base":"LOCALAPPDATA","rel_pattern":"*-cache"}
+        ]}"#;
+        let p2 = parse_rulepack_json(spaced);
+        assert_eq!(p2.len(), 2);
+        assert!(!p2[0].enabled, "spaced 'enabled' : false must parse as false");
+        assert!(p2[1].enabled);
+        assert_eq!(p2.iter().filter(|r| r.enabled).count(), 1);
+        assert!(match_simple_glob("a*b*c", "axxxbyyyc"));
+        assert!(!match_simple_glob("a*b*c", "zaaaabbbbc"));
+        assert!(!match_simple_glob("a*b*c", "axxxbyyycz"));
     }
 }

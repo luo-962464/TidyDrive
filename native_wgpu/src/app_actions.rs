@@ -25,7 +25,7 @@ impl App {
                         if !self.cache_loaded { self.spawn_caches(false); }
                     }
                     if idx == 2 {
-                        if self.exp_sub == ExpSub::Search && !self.file_index.is_empty() && self.search_hits.is_empty() {
+                        if self.exp_sub == ExpSub::Search && self.indexed_count() > 0 && self.search_hits.is_empty() {
                             let q = self.search_query.clone();
                             self.run_search(q);
                         }
@@ -338,10 +338,16 @@ impl App {
                 }
                 Err(e) => self.toast(e, true),
             },
-            HitAction::RelaunchAdminMft => match ntfs_mft::relaunch_as_admin() {
-                Ok(()) => event_loop.exit(),
-                Err(e) => self.toast(e, true),
-            },
+            HitAction::RelaunchAdminMft => {
+                if self.has_active_mutation() || self.is_user_task_busy() {
+                    self.toast(i18n::tr(&self.lang, "后台仍有任务在运行，请等完成或停止后再切换管理员模式", "Finish or stop active tasks before relaunching as admin"), true);
+                    return;
+                }
+                match ntfs_mft::relaunch_as_admin() {
+                    Ok(()) => event_loop.exit(),
+                    Err(e) => self.toast(e, true),
+                }
+            }
             HitAction::OpenAiFab => {
                 self.ai_quick_tab = 0;
                 self.modal = Some(PendingModal {
@@ -382,7 +388,8 @@ impl App {
             }
             HitAction::PasteAi => {
                 if let Some(txt) = data::read_clipboard_text() {
-                    self.run_local_ai_inspect(&txt);
+                    let clean = txt.trim().trim_matches('"');
+                    self.run_local_ai_inspect(clean);
                     self.toast("已从剪贴板读取并完成路径+深度分析", false);
                 } else {
                     self.toast("剪贴板里没有文本路径", true);
@@ -466,6 +473,16 @@ impl App {
                 self.cancel_flag.store(true, Ordering::Relaxed);
                 self.cancel_flag = Arc::new(AtomicBool::new(false));
                 self.cancel_epoch = self.cancel_epoch.saturating_add(1);
+                self.drill_cancel.store(true, Ordering::Relaxed);
+                self.drill_cancel = Arc::new(AtomicBool::new(false));
+                self.drill_epoch = self.drill_epoch.wrapping_add(1);
+                self.exp_tree_cancel.store(true, Ordering::Relaxed);
+                self.exp_tree_cancel = Arc::new(AtomicBool::new(false));
+                self.exp_tree_epoch = self.exp_tree_epoch.wrapping_add(1);
+                self.bd_busy = false;
+                self.cat_hotspot_busy = false;
+                self.suspects_busy = false;
+                self.apps_busy = false;
                 self.cache_busy = false;
                 self.orphans_busy = false;
                 self.large_busy = false;
@@ -474,6 +491,11 @@ impl App {
                 self.search_busy = false;
                 self.index_busy = false;
                 self.exp_tree_busy = false;
+                self.hot_cold_busy = false;
+                self.heur_busy = false;
+                self.sim_busy = false;
+                self.hygiene_busy = false;
+                self.domestic_busy = false;
                 self.toast(i18n::tr(&self.lang, "已停止当前扫描任务", "Active scans cancelled"), false);
             }
             HitAction::InspectCacheSub { path, action } => self.spawn_cache_children(&path, &action),
@@ -667,18 +689,10 @@ impl App {
                 }
             }
             HitAction::SelectDupPreset(mode) => {
-                self.dup_selected.clear();
                 if mode == 1 {
-                    let lk_low = self.dup_lock.trim().to_lowercase().replace('/', "\\");
-                    for g in &self.dup_groups {
-                        let keep_idx = pick_dup_keeper_idx(&g.paths, &lk_low);
-                        for (pi, p) in g.paths.iter().enumerate() {
-                            let is_locked = !lk_low.is_empty() && p.to_lowercase().replace('/', "\\").starts_with(&lk_low);
-                            if !is_locked && pi != keep_idx && self.is_safe_ui(p) {
-                                self.dup_selected.insert(p.clone());
-                            }
-                        }
-                    }
+                    self.recompute_dup_selection();
+                } else {
+                    self.dup_selected.clear();
                 }
             }
             HitAction::SetDupPage(pg) => {
@@ -841,41 +855,53 @@ impl App {
                 });
             }
             HitAction::RefreshJunctions => self.spawn_junctions(),
-            HitAction::ApplyEnvRedirects => match extras::apply_env_redirects(&self.mig_target) {
-                Ok(n) => {
-                    self.env_statuses = extras::get_env_redirect_statuses();
-                    self.ledger_entries = extras::load_ledger(10);
-                    self.toast(format!("已把 {n} 项新文件默认保存位置改到 {}", self.mig_target), false);
+            HitAction::ApplyEnvRedirects => {
+                if !self.require_writable_live() { return; }
+                match extras::apply_env_redirects(&self.mig_target) {
+                    Ok(n) => {
+                        self.env_statuses = extras::get_env_redirect_statuses();
+                        self.ledger_entries = extras::load_ledger(10);
+                        self.toast(format!("已把 {n} 项新文件默认保存位置改到 {}", self.mig_target), false);
+                    }
+                    Err(e) => self.toast(e, true),
                 }
-                Err(e) => self.toast(e, true),
-            },
-            HitAction::ApplySingleEnv(var_name) => match extras::apply_single_env_redirect(var_name, &self.mig_target) {
-                Ok(dest) => {
-                    self.env_statuses = extras::get_env_redirect_statuses();
-                    self.ledger_entries = extras::load_ledger(10);
-                    self.toast(format!("已将 {var_name} 重定向至 {dest}"), false);
+            }
+            HitAction::ApplySingleEnv(var_name) => {
+                if !self.require_writable_live() { return; }
+                match extras::apply_single_env_redirect(var_name, &self.mig_target) {
+                    Ok(dest) => {
+                        self.env_statuses = extras::get_env_redirect_statuses();
+                        self.ledger_entries = extras::load_ledger(10);
+                        self.toast(format!("已将 {var_name} 重定向至 {dest}"), false);
+                    }
+                    Err(e) => self.toast(e, true),
                 }
-                Err(e) => self.toast(e, true),
-            },
-            HitAction::PremountJunctions => match migrator::premount_empty_junctions(&self.mig_target) {
-                Ok(n) => {
-                    self.ledger_entries = extras::load_ledger(30);
-                    self.premount_statuses = extras::get_premount_statuses();
-                    self.spawn_junctions();
-                    if n == 0 { self.toast("这些目录都已经存在，没有重复操作（避免覆盖你的文件）", false); }
-                    else { self.toast(format!("已为 {n} 个常用软件提前指好 {} 盘位置", self.mig_target), false); }
+            }
+            HitAction::PremountJunctions => {
+                if !self.require_writable_live() { return; }
+                match migrator::premount_empty_junctions(&self.mig_target) {
+                    Ok(n) => {
+                        self.ledger_entries = extras::load_ledger(30);
+                        self.premount_statuses = extras::get_premount_statuses();
+                        self.spawn_junctions();
+                        if n == 0 { self.toast("这些目录都已经存在，没有重复操作（避免覆盖你的文件）", false); }
+                        else { self.toast(format!("已为 {n} 个常用软件提前指好 {} 盘位置", self.mig_target), false); }
+                    }
+                    Err(e) => self.toast(e, true),
                 }
-                Err(e) => self.toast(e, true),
-            },
-            HitAction::PremountSingle(id) => match migrator::premount_single_junction(id, &self.mig_target) {
-                Ok(dst) => {
-                    self.ledger_entries = extras::load_ledger(30);
-                    self.premount_statuses = extras::get_premount_statuses();
-                    self.spawn_junctions();
-                    self.toast(format!("已提前指好保存位置 → {dst}"), false);
+            }
+            HitAction::PremountSingle(id) => {
+                if !self.require_writable_live() { return; }
+                match migrator::premount_single_junction(id, &self.mig_target) {
+                    Ok(dst) => {
+                        self.ledger_entries = extras::load_ledger(30);
+                        self.premount_statuses = extras::get_premount_statuses();
+                        self.spawn_junctions();
+                        self.toast(format!("已提前指好保存位置 → {dst}"), false);
+                    }
+                    Err(e) => self.toast(e, true),
                 }
-                Err(e) => self.toast(e, true),
-            },
+            }
             HitAction::HardlinkDup { keep, dup } => self.spawn_hardlink(keep, dup),
             HitAction::ConfirmModal => {
                 if let Some(m) = self.modal.take() {
@@ -974,6 +1000,7 @@ impl App {
                 self.spawn_rollback_mig(id);
             }
             HitAction::RecoverInterruptedMig { src, recovery_path, kind } => {
+                if !self.require_writable_live() { return; }
                 match migrator::recover_interrupted_migration(&src, &recovery_path, kind) {
                     Ok(p) => {
                         self.spawn_mig_history();
@@ -1009,7 +1036,7 @@ impl App {
             HitAction::ScanDups => self.spawn_dups(),
             HitAction::RunSearch(q) => self.run_search(q),
             HitAction::PasteSearch => {
-                if let Some(txt) = data::read_clipboard_text() { self.run_search(txt); }
+                if let Some(txt) = data::read_clipboard_text() { self.run_search(txt.trim().to_string()); }
                 else { self.toast("剪贴板里没有关键词", true); }
             }
             HitAction::SetMigTarget(t) => {

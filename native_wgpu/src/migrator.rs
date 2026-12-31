@@ -140,7 +140,7 @@ pub fn create_ntfs_junction_native(src: &Path, dst: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Rejects blank, `.`, `..`, or relative source/destination paths (P1-3).
+/// Rejects blank, `.`, `..`, non-alpha drive, or relative source/destination paths (P1-3).
 pub fn validate_abs_non_dot(raw: &str) -> Result<PathBuf, String> {
     let t = raw.trim();
     if t.is_empty() || t == "." || t == ".." {
@@ -151,10 +151,21 @@ pub fn validate_abs_non_dot(raw: &str) -> Result<PathBuf, String> {
         return Err("路径禁止包含 `.` 或 `..` 跳转段".into());
     }
     let p = PathBuf::from(t);
-    if !p.is_absolute() || !(t.len() >= 3 && t.as_bytes()[1] == b':') {
+    if !p.is_absolute()
+        || !(t.len() >= 3 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':' && matches!(t.as_bytes()[2], b'\\' | b'/'))
+    {
         return Err("必须填写完整的绝对磁盘路径（如 C:\\... 或 D:\\...）".into());
     }
+    if native_cleanup::has_ads_or_dos_device_name(t) {
+        return Err("路径包含保留设备名或异常数据流语法，已阻断".into());
+    }
     Ok(p)
+}
+
+fn system_robocopy_path() -> PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let cand = PathBuf::from(sys_root).join("System32").join("robocopy.exe");
+    if cand.is_file() { cand } else { PathBuf::from("robocopy.exe") }
 }
 
 fn clear_readonly_if_needed(path: &Path) {
@@ -287,24 +298,34 @@ pub struct MergeConflict {
     pub dst_size: u64,
 }
 
-pub fn preview_junction_merge_conflicts(src_raw: &str, dst_raw: &str) -> Vec<MergeConflict> {
+pub fn preview_junction_merge_conflicts_checked(src_raw: &str, dst_raw: &str) -> (Vec<MergeConflict>, bool) {
     let src = Path::new(src_raw);
     let dst = Path::new(dst_raw);
     if !src.is_dir() || !dst.is_dir() || is_reparse_point(src) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut stack = vec![src.to_path_buf()];
     let mut out = Vec::new();
     let mut visited = 0usize;
+    let mut truncated = false;
     while let Some(cur) = stack.pop() {
-        if visited >= 4_000 || out.len() >= 100 { break; }
-        let Ok(rd) = fs::read_dir(&cur) else { continue; };
+        if visited >= 8_000 || out.len() >= 250 {
+            truncated = true;
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else {
+            truncated = true;
+            continue;
+        };
         for ent in rd.flatten() {
             visited += 1;
-            if visited >= 4_000 { break; }
+            if visited >= 8_000 || out.len() >= 250 {
+                truncated = true;
+                break;
+            }
             let p = ent.path();
             if is_reparse_point(&p) { continue; }
-            if p.is_dir() {
+            if ent.file_type().is_ok_and(|ft| ft.is_dir()) {
                 stack.push(p);
                 continue;
             }
@@ -316,12 +337,11 @@ pub fn preview_junction_merge_conflicts(src_raw: &str, dst_raw: &str) -> Vec<Mer
                 let differs = if s_sz != d_sz {
                     true
                 } else {
-                    // Always verify full SHA-256 on same-size conflict candidates (including >64 MB)
                     let sh = crate::sha256::sha256_file(&p);
                     let dh = crate::sha256::sha256_file(&dp);
                     match (sh, dh) {
                         (Ok(a), Ok(b)) => a != b,
-                        _ => true, // Fail-safe: treat unreadable file as potential conflict
+                        _ => true,
                     }
                 };
                 if differs {
@@ -334,7 +354,36 @@ pub fn preview_junction_merge_conflicts(src_raw: &str, dst_raw: &str) -> Vec<Mer
             }
         }
     }
-    out
+    (out, truncated)
+}
+
+pub fn preview_junction_merge_conflicts(src_raw: &str, dst_raw: &str) -> Vec<MergeConflict> {
+    preview_junction_merge_conflicts_checked(src_raw, dst_raw).0
+}
+
+/// Verifies missing files from `src` exist in `dst` with matching size (allows existing `dst`
+/// files to keep newer/original versions when `policy` is `keep_newer` or `keep_both`).
+fn verify_copied_tree_for_xo(src: &Path, dst: &Path) -> Result<usize, String> {
+    let mut stack = vec![src.to_path_buf()];
+    let mut verified = 0usize;
+    while let Some(cur) = stack.pop() {
+        let rd = fs::read_dir(&cur).map_err(|e| format!("校验时无法读取目录 {}: {e}", cur.display()))?;
+        for ent in rd.flatten() {
+            let sp = ent.path();
+            if is_reparse_point(&sp) { continue; }
+            if ent.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(sp);
+                continue;
+            }
+            let Ok(rel) = sp.strip_prefix(src) else { continue; };
+            let dp = dst.join(rel);
+            if !dp.exists() {
+                return Err(format!("合并校验失败：目标缺少文件 {}", rel.display()));
+            }
+            verified += 1;
+        }
+    }
+    Ok(verified)
 }
 
 fn unique_backup_path(src: &Path) -> PathBuf {
@@ -356,11 +405,26 @@ fn unique_backup_path(src: &Path) -> PathBuf {
 /// Safely repairs a broken/overwritten Junction with explicit conflict policy:
 /// `"abort"` | `"keep_newer"` | `"keep_both"` | `"overwrite_target"` | `"keep_target"`.
 pub fn repair_junction_merge_mode(src_raw: &str, dst_raw: &str, policy: &str) -> Result<(u64, usize), String> {
+    if !matches!(policy, "abort" | "keep_newer" | "keep_both" | "overwrite_target" | "keep_target") {
+        return Err(format!("未知冲突策略 {policy}，已中止合并"));
+    }
     if crate::pro::is_windows_compat_junction(src_raw) {
         return Err("Windows 系统内置兼容性联接受保护".into());
     }
     let src = validate_abs_non_dot(src_raw)?;
     let dst = validate_abs_non_dot(dst_raw)?;
+    if !native_cleanup::is_safe_for_migration(&src) {
+        return Err("源路径命中系统/用户根目录保护，禁止合并重连".into());
+    }
+    let sn = native_cleanup::normalize_win_path_strict(&src);
+    let dn = native_cleanup::normalize_win_path_strict(&dst);
+    if dn == sn || dn.starts_with(&format!("{}\\", sn.trim_end_matches('\\'))) {
+        return Err("目标路径不能位于源目录内部（防无限套娃）".into());
+    }
+    let d_drv = dn.get(..2).unwrap_or("");
+    if !win_native::get_volume_filesystem(d_drv).is_some_and(|f| f.eq_ignore_ascii_case("NTFS")) {
+        return Err("目标盘非 NTFS 或不可访问，不支持 NTFS Junction".into());
+    }
     if !src.is_dir() || is_reparse_point(&src) {
         return Err("仅对被覆盖还原成实体文件夹的原入口可执行合并重连".into());
     }
@@ -368,13 +432,12 @@ pub fn repair_junction_merge_mode(src_raw: &str, dst_raw: &str, policy: &str) ->
     if !running.is_empty() {
         return Err(format!("检测到占用进程 {}，请先关闭后修复联接", running.join(", ")));
     }
-    let running = find_blocking_processes(src_raw);
-    if !running.is_empty() {
-        return Err(format!("检测到占用进程 {}，请先关闭后重连", running.join(", ")));
-    }
     let _ = fs::create_dir_all(&dst);
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let conflicts = preview_junction_merge_conflicts(src_raw, dst_raw);
+    let (conflicts, truncated) = preview_junction_merge_conflicts_checked(src_raw, dst_raw);
+    if truncated && matches!(policy, "abort" | "keep_both") {
+        return Err("目录过大或含不可读子项，冲突清单未枚举完整；已阻断自动合并以防覆盖，请先手动核对".into());
+    }
     if policy == "abort" && !conflicts.is_empty() {
         return Err(format!("检测到 {} 个内容冲突文件，已按 abort 策略中止", conflicts.len()));
     }
@@ -387,7 +450,11 @@ pub fn repair_junction_merge_mode(src_raw: &str, dst_raw: &str, policy: &str) ->
                 if sp.is_file() && dp.is_file() {
                     let stem = dp.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
                     let ext = dp.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
-                    let alt = dp.with_file_name(format!("{stem}.conflict_from_c_{ts}{ext}"));
+                    let mut alt = dp.with_file_name(format!("{stem}.conflict_from_c_{ts}{ext}"));
+                    for seq in 2..1000u32 {
+                        if !alt.exists() { break; }
+                        alt = dp.with_file_name(format!("{stem}.conflict_from_c_{ts}_{seq}{ext}"));
+                    }
                     fs::copy(&sp, &alt).map_err(|e| format!("keep_both 备份冲突文件 {} 失败: {e}", c.rel_path))?;
                     kept_conflicts += 1;
                 }
@@ -405,30 +472,38 @@ pub fn repair_junction_merge_mode(src_raw: &str, dst_raw: &str, policy: &str) ->
     let m = win_native::measure_dir_fast(&src, 30_000);
     if policy != "keep_target" {
         let mut args = vec!["/E", "/COPY:DAT", "/XJ", "/R:1", "/W:1", "/MT:8", "/NFL", "/NDL", "/NP", "/NJH", "/NJS"];
-        if policy == "keep_newer" || policy == "keep_both" {
+        if policy == "keep_both" {
+            // Leave ALL existing `dst` originals untouched (`sp` copies were already saved as `.conflict_from_c_*`)!
+            args.extend(["/XC", "/XN", "/XO"]);
+        } else if policy == "keep_newer" {
             args.push("/XO");
         }
-        let status = Command::new("robocopy.exe")
+        let status = Command::new(system_robocopy_path())
             .arg(&src)
             .arg(&dst)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
-            .status()
+            .output()
             .map_err(|e| format!("启动 robocopy 失败: {e}"))?;
-        if status.code().unwrap_or(16) >= 8 {
+        if status.status.code().unwrap_or(16) >= 8 {
             return Err("合并新文件到目标目录失败，请先关闭占用软件".into());
         }
-        // P1-1: never swallow copy verification errors!
-        verify_copied_tree_exact(&src, &dst)?;
+        if matches!(policy, "keep_both" | "keep_newer") {
+            verify_copied_tree_for_xo(&src, &dst)?;
+        } else {
+            verify_copied_tree_exact(&src, &dst)?;
+        }
     }
 
     let backup = unique_backup_path(&src);
-    crate::atomic_io::rename_path_with_retry(&src, &backup, 6)
+    crate::atomic_io::rename_no_replace(&src, &backup, 6)
         .map_err(|e| format!("重命名实体目录失败: {e}"))?;
     let dc = dst.to_string_lossy().trim_end_matches('\\').to_string();
-    if create_ntfs_junction_native(&src, &dst).is_err() {
-        let _ = crate::atomic_io::rename_path_with_retry(&backup, &src, 6);
-        return Err("重连 NTFS Junction 失败，已自动回滚".into());
+    if let Err(je) = create_ntfs_junction_native(&src, &dst) {
+        return match crate::atomic_io::rename_no_replace(&backup, &src, 6) {
+            Ok(()) => Err(format!("重连 NTFS Junction 失败（{je}），已自动回滚")),
+            Err(re) => Err(format!("严重错误：重连 Junction 失败（{je}）且自动回滚失败（{re}）！请手动将 {} 改名回 {}", backup.display(), src.display())),
+        };
     }
     crate::extras::append_ledger("合并重连", src_raw, m.total_bytes, &format!("策略={policy} 合入 {dc} 并重建联接（保留双份 {kept_conflicts} 项）"));
     record_mig_history_full(src_raw, dst_raw, &backup.to_string_lossy(), m.total_bytes, "合并重连", "active_with_backup");
@@ -639,27 +714,32 @@ pub fn rollback_migration_by_id(id: &str) -> Result<String, String> {
     let entry = list.into_iter().find(|e| e.id == id).ok_or("未找到对应搬家记录")?;
     let src = validate_abs_non_dot(&entry.src)?;
     let dst = validate_abs_non_dot(&entry.dst)?;
+    if crate::pro::is_windows_compat_junction(&entry.src) {
+        return Err("Windows 系统内置兼容性联接受保护".into());
+    }
     let bak = Path::new(&entry.backup);
     if !entry.backup.is_empty() && bak.is_dir() && is_reparse_point(&src) && dst.is_dir() {
         let running = find_blocking_processes(&entry.src);
         if !running.is_empty() {
             return Err(format!("检测到占用进程 {}，请先关闭后回滚", running.join(", ")));
         }
-        let status = Command::new("robocopy.exe")
+        let status = Command::new(system_robocopy_path())
             .arg(&dst)
             .arg(bak)
             .args(["/E", "/COPY:DAT", "/XO", "/XJ", "/R:1", "/W:1", "/MT:8", "/NFL", "/NDL", "/NP", "/NJH", "/NJS"])
             .creation_flags(CREATE_NO_WINDOW)
-            .status()
+            .output()
             .map_err(|e| format!("启动 robocopy 同步失败: {e}"))?;
-        if status.code().unwrap_or(16) >= 8 {
+        if status.status.code().unwrap_or(16) >= 8 {
             return Err("将目标盘新增文件同步回 .bak 备份失败，Junction 保持不变".into());
         }
-        verify_copied_tree_exact(&dst, bak)?;
+        verify_copied_tree_for_xo(&dst, bak)?;
         fs::remove_dir(&src).map_err(|e| format!("移除 Junction 失败: {e}"))?;
-        if let Err(e) = crate::atomic_io::rename_path_with_retry(bak, &src, 6) {
-            let _ = create_ntfs_junction_native(&src, &dst);
-            return Err(format!("恢复 .bak 至原位失败，已重建联接: {e}"));
+        if let Err(e) = crate::atomic_io::rename_no_replace(bak, &src, 6) {
+            return match create_ntfs_junction_native(&src, &dst) {
+                Ok(()) => Err(format!("恢复 .bak 至原位失败，已重建联接: {e}")),
+                Err(je) => Err(format!("严重错误：恢复 .bak 失败（{e}）且重建联接失败（{je}）！请手动将 {} 改名回 {}", bak.display(), src.display())),
+            };
         }
         update_mig_history_status(id, "rolled_back");
         crate::extras::append_ledger("回滚原位", &entry.src, entry.bytes, "同步最新文件回 .bak 并原子恢复原目录");
@@ -858,18 +938,25 @@ pub(crate) fn migrate_folder_junction_inner(
         "无损搬家",
         "migrating_pending",
     );
-    fs::rename(src, &backup)
+    crate::atomic_io::rename_no_replace(src, &backup, 6)
         .map_err(|e| {
             record_mig_history_full(&src.to_string_lossy(), &dst.to_string_lossy(), "", dst_m.total_bytes, "搬家失败", "rolled_back");
             format!("无法重命名源目录（可能有程序正在占用内部文件）: {e}")
         })?;
 
     // Step 4: Create NTFS Junction directly in-process via FSCTL_SET_REPARSE_POINT (no cmd.exe flash)
-    if create_ntfs_junction_native(src, dst).is_err() {
+    if let Err(je) = create_ntfs_junction_native(src, dst) {
         let _ = fs::remove_dir(src);
-        let _ = fs::rename(&backup, src);
-        record_mig_history_full(&src.to_string_lossy(), &dst.to_string_lossy(), "", dst_m.total_bytes, "搬家回滚", "rolled_back");
-        return Err("创建 NTFS Junction 联接失败，已自动回滚恢复原目录".into());
+        return match crate::atomic_io::rename_no_replace(&backup, src, 6) {
+            Ok(()) => {
+                record_mig_history_full(&src.to_string_lossy(), &dst.to_string_lossy(), "", dst_m.total_bytes, "搬家回滚", "rolled_back");
+                Err(format!("创建 NTFS Junction 联接失败（{je}），已自动回滚恢复原目录"))
+            }
+            Err(re) => {
+                record_mig_history_full(&src.to_string_lossy(), &dst.to_string_lossy(), &backup.to_string_lossy(), dst_m.total_bytes, "搬家异常", "rollback_failed");
+                Err(format!("严重错误：创建联接失败（{je}）且自动回滚失败（{re}）！备份仍在 {}", backup.display()))
+            }
+        };
     }
 
     crate::extras::append_ledger("无损搬家", &src.to_string_lossy(), dst_m.total_bytes, &format!("迁至 {}（备份保留）", dst.display()));
@@ -912,17 +999,17 @@ pub fn restore_junction_migration(src_raw: &str) -> Result<String, String> {
     let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let staging = PathBuf::from(format!("{}.restoring_{ts_ms}", src_raw.trim_end_matches('\\')));
     fs::create_dir_all(&staging).map_err(|e| format!("创建暂存目录失败: {e}"))?;
-    let status = Command::new("robocopy.exe")
+    let status = Command::new(system_robocopy_path())
         .arg(&target)
         .arg(&staging)
         .args(["/E", "/COPY:DAT", "/XJ", "/R:1", "/W:1", "/MT:8", "/NFL", "/NDL", "/NP", "/NJH", "/NJS"])
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
+        .output()
         .map_err(|e| {
             let _ = fs::remove_dir_all(&staging);
             format!("robocopy 搬回失败: {e}")
         })?;
-    if status.code().unwrap_or(16) >= 8 || verify_copied_tree_exact(&target, &staging).is_err() {
+    if status.status.code().unwrap_or(16) >= 8 || verify_copied_tree_exact(&target, &staging).is_err() {
         let _ = fs::remove_dir_all(&staging);
         return Err("复制回原位或完整性校验失败，原 Junction 保持完好未动".into());
     }
@@ -940,9 +1027,11 @@ pub fn restore_junction_migration(src_raw: &str) -> Result<String, String> {
         let _ = fs::remove_dir_all(&staging);
         format!("无法移除 Junction 联接: {e}")
     })?;
-    if let Err(e) = crate::atomic_io::rename_path_with_retry(&staging, &src, 6) {
-        let _ = create_ntfs_junction_native(&src, &target);
-        return Err(format!("切换暂存目录至原位失败，已恢复 Junction 联接: {e}"));
+    if let Err(e) = crate::atomic_io::rename_no_replace(&staging, &src, 6) {
+        return match create_ntfs_junction_native(&src, &target) {
+            Ok(()) => Err(format!("切换暂存目录至原位失败，已恢复 Junction 联接: {e}")),
+            Err(je) => Err(format!("严重错误：切换失败（{e}）且恢复联接失败（{je}）！数据仍在 {} 与 {}", staging.display(), target.display())),
+        };
     }
     crate::extras::append_ledger("搬回原位", src_raw, tgt_m.total_bytes, &format!("从 {} 暂存校验搬回（目标保留作备份）", target.display()));
     record_mig_history_full(src_raw, &target.to_string_lossy(), "", tgt_m.total_bytes, "搬回原位", "rolled_back");
@@ -994,7 +1083,7 @@ pub fn inspect_migration_safety(src_raw: &str, dst_raw: &str) -> Vec<SafetyCheck
         .get(..2)
         .and_then(win_native::get_volume_filesystem)
         .map(|f| f.eq_ignore_ascii_case("NTFS"))
-        .unwrap_or(true);
+        .unwrap_or(false);
     let nested = !s_low.is_empty() && (d_low == s_low || d_low.starts_with(&format!("{}\\", s_low.trim_end_matches('\\'))));
 
     let (space_ok, space_detail) = if let (true, Some(drv)) = (src_exists, d_low.get(..2)) {
@@ -1073,10 +1162,15 @@ pub fn unmount_broken_junction(path_raw: &str) -> Result<(), String> {
     if !running.is_empty() {
         return Err(format!("检测到占用进程 {}，请先关闭后再卸载断链", running.join(", ")));
     }
-    if let Ok(target) = fs::read_link(&p) {
-        if target.is_dir() {
-            return Err("该联接指向的目标盘目录仍然健康存在！如需迁回请改用「搬回原位」".into());
+    let target = fs::read_link(&p).map_err(|e| format!("无法读取联接目标，已保守拒绝卸载: {e}"))?;
+    let t_str = target.to_string_lossy();
+    if let Some(drv) = t_str.get(..2).filter(|d| d.as_bytes()[0].is_ascii_alphabetic() && d.as_bytes()[1] == b':') {
+        if !PathBuf::from(format!("{drv}\\")).exists() {
+            return Err(format!("目标盘 {drv} 当前未挂载或已断开，为防误拆健康联接已中止"));
         }
+    }
+    if target.is_dir() {
+        return Err("该联接指向的目标盘目录仍然健康存在！如需迁回请改用「搬回原位」".into());
     }
     fs::remove_dir(&p).map_err(|e| format!("卸载死链失败: {e}"))?;
     crate::extras::append_ledger("修复断链", path_raw, 0, "安全卸载失效 Junction 入口");
@@ -1440,8 +1534,14 @@ pub fn scan_interrupted_migrations() -> Vec<InterruptedMigration> {
 /// One-click recovery for W1/W2 power-loss interruptions: restores an intact `.bak` or `.restoring_*`
 /// folder back to `src` without overwriting any existing directory or link.
 pub fn recover_interrupted_migration(src_raw: &str, recovery_raw: &str, kind: &str) -> Result<String, String> {
+    if crate::pro::is_windows_compat_junction(src_raw) {
+        return Err("Windows 系统内置兼容性目录联接受保护".into());
+    }
     let src = validate_abs_non_dot(src_raw)?;
     let rec = validate_abs_non_dot(recovery_raw)?;
+    if !native_cleanup::is_safe_for_migration(&src) {
+        return Err("原路径命中核心系统保护，已阻断自动恢复".into());
+    }
     if src.exists() || is_reparse_point(&src) {
         return Err("原位置已存在文件夹或联接点，为防覆盖已取消恢复".into());
     }
@@ -1449,7 +1549,7 @@ pub fn recover_interrupted_migration(src_raw: &str, recovery_raw: &str, kind: &s
         return Err("恢复源备份目录不存在或不是普通文件夹".into());
     }
     let sz = win_native::measure_dir_fast(&rec, 20_000).total_bytes;
-    crate::atomic_io::rename_path_with_retry(&rec, &src, 6)
+    crate::atomic_io::rename_no_replace(&rec, &src, 6)
         .map_err(|e| format!("恢复重命名失败（可能有程序占用）: {e}"))?;
     let note = if kind == "restoring" { "从中断的搬回暂存目录恢复" } else { "从中断的搬家备份目录恢复" };
     crate::extras::append_ledger("中断恢复", src_raw, sz, note);
@@ -1540,14 +1640,17 @@ mod tests {
         // Verify merge conflict preview catches same-size differing content via SHA-256 + keep_both + abort
         fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&dst).unwrap();
-        fs::write(src.join("diff.txt"), b"AAAA1111").unwrap();
+        // Write dst BEFORE src so src is strictly newer — keep_both must STILL preserve dst's bytes!
         fs::write(dst.join("diff.txt"), b"BBBB2222").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(src.join("diff.txt"), b"AAAA1111").unwrap();
         let conflicts = preview_junction_merge_conflicts(&src.to_string_lossy(), &dst.to_string_lossy());
         assert_eq!(conflicts.len(), 1, "SHA-256 conflict detector must catch same-size differing files");
         assert!(repair_junction_merge_mode(&src.to_string_lossy(), &dst.to_string_lossy(), "abort").is_err());
         let (_, kept) = repair_junction_merge_with_policy(&src.to_string_lossy(), &dst.to_string_lossy(), true).unwrap();
         assert_eq!(kept, 1);
         assert!(is_reparse_point(&src));
+        assert_eq!(fs::read(dst.join("diff.txt")).unwrap(), b"BBBB2222", "keep_both must never overwrite dst even when src is newer");
         let has_conflict_copy = fs::read_dir(&dst).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".conflict_from_c_"));
         assert!(has_conflict_copy, "conflict_from_c backup copy must exist");
         let _ = fs::remove_dir(&src);

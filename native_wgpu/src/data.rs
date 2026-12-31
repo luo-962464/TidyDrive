@@ -12,7 +12,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -60,6 +60,8 @@ extern "system" {
         b_initial_owner: i32,
         lp_name: *const u16,
     ) -> *mut core::ffi::c_void;
+    fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    fn GlobalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn GetLastError() -> u32;
 }
 
@@ -160,9 +162,10 @@ pub fn acquire_single_instance_mutex() -> Option<isize> {
     let w = to_wide_null(r"Local\TidyDriveGlassSingleton");
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, w.as_ptr()) };
     if h.is_null() {
-        return Some(0);
+        return if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { None } else { Some(0) };
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(h) };
         None
     } else {
         Some(h as isize)
@@ -241,20 +244,25 @@ pub fn read_clipboard_text() -> Option<String> {
             CloseClipboard();
             return None;
         }
+        let max_units = (GlobalSize(handle) / 2).min(512 * 1024);
+        if max_units == 0 {
+            CloseClipboard();
+            return None;
+        }
         let ptr = GlobalLock(handle) as *const u16;
         if ptr.is_null() {
             CloseClipboard();
             return None;
         }
         let mut len = 0usize;
-        while len < 4096 && *ptr.add(len) != 0 {
+        while len < max_units && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
-        let text = String::from_utf16_lossy(slice).trim().trim_matches('"').to_string();
+        let text = String::from_utf16_lossy(slice);
         let _ = GlobalUnlock(handle);
         CloseClipboard();
-        if text.is_empty() { None } else { Some(text) }
+        if text.trim().is_empty() { None } else { Some(text) }
     }
 }
 
@@ -273,12 +281,16 @@ pub fn write_clipboard_text(text: &str) -> bool {
         }
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             CloseClipboard();
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
         let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
         CloseClipboard();
         ok
     }

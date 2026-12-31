@@ -61,18 +61,35 @@ fn hardlink_journal_path() -> Option<PathBuf> {
     Some(base.join("hardlink_txn.tsv"))
 }
 
-fn write_hardlink_txn(journal: &Path, dup: &str, tmp_bak: &str, tmp_link: &str) {
+fn record_hardlink_txn(journal: &Path, id: &str, dup: &str, tmp_bak: &str, tmp_link: &str) -> Result<(), String> {
     let line = format!(
-        "{}\t{}\t{}\n",
+        "{}\t{}\t{}\t{}\n",
         dup.replace(['\t', '\r', '\n'], " "),
         tmp_bak.replace(['\t', '\r', '\n'], " "),
-        tmp_link.replace(['\t', '\r', '\n'], " ")
+        tmp_link.replace(['\t', '\r', '\n'], " "),
+        id.replace(['\t', '\r', '\n'], " "),
     );
-    let _ = crate::atomic_io::write_text_atomic(journal, &line);
+    crate::atomic_io::append_line_locked(journal, &line)
 }
 
-fn clear_hardlink_txn(journal: &Path) {
-    let _ = fs::remove_file(journal);
+fn clear_hardlink_txn_by_id(journal: &Path, id: &str) {
+    let _ = crate::atomic_io::with_file_lock(journal, 4000, || {
+        let Ok(txt) = fs::read_to_string(journal) else { return; };
+        let mut keep = String::new();
+        for ln in txt.lines() {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            let row_id = cols.get(3).copied().unwrap_or("");
+            if !row_id.is_empty() && row_id != id {
+                keep.push_str(ln);
+                keep.push('\n');
+            }
+        }
+        if keep.is_empty() {
+            let _ = fs::remove_file(journal);
+        } else {
+            let _ = crate::atomic_io::write_text_atomic(journal, &keep);
+        }
+    });
 }
 
 /// Self-heals interrupted hardlink swaps recorded in `hardlink_txn.tsv` (W3):
@@ -88,7 +105,7 @@ pub fn recover_interrupted_hardlinks_at(journal: &Path) -> usize {
         let bak = Path::new(cols[1]);
         let tmp = Path::new(cols[2]);
         if !dup.exists() && bak.is_file() {
-            if crate::atomic_io::rename_path_with_retry(bak, dup, 5).is_ok() {
+            if crate::atomic_io::rename_no_replace(bak, dup, 5).is_ok() {
                 healed += 1;
                 if tmp.is_file() { let _ = fs::remove_file(tmp); }
             } else {
@@ -123,6 +140,12 @@ pub fn merge_duplicate_hardlink_opts(keep_path: &str, dup_path: &str, exclusions
     }
     if dry_run {
         if !keep.is_file() || !dup.is_file() { return Err("源文件或副本不存在".into()); }
+        if native_cleanup::is_reparse_point_path(keep) || native_cleanup::is_reparse_point_path(dup) {
+            return Err("源文件或副本是软连接/联接点，已拦截硬链合并".into());
+        }
+        if !native_cleanup::is_safe_to_recycle(dup) {
+            return Err("副本路径命中安全保护名单，已拦截".into());
+        }
         let km = fs::metadata(keep).map_err(|e| format!("读取主文件失败: {e}"))?;
         let dm = fs::metadata(dup).map_err(|e| format!("读取副本失败: {e}"))?;
         if km.len() != dm.len() { return Err("文件体积不一致，拒绝硬链接替换".into()); }
@@ -131,14 +154,22 @@ pub fn merge_duplicate_hardlink_opts(keep_path: &str, dup_path: &str, exclusions
         }
         return Ok(dm.len());
     }
-    merge_duplicate_hardlink(keep_path, dup_path)
+    merge_duplicate_hardlink_guarded(keep_path, dup_path, exclusions)
 }
 
+#[allow(dead_code)]
 pub fn merge_duplicate_hardlink(keep_path: &str, dup_path: &str) -> Result<u64, String> {
+    merge_duplicate_hardlink_guarded(keep_path, dup_path, &[])
+}
+
+pub fn merge_duplicate_hardlink_guarded(keep_path: &str, dup_path: &str, exclusions: &[String]) -> Result<u64, String> {
     let keep = Path::new(keep_path);
     let dup = Path::new(dup_path);
     if !keep.is_file() || !dup.is_file() {
         return Err("源文件或副本不存在".into());
+    }
+    if !exclusions.is_empty() && (native_cleanup::hits_user_exclusions(keep, exclusions) || native_cleanup::hits_user_exclusions(dup, exclusions)) {
+        return Err("命中用户保护白名单，已拦截硬链合体".into());
     }
     if native_cleanup::is_reparse_point_path(keep) || native_cleanup::is_reparse_point_path(dup) {
         return Err("源文件或副本是软连接/联接点，已拦截硬链合并".into());
@@ -153,9 +184,14 @@ pub fn merge_duplicate_hardlink(keep_path: &str, dup_path: &str) -> Result<u64, 
     if !native_cleanup::is_safe_to_recycle(dup) {
         return Err("副本路径命中安全保护名单，已拦截".into());
     }
-    let kd = keep_path.get(..2).unwrap_or("").to_lowercase();
-    let dd = dup_path.get(..2).unwrap_or("").to_lowercase();
-    if kd != dd {
+    let kn = native_cleanup::normalize_win_path_strict(keep);
+    let dn = native_cleanup::normalize_win_path_strict(dup);
+    if kn.starts_with(r"\\") || dn.starts_with(r"\\") {
+        return Err("网络 UNC 路径不支持硬链接合体".into());
+    }
+    let kd = kn.get(..2).unwrap_or("");
+    let dd = dn.get(..2).unwrap_or("");
+    if kd.len() != 2 || !kd.as_bytes()[0].is_ascii_alphabetic() || kd != dd {
         return Err("硬链接合体仅支持同一磁盘卷（跨盘请改用回收站）".into());
     }
     if let (Some(ki), Some(di)) = (engine::file_link_identity(keep), engine::file_link_identity(dup)) {
@@ -174,9 +210,14 @@ pub fn merge_duplicate_hardlink(keep_path: &str, dup_path: &str) -> Result<u64, 
     if kh != dh {
         return Err("文件内容 SHA-256 不一致（同大小不同内容），已硬阻断以防丢数据".into());
     }
+    let dm2 = fs::metadata(dup).map_err(|e| format!("复核副本状态失败: {e}"))?;
+    if dm2.len() != dm.len() || dm2.modified().ok() != dm.modified().ok() {
+        return Err("副本在校验期间发生变更，已安全中止硬链合体".into());
+    }
     let saved = dm.len();
     let parent = dup.parent().ok_or("无法获取副本目录")?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let txn_id = format!("hl_{}_{ts}", std::process::id());
     let tmp_link = parent.join(format!(".td_hl_tmp_{ts}"));
     let tmp_bak = parent.join(format!(".td_hl_bak_{ts}"));
 
@@ -186,24 +227,28 @@ pub fn merge_duplicate_hardlink(keep_path: &str, dup_path: &str) -> Result<u64, 
         return Err("CreateHardLinkW 失败（可能非 NTFS 卷或无权限）".into());
     }
 
-    // Move original duplicate aside, record durable WAL journal (W3), swap hardlink in, then clear.
+    // Move original duplicate aside, record durable multi-entry WAL journal (W3), swap hardlink in, then clear.
     let jpath = hardlink_journal_path();
     if let Some(jp) = &jpath {
-        write_hardlink_txn(jp, dup_path, &tmp_bak.to_string_lossy(), &tmp_link.to_string_lossy());
+        let _ = record_hardlink_txn(jp, &txn_id, dup_path, &tmp_bak.to_string_lossy(), &tmp_link.to_string_lossy());
     }
-    if let Err(e) = crate::atomic_io::rename_path_with_retry(dup, &tmp_bak, 6) {
-        if let Some(jp) = &jpath { clear_hardlink_txn(jp); }
+    if let Err(e) = crate::atomic_io::rename_no_replace(dup, &tmp_bak, 6) {
+        if let Some(jp) = &jpath { clear_hardlink_txn_by_id(jp, &txn_id); }
         let _ = fs::remove_file(&tmp_link);
         return Err(format!("无法替换副本（可能被占用）: {e}"));
     }
-    if let Err(e) = crate::atomic_io::rename_path_with_retry(&tmp_link, dup, 6) {
-        let _ = crate::atomic_io::rename_path_with_retry(&tmp_bak, dup, 6);
+    if let Err(e) = crate::atomic_io::rename_no_replace(&tmp_link, dup, 6) {
+        let rb_ok = crate::atomic_io::rename_no_replace(&tmp_bak, dup, 6).is_ok();
         let _ = fs::remove_file(&tmp_link);
-        if let Some(jp) = &jpath { clear_hardlink_txn(jp); }
-        return Err(format!("硬链接原子切换失败，已回滚: {e}"));
+        if rb_ok {
+            if let Some(jp) = &jpath { clear_hardlink_txn_by_id(jp, &txn_id); }
+            return Err(format!("硬链接原子切换失败，已回滚: {e}"));
+        }
+        return Err(format!("严重错误：硬链接切换及回滚均失败（{e}），原文件保留在 {}", tmp_bak.display()));
     }
-    let _ = fs::remove_file(&tmp_bak);
-    if let Some(jp) = &jpath { clear_hardlink_txn(jp); }
+    if fs::remove_file(&tmp_bak).is_ok() {
+        if let Some(jp) = &jpath { clear_hardlink_txn_by_id(jp, &txn_id); }
+    }
     let _ = dm.file_attributes();
     append_ledger("硬链合体", dup_path, saved, "同盘 NTFS 零损合并（SHA-256 已校验）");
     Ok(saved)
@@ -253,7 +298,7 @@ fn unique_dest_path(target_dir: &Path, filename: &str) -> PathBuf {
     cand
 }
 
-pub fn preview_smart_archive_filtered(dir: &Path, exclusions: &[String], min_age_days: u64) -> Vec<ArchiveMove> {
+pub fn preview_smart_archive_filtered_cat(dir: &Path, exclusions: &[String], min_age_days: u64, only_category: Option<&str>) -> Vec<ArchiveMove> {
     let Ok(rd) = fs::read_dir(dir) else { return Vec::new(); };
     let cutoff = if min_age_days > 0 {
         SystemTime::now()
@@ -278,6 +323,9 @@ pub fn preview_smart_archive_filtered(dir: &Path, exclusions: &[String], min_age
         }
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         let cat = archive_bucket(&ext);
+        if only_category.is_some_and(|c| c != cat) {
+            continue;
+        }
         let Ok(meta) = ent.metadata() else { continue; };
         if cutoff < u64::MAX {
             let mt = meta
@@ -294,10 +342,13 @@ pub fn preview_smart_archive_filtered(dir: &Path, exclusions: &[String], min_age
         let dst = unique_dest_path(&dst_dir, &fname);
         plan.push(ArchiveMove { src: p, dst, category: cat, size_bytes: meta.len() });
     }
-    // Sort largest-first AFTER filtering, then cap at 200 items so totals reflect true priorities
     plan.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
     plan.truncate(200);
     plan
+}
+
+pub fn preview_smart_archive_filtered(dir: &Path, exclusions: &[String], min_age_days: u64) -> Vec<ArchiveMove> {
+    preview_smart_archive_filtered_cat(dir, exclusions, min_age_days, None)
 }
 
 #[allow(dead_code)]
@@ -317,10 +368,9 @@ pub fn execute_smart_archive_selected_filtered(
     excluded_srcs: &HashSet<PathBuf>,
     only_category: Option<&str>,
 ) -> Result<(usize, u64, usize), String> {
-    // R-1: enforce user whitelist exclusions and min_age_days at execution time too!
-    let plan: Vec<ArchiveMove> = preview_smart_archive_filtered(dir, exclusions, min_age_days)
+    let plan: Vec<ArchiveMove> = preview_smart_archive_filtered_cat(dir, exclusions, min_age_days, only_category)
         .into_iter()
-        .filter(|m| !excluded_srcs.contains(&m.src) && only_category.is_none_or(|c| m.category == c))
+        .filter(|m| !excluded_srcs.contains(&m.src))
         .collect();
     if plan.is_empty() {
         return Err("没有可归档的已勾选项".into());
@@ -336,26 +386,32 @@ pub fn execute_smart_archive_selected_filtered(
         if let Some(parent) = mv.dst.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let actual_dst = unique_dest_path(
-            mv.dst.parent().unwrap_or(dir),
-            &mv.src.file_name().unwrap_or_default().to_string_lossy(),
-        );
-        match atomic_io::rename_path_with_retry(&mv.src, &actual_dst, 4) {
-            Ok(()) => {
-                moved += 1;
-                total_b = total_b.saturating_add(mv.size_bytes);
-                append_ledger_status(
-                    "智能归档",
-                    &mv.src.to_string_lossy(),
-                    mv.size_bytes,
-                    &format!("dest={}", actual_dst.display()),
-                    "ok",
-                );
+        let mut moved_ok = false;
+        let mut last_err = String::new();
+        let fname = mv.src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut dst_cand = unique_dest_path(mv.dst.parent().unwrap_or(dir), &fname);
+        for _ in 0..5 {
+            match atomic_io::rename_no_replace(&mv.src, &dst_cand, 3) {
+                Ok(()) => { moved_ok = true; break; }
+                Err(e) => {
+                    last_err = e;
+                    dst_cand = unique_dest_path(mv.dst.parent().unwrap_or(dir), &fname);
+                }
             }
-            Err(e) => {
-                skipped += 1;
-                append_ledger_status("智能归档", &mv.src.to_string_lossy(), mv.size_bytes, &e, "error");
-            }
+        }
+        if moved_ok {
+            moved += 1;
+            total_b = total_b.saturating_add(mv.size_bytes);
+            append_ledger_status(
+                "智能归档",
+                &mv.src.to_string_lossy(),
+                mv.size_bytes,
+                &format!("dest={}", dst_cand.display()),
+                "ok",
+            );
+        } else {
+            skipped += 1;
+            append_ledger_status("智能归档", &mv.src.to_string_lossy(), mv.size_bytes, &last_err, "error");
         }
     }
     Ok((moved, total_b, skipped))
@@ -849,7 +905,7 @@ mod tests {
         let journal = base.join("hardlink_txn.tsv");
         fs::write(&bak, b"original-payload").unwrap();
         fs::write(&tmp, b"partial-link").unwrap();
-        write_hardlink_txn(&journal, &dup.to_string_lossy(), &bak.to_string_lossy(), &tmp.to_string_lossy());
+        record_hardlink_txn(&journal, "t1", &dup.to_string_lossy(), &bak.to_string_lossy(), &tmp.to_string_lossy()).unwrap();
 
         assert_eq!(recover_interrupted_hardlinks_at(&journal), 1);
         assert_eq!(fs::read(&dup).unwrap(), b"original-payload");
