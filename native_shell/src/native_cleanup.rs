@@ -165,7 +165,7 @@ pub fn empty_recycle_bin_for(drive: Option<&str>) -> Result<(), String> {
     // SHERB_NOCONFIRMATION (1) | SHERB_NOPROGRESSUI (2) | SHERB_NOSOUND (4) = 7
     let wide_drv: Option<Vec<u16>> = drive.and_then(|d| {
         let trimmed = d.trim().trim_end_matches(&['\\', '/'][..]).to_uppercase();
-        if trimmed.len() == 2 && trimmed.ends_with(':') {
+        if trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.ends_with(':') {
             Some(OsStr::new(&format!("{trimmed}\\")).encode_wide().chain(std::iter::once(0)).collect())
         } else {
             None
@@ -1528,11 +1528,179 @@ pub fn dir_contains_newer_file_pub(dir: &Path, cutoff_ts: u64, limit: usize) -> 
     dir_contains_newer_file(dir, cutoff_ts, limit)
 }
 
+fn recycle_batch_via_ifileoperation(paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let hr_co = CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4);
+        let need_uninit = hr_co == 0 || hr_co == 1;
+        struct CoGuard(bool);
+        impl Drop for CoGuard {
+            fn drop(&mut self) {
+                if self.0 { unsafe { CoUninitialize(); } }
+            }
+        }
+        let _co = CoGuard(need_uninit);
+
+        let mut p_op: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr_inst = CoCreateInstance(&CLSID_FILE_OPERATION, std::ptr::null_mut(), 23, &IID_IFILE_OPERATION, &mut p_op);
+        if hr_inst < 0 || p_op.is_null() {
+            return Err("系统回收站 COM 接口不可用，已安全中止（防止误走永久删除）".into());
+        }
+        struct OpGuard(*mut core::ffi::c_void);
+        impl Drop for OpGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let vtbl = (*(self.0 as *const ComInterface)).vtbl;
+                        ((*vtbl).release)(self.0);
+                    }
+                }
+            }
+        }
+        let op = OpGuard(p_op);
+        let vtbl = (*(op.0 as *const ComInterface)).vtbl;
+        let flags: u32 = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u32
+            | FOFX_RECYCLEONDELETE
+            | FOFX_ADDUNDORECORD
+            | FOFX_EARLYFAILURE;
+        let hr_fl = ((*vtbl).set_operation_flags)(op.0, flags);
+        if hr_fl < 0 {
+            return Err(format!("设置回收站操作标志失败 (hr=0x{hr_fl:08x})"));
+        }
+        for raw in paths {
+            let wide: Vec<u16> = OsStr::new(raw).encode_wide().chain(std::iter::once(0)).collect();
+            let mut p_item: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hr_it = SHCreateItemFromParsingName(wide.as_ptr(), std::ptr::null_mut(), &IID_ISHELL_ITEM, &mut p_item);
+            if hr_it < 0 || p_item.is_null() {
+                return Err(format!("无法定位待回收项目 (hr=0x{hr_it:08x})"));
+            }
+            let hr_del = ((*vtbl).delete_item)(op.0, p_item, std::ptr::null_mut());
+            let ivtbl = (*(p_item as *const ShellItemInterface)).vtbl;
+            ((*ivtbl).release)(p_item);
+            if hr_del < 0 {
+                return Err(format!("加入回收队列失败 (hr=0x{hr_del:08x})"));
+            }
+        }
+        let hr_perf = ((*vtbl).perform_operations)(op.0);
+        let mut aborted: i32 = 0;
+        let _ = ((*vtbl).get_any_operations_aborted)(op.0, &mut aborted);
+        if hr_perf >= 0 && aborted == 0 {
+            Ok(())
+        } else {
+            Err(format!("批量回收部分受阻 (hr=0x{hr_perf:08x}, aborted={aborted})"))
+        }
+    }
+}
+
+struct RecycleBatchPolicyCache {
+    fixed_drives: Vec<String>,
+    policies: std::collections::HashMap<String, (bool, u64, u64)>, // drv -> (nuke, cap_bytes, projected_used_bytes)
+}
+
+impl RecycleBatchPolicyCache {
+    fn new(touched_drives: &[String]) -> Self {
+        let fixed_drives = win_native::list_fixed_drives();
+        let mut policies = std::collections::HashMap::new();
+        for pol in inspect_recycle_bin_policy(touched_drives) {
+            let cap_bytes = (pol.max_capacity_mb as u64).saturating_mul(1024 * 1024);
+            let cur_bytes = win_native::query_recycle_bin(Some(&pol.drive)).map(|q| q.bytes).unwrap_or(0);
+            policies.insert(pol.drive.to_uppercase(), (pol.nuke_on_delete, cap_bytes, cur_bytes));
+        }
+        Self { fixed_drives, policies }
+    }
+
+    fn check_and_reserve(&mut self, clean_raw: &str, est_bytes: u64) -> Result<(), String> {
+        let norm = normalize_win_path_strict(Path::new(clean_raw));
+        if !(norm.len() >= 3 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':') {
+            return Err("仅允许回收本机固定盘符路径".into());
+        }
+        let drv = norm[..2].to_uppercase();
+        if !self.fixed_drives.iter().any(|d| d.eq_ignore_ascii_case(&drv)) {
+            return Err(format!("{drv} 不是本机固定硬盘（U 盘/网络盘可能无回收站，为防永久抹除已拦截）"));
+        }
+        let entry = self.policies.entry(drv.clone()).or_insert_with(|| {
+            let pol = inspect_recycle_bin_policy(std::slice::from_ref(&drv)).into_iter().next();
+            let nuke = pol.as_ref().is_some_and(|p| p.nuke_on_delete);
+            let cap = pol.map(|p| (p.max_capacity_mb as u64).saturating_mul(1024 * 1024)).unwrap_or(0);
+            let cur = win_native::query_recycle_bin(Some(&drv)).map(|q| q.bytes).unwrap_or(0);
+            (nuke, cap, cur)
+        });
+        if entry.0 {
+            return Err(format!("{drv} 盘回收站已设为「直接删除不经回收站」，为防永久抹除已拦截"));
+        }
+        if entry.1 > 0 {
+            let cap_mb = entry.1 / (1024 * 1024);
+            if est_bytes > entry.1 {
+                return Err(format!("目标大小超出 {drv} 盘回收站上限（{cap_mb} MB），系统会跳过回收站直接抹除，已安全拦截"));
+            }
+            if entry.2.saturating_add(est_bytes) > entry.1 {
+                let used_mb = entry.2 / (1024 * 1024);
+                let add_mb = est_bytes / (1024 * 1024);
+                return Err(format!("{drv} 盘回收站已占 {used_mb} MB + 本次 {add_mb} MB 超出上限 {cap_mb} MB（可能挤掉旧回收站项目），请先核对或清理回收站"));
+            }
+            entry.2 = entry.2.saturating_add(est_bytes);
+        }
+        Ok(())
+    }
+}
+
+fn flush_recycle_batch(
+    batch: &mut Vec<(String, u64)>,
+    moved_count: &mut usize,
+    recycled_bytes: &mut u64,
+    skipped: &mut Vec<(String, String)>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let items: Vec<(String, u64)> = std::mem::take(batch);
+    if items.len() == 1 {
+        let (path, est) = &items[0];
+        match try_recycle_via_ifileoperation(path) {
+            Some(Ok(())) => {
+                *moved_count += 1;
+                *recycled_bytes = recycled_bytes.saturating_add(*est);
+            }
+            Some(Err(e)) => skipped.push((path.clone(), e)),
+            None => skipped.push((path.clone(), "系统回收站 COM 接口不可用，已安全中止（防止误走永久删除）".into())),
+        }
+        return;
+    }
+    let raw_paths: Vec<String> = items.iter().map(|(p, _)| p.clone()).collect();
+    if recycle_batch_via_ifileoperation(&raw_paths).is_ok() {
+        *moved_count += items.len();
+        for (_, b) in items {
+            *recycled_bytes = recycled_bytes.saturating_add(b);
+        }
+        return;
+    }
+    // Partial failure fallback: retry individually on one STA check so healthy siblings succeed and locked items report clearly.
+    for (p, est) in items {
+        if !Path::new(&p).exists() && !is_reparse_point_attr(Path::new(&p)) {
+            *moved_count += 1;
+            *recycled_bytes = recycled_bytes.saturating_add(est);
+            continue;
+        }
+        match try_recycle_via_ifileoperation(&p) {
+            Some(Ok(())) => {
+                *moved_count += 1;
+                *recycled_bytes = recycled_bytes.saturating_add(est);
+            }
+            Some(Err(e)) => skipped.push((p, e)),
+            None => skipped.push((p, "系统回收站 COM 接口不可用，已安全中止（防止误走永久删除）".into())),
+        }
+    }
+}
+
 fn dir_contains_newer_file(dir: &Path, cutoff_ts: u64, limit: usize) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     let mut visited = 0usize;
     while let Some(cur) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&cur) else { continue; };
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            return true; // fail-closed: preserve directory if unreadable
+        };
         for ent in rd.flatten() {
             visited += 1;
             if visited >= limit {
@@ -1568,11 +1736,60 @@ fn parse_aged_days(action: &str) -> Option<u64> {
     action.strip_prefix("clean_children_aged:").and_then(|s| s.parse::<u64>().ok())
 }
 
+fn queue_or_dry_run_recycle(
+    raw_path: &str,
+    dry_run: bool,
+    policy_cache: &mut RecycleBatchPolicyCache,
+    pending_batch: &mut Vec<(String, u64)>,
+    moved_count: &mut usize,
+    recycled_bytes: &mut u64,
+    skipped: &mut Vec<(String, String)>,
+) {
+    let clean_raw = prepare_recycle_path(raw_path);
+    let p = PathBuf::from(&clean_raw);
+    if !p.exists() && !is_reparse_point_attr(&p) {
+        skipped.push((raw_path.to_string(), "路径不存在".to_string()));
+        return;
+    }
+    if is_reparse_point_attr(&p) || contains_nested_reparse_point(&p) {
+        skipped.push((raw_path.to_string(), "包含或自身为 NTFS 软连接/联接点，已拦截以防误伤目标盘".to_string()));
+        return;
+    }
+    if is_cloud_placeholder(&p) {
+        skipped.push((raw_path.to_string(), "OneDrive/云盘未下载占位文件，已跳过防误删".to_string()));
+        return;
+    }
+    if is_game_or_program_asset_blocked(&p) {
+        skipped.push((raw_path.to_string(), "命中游戏库/已安装软件保护，已硬阻断回收".to_string()));
+        return;
+    }
+    if !is_safe_to_recycle(&p) {
+        skipped.push((raw_path.to_string(), "命中安全保护名单，已硬阻断".to_string()));
+        return;
+    }
+    let est = measure_target_bytes(&p);
+    if dry_run {
+        *moved_count += 1;
+        *recycled_bytes = recycled_bytes.saturating_add(est);
+        return;
+    }
+    if let Err(reason) = policy_cache.check_and_reserve(&clean_raw, est) {
+        skipped.push((raw_path.to_string(), reason));
+        return;
+    }
+    pending_batch.push((clean_raw, est));
+    if pending_batch.len() >= 128 {
+        flush_recycle_batch(pending_batch, moved_count, recycled_bytes, skipped);
+    }
+}
+
 fn recycle_dir_children_safe(
     dir: &Path,
     exclusions: &[String],
     cutoff_ts: u64,
     dry_run: bool,
+    policy_cache: &mut RecycleBatchPolicyCache,
+    pending_batch: &mut Vec<(String, u64)>,
     moved_count: &mut usize,
     recycled_bytes: &mut u64,
     skipped: &mut Vec<(String, String)>,
@@ -1592,17 +1809,11 @@ fn recycle_dir_children_safe(
             continue;
         }
         if is_l3_protected_path(&child) {
-            if child.is_dir() {
-                // Only skip or recurse safely; L3 roots and descendants are always hard-protected
-                skipped.push((child_str, "命中 L3 高风险保护规则，已硬阻断".to_string()));
-                continue;
-            }
             skipped.push((child_str, "命中 L3 高风险保护规则，已硬阻断".to_string()));
             continue;
         }
         if child.is_dir() && contains_excluded_descendant(&child, exclusions) {
-            // Recurse into subdirectory so excluded descendants survive while disposable siblings are recycled
-            recycle_dir_children_safe(&child, exclusions, cutoff_ts, dry_run, moved_count, recycled_bytes, skipped);
+            recycle_dir_children_safe(&child, exclusions, cutoff_ts, dry_run, policy_cache, pending_batch, moved_count, recycled_bytes, skipped);
             continue;
         }
         if cutoff_ts < u64::MAX {
@@ -1622,18 +1833,7 @@ fn recycle_dir_children_safe(
             skipped.push((child_str, "命中安全保护名单或嵌套软连接，已硬阻断".to_string()));
             continue;
         }
-        if dry_run {
-            *moved_count += 1;
-            *recycled_bytes = recycled_bytes.saturating_add(measure_target_bytes(&child));
-        } else {
-            match recycle_one_path(&child_str) {
-                Ok(b) => {
-                    *moved_count += 1;
-                    *recycled_bytes = recycled_bytes.saturating_add(b);
-                }
-                Err(reason) => skipped.push((child_str, reason)),
-            }
-        }
+        queue_or_dry_run_recycle(&child_str, dry_run, policy_cache, pending_batch, moved_count, recycled_bytes, skipped);
     }
 }
 
@@ -1641,6 +1841,7 @@ pub fn execute_cleanup_items_with_exclusions(items: &[CleanupItem], exclusions: 
     let mut moved_count = 0usize;
     let mut recycled_bytes = 0u64;
     let mut skipped: Vec<(String, String)> = Vec::new();
+    let mut pending_batch: Vec<(String, u64)> = Vec::new();
 
     // Collect affected drives for post-cleanup recycle verification & volume free delta
     let mut touched_drives: Vec<String> = Vec::new();
@@ -1653,6 +1854,7 @@ pub fn execute_cleanup_items_with_exclusions(items: &[CleanupItem], exclusions: 
             }
         }
     }
+    let mut policy_cache = RecycleBatchPolicyCache::new(&touched_drives);
     let rb_per_drive_before: Vec<(String, u64, u64)> = if !dry_run {
         touched_drives
             .iter()
@@ -1716,27 +1918,11 @@ pub fn execute_cleanup_items_with_exclusions(items: &[CleanupItem], exclusions: 
                     continue;
                 }
                 let child_str = child.to_string_lossy().into_owned();
-                if hits_user_exclusions(&child, exclusions)
-                    || !is_safe_to_recycle(&child)
-                    || is_game_or_program_asset_blocked(&child)
-                    || is_cloud_placeholder(&child)
-                    || contains_nested_reparse_point(&child)
-                {
-                    skipped.push((child_str, "命中保护名单/白名单/云占位符或嵌套联接".to_string()));
+                if hits_user_exclusions(&child, exclusions) {
+                    skipped.push((child_str, "命中用户保护白名单，已跳过".to_string()));
                     continue;
                 }
-                if dry_run {
-                    moved_count += 1;
-                    recycled_bytes = recycled_bytes.saturating_add(measure_target_bytes(&child));
-                } else {
-                    match recycle_one_path(&child_str) {
-                        Ok(b) => {
-                            moved_count += 1;
-                            recycled_bytes = recycled_bytes.saturating_add(b);
-                        }
-                        Err(reason) => skipped.push((child_str, reason)),
-                    }
-                }
+                queue_or_dry_run_recycle(&child_str, dry_run, &mut policy_cache, &mut pending_batch, &mut moved_count, &mut recycled_bytes, &mut skipped);
             }
             continue;
         }
@@ -1756,30 +1942,24 @@ pub fn execute_cleanup_items_with_exclusions(items: &[CleanupItem], exclusions: 
                 exclusions,
                 cutoff_ts,
                 dry_run,
+                &mut policy_cache,
+                &mut pending_batch,
                 &mut moved_count,
                 &mut recycled_bytes,
                 &mut skipped,
             );
         } else if item.action == "clean_file" {
             if p.is_dir() && contains_excluded_descendant(&p, exclusions) {
-                recycle_dir_children_safe(&p, exclusions, u64::MAX, dry_run, &mut moved_count, &mut recycled_bytes, &mut skipped);
-            } else if contains_nested_reparse_point(&p) {
-                skipped.push((item.path.clone(), "包含嵌套软连接/联接点，已安全阻断".to_string()));
-            } else if dry_run {
-                moved_count += 1;
-                recycled_bytes = recycled_bytes.saturating_add(measure_target_bytes(&p));
+                recycle_dir_children_safe(&p, exclusions, u64::MAX, dry_run, &mut policy_cache, &mut pending_batch, &mut moved_count, &mut recycled_bytes, &mut skipped);
             } else {
-                match recycle_one_path(&item.path) {
-                    Ok(b) => {
-                        moved_count += 1;
-                        recycled_bytes = recycled_bytes.saturating_add(b);
-                    }
-                    Err(reason) => skipped.push((item.path.clone(), reason)),
-                }
+                queue_or_dry_run_recycle(&item.path, dry_run, &mut policy_cache, &mut pending_batch, &mut moved_count, &mut recycled_bytes, &mut skipped);
             }
         } else {
             skipped.push((item.path.clone(), format!("未知清理动作 {}，已安全跳过", item.action)));
         }
+    }
+    if !dry_run {
+        flush_recycle_batch(&mut pending_batch, &mut moved_count, &mut recycled_bytes, &mut skipped);
     }
 
     let (item_delta, byte_delta, recycle_verified, volume_free_deltas) = if !dry_run && moved_count > 0 {

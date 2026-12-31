@@ -43,11 +43,18 @@ const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
 
 const MFT_FLAG_IN_USE: u16 = 0x0001;
 const MFT_FLAG_DIRECTORY: u16 = 0x0002;
+const ATTR_STD_INFO: u32 = 0x10;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 const ROOT_FRN: u64 = 5;
 const FIRST_USER_FRN: u64 = 24;
+
+#[inline]
+fn filetime_to_unix_secs(ft: u64) -> u64 {
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    ft.saturating_sub(EPOCH_DIFF_100NS) / 10_000_000
+}
 
 #[link(name = "shell32")]
 extern "system" {
@@ -298,18 +305,19 @@ pub struct ParsedMftRecord {
     pub is_dir: bool,
     pub name: String,
     pub size_bytes: u64,
+    pub mtime_secs: u64,
     pub data_runs: Vec<(Option<i64>, u64)>,
 }
 
-pub fn apply_usa_fixup(raw: &[u8], sector_size: usize) -> Option<Vec<u8>> {
-    if raw.len() < 48 || &raw[..4] != b"FILE" || sector_size < 512 {
-        return None;
+/// Zero-allocation in-place NTFS Update Sequence Array (USA) fixup.
+pub fn apply_usa_fixup_in_place(buf: &mut [u8], sector_size: usize) -> bool {
+    if buf.len() < 48 || &buf[..4] != b"FILE" || sector_size < 512 {
+        return false;
     }
-    let mut buf = raw.to_vec();
     let usa_off = u16::from_le_bytes([buf[4], buf[5]]) as usize;
     let usa_cnt = u16::from_le_bytes([buf[6], buf[7]]) as usize;
     if usa_cnt < 2 || usa_off < 42 || usa_off + usa_cnt * 2 > buf.len() {
-        return Some(buf);
+        return true;
     }
     let usn0 = buf[usa_off];
     let usn1 = buf[usa_off + 1];
@@ -320,13 +328,19 @@ pub fn apply_usa_fixup(raw: &[u8], sector_size: usize) -> Option<Vec<u8>> {
             break;
         }
         if buf[tail] != usn0 || buf[tail + 1] != usn1 {
-            return None;
+            return false;
         }
         let fix = usa_off + idx * 2;
         buf[tail] = buf[fix];
         buf[tail + 1] = buf[fix + 1];
     }
-    Some(buf)
+    true
+}
+
+#[allow(dead_code)]
+pub fn apply_usa_fixup(raw: &[u8], sector_size: usize) -> Option<Vec<u8>> {
+    let mut buf = raw.to_vec();
+    if apply_usa_fixup_in_place(&mut buf, sector_size) { Some(buf) } else { None }
 }
 
 pub fn parse_ntfs_data_runs(run_bytes: &[u8]) -> Vec<(Option<i64>, u64)> {
@@ -365,9 +379,8 @@ pub fn parse_ntfs_data_runs(run_bytes: &[u8]) -> Vec<(Option<i64>, u64)> {
     runs
 }
 
-pub fn parse_mft_record(raw: &[u8], sector_size: usize, fallback_frn: u64, need_runs: bool) -> Option<ParsedMftRecord> {
-    let buf = apply_usa_fixup(raw, sector_size)?;
-    if buf.len() < 48 {
+pub fn parse_mft_record_in_place(buf: &mut [u8], sector_size: usize, fallback_frn: u64, need_runs: bool) -> Option<ParsedMftRecord> {
+    if !apply_usa_fixup_in_place(buf, sector_size) || buf.len() < 48 {
         return None;
     }
     let first_attr = u16::from_le_bytes([buf[20], buf[21]]) as usize;
@@ -386,6 +399,7 @@ pub fn parse_mft_record(raw: &[u8], sector_size: usize, fallback_frn: u64, need_
     let mut best_rank = 99u8;
     let mut parent_frn = 0u64;
     let mut fn_real = 0u64;
+    let mut mtime_secs = 0u64;
     let mut data_real: Option<u64> = None;
     let mut data_runs = Vec::new();
 
@@ -399,7 +413,15 @@ pub fn parse_mft_record(raw: &[u8], sector_size: usize, fallback_frn: u64, need_
         let non_res = buf[off + 8];
         let name_len = buf[off + 9];
 
-        if atype == ATTR_FILE_NAME && non_res == 0 && off + 24 <= buf.len() {
+        if atype == ATTR_STD_INFO && non_res == 0 && off + 24 <= buf.len() {
+            let vlen = u32::from_le_bytes(buf[off + 16..off + 20].try_into().ok()?) as usize;
+            let voff = u16::from_le_bytes(buf[off + 20..off + 22].try_into().ok()?) as usize;
+            let vpos = off + voff;
+            if vlen >= 16 && vpos + 16 <= off + alen {
+                let ft = u64::from_le_bytes(buf[vpos + 8..vpos + 16].try_into().ok()?);
+                mtime_secs = filetime_to_unix_secs(ft);
+            }
+        } else if atype == ATTR_FILE_NAME && non_res == 0 && off + 24 <= buf.len() {
             let vlen = u32::from_le_bytes(buf[off + 16..off + 20].try_into().ok()?) as usize;
             let voff = u16::from_le_bytes(buf[off + 20..off + 22].try_into().ok()?) as usize;
             let vpos = off + voff;
@@ -422,6 +444,10 @@ pub fn parse_mft_record(raw: &[u8], sector_size: usize, fallback_frn: u64, need_
                         best_rank = rank;
                         parent_frn = p_ref;
                         fn_real = real_sz;
+                        if mtime_secs == 0 {
+                            let ft = u64::from_le_bytes(buf[vpos + 16..vpos + 24].try_into().unwrap_or([0; 8]));
+                            mtime_secs = filetime_to_unix_secs(ft);
+                        }
                     }
                 }
             }
@@ -434,7 +460,6 @@ pub fn parse_mft_record(raw: &[u8], sector_size: usize, fallback_frn: u64, need_
                 let run_off = u16::from_le_bytes(buf[off + 32..off + 34].try_into().ok()?) as usize;
                 let alloc_sz = u64::from_le_bytes(buf[off + 40..off + 48].try_into().ok()?);
                 let real_sz = u64::from_le_bytes(buf[off + 48..off + 56].try_into().ok()?);
-                // Clamp sparse files (VHDX, sparse disks) to allocated bytes (including 0-allocated sparse files!)
                 let effective = if (attr_flags & 0x8000) != 0 {
                     real_sz.min(alloc_sz)
                 } else {
@@ -458,8 +483,14 @@ pub fn parse_mft_record(raw: &[u8], sector_size: usize, fallback_frn: u64, need_
         is_dir,
         name: best_name,
         size_bytes: if is_dir { 0 } else { data_real.unwrap_or(fn_real) },
+        mtime_secs,
         data_runs,
     })
+}
+
+pub fn parse_mft_record(raw: &[u8], sector_size: usize, fallback_frn: u64, need_runs: bool) -> Option<ParsedMftRecord> {
+    let mut buf = raw.to_vec();
+    parse_mft_record_in_place(&mut buf, sector_size, fallback_frn, need_runs)
 }
 
 #[allow(dead_code)]
@@ -470,6 +501,8 @@ pub struct MftVolumeIndex {
     pub breakdown: DriveBreakdown,
     pub large_files: Vec<LargeFileItem>,
     pub index_entries: Vec<crate::store::IndexedEntry>,
+    pub arena: Option<crate::arena_index::ArenaTree>,
+    pub usn_journal: Option<(u64, i64)>,
 }
 
 /// Streams raw `$MFT` on NTFS drive (requires Admin UAC elevation) and computes near-100% breakdown.
@@ -480,6 +513,11 @@ pub fn scan_drive_mft(drive: &str) -> Result<MftVolumeIndex, String> {
     let t0 = Instant::now();
     let d = drive.trim().trim_end_matches(&['\\', '/'][..]).to_uppercase();
     let drv_norm = if d.ends_with(':') { d } else { format!("{d}:") };
+    // Snapshot USN journal cursor BEFORE reading $MFT so any writes mid-scan replay safely on next delta sync!
+    let pre_usn = {
+        let u = query_usn_status(&drv_norm);
+        if u.active && u.journal_id > 0 { Some((u.journal_id, u.next_usn)) } else { None }
+    };
     let vol_stats = win_native::get_volume_stats(&drv_norm).ok_or("读取卷容量失败")?;
     let vol_path = format!(r"\\.\{drv_norm}");
     let wp = to_wide(&vol_path);
@@ -554,84 +592,96 @@ pub fn scan_drive_mft(drive: &str) -> Result<MftVolumeIndex, String> {
     }
 
     let est_records = (mft_valid_len / bytes_per_record as u64).min(4_000_000) as usize;
-    let mut dirs: Vec<Option<(u32, String)>> = vec![None; est_records.max(64)];
-    let mut files: Vec<(u32, u64, String)> = Vec::with_capacity(est_records / 2);
+    let mut dirs: Vec<Option<(u32, u64, String)>> = vec![None; est_records.max(64)];
+    let mut files: Vec<(u64, u32, u64, u64, String)> = Vec::with_capacity(est_records / 2);
 
-    let chunk_bytes = ((16 * 1024 * 1024) / bytes_per_record).max(1) * bytes_per_record;
-    let mut io_buf = vec![0u8; chunk_bytes];
+    // 32 MB double-buffered sequential reader overlaps disk I/O with parallel in-place USA fixup parsing.
+    let chunk_bytes = ((32 * 1024 * 1024) / bytes_per_record).max(1) * bytes_per_record;
     let mut rem_valid = mft_valid_len;
     let mut frn_cursor: u64 = 0;
     let mut record_count: u64 = 0;
-
-    for (lcn_opt, cl_count) in runs {
-        if rem_valid == 0 {
-            break;
-        }
-        let run_bytes = (cl_count * bytes_per_cluster).min(rem_valid);
-        let Some(lcn) = lcn_opt else {
-            frn_cursor += run_bytes / bytes_per_record as u64;
-            rem_valid -= run_bytes;
-            continue;
-        };
-        let mut disk_off = (lcn as u64 * bytes_per_cluster) as i64;
-        let mut run_rem = run_bytes;
-        while run_rem > 0 {
-            let to_read = (run_rem as usize).min(chunk_bytes);
-            let aligned = (to_read / bytes_per_sector) * bytes_per_sector;
-            if aligned < bytes_per_record {
-                break;
+    let h_usize = h as usize;
+    let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize, u64)>(1);
+    let (empty_tx, empty_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    let _ = empty_tx.send(vec![0u8; chunk_bytes]);
+    let _ = empty_tx.send(vec![0u8; chunk_bytes]);
+    let reader_runs = runs.clone();
+    std::thread::scope(|outer| {
+        let reader_handle = outer.spawn(move || {
+            let h_rd = h_usize as *mut core::ffi::c_void;
+            let mut rem_v = rem_valid;
+            let mut cur_frn = frn_cursor;
+            for (lcn_opt, cl_count) in reader_runs {
+                if rem_v == 0 { break; }
+                let run_bytes = (cl_count * bytes_per_cluster).min(rem_v);
+                let Some(lcn) = lcn_opt else {
+                    cur_frn += run_bytes / bytes_per_record as u64;
+                    rem_v -= run_bytes;
+                    continue;
+                };
+                let mut disk_off = (lcn as u64 * bytes_per_cluster) as i64;
+                let mut run_rem = run_bytes;
+                while run_rem > 0 {
+                    let to_read = (run_rem as usize).min(chunk_bytes);
+                    let aligned = (to_read / bytes_per_sector) * bytes_per_sector;
+                    if aligned < bytes_per_record { break; }
+                    let Ok(mut buf) = empty_rx.recv() else { return; };
+                    let mut new_pos: i64 = 0;
+                    if unsafe { SetFilePointerEx(h_rd, disk_off, &mut new_pos, FILE_BEGIN) } == 0 { break; }
+                    let mut did_read: u32 = 0;
+                    if unsafe { ReadFile(h_rd, buf.as_mut_ptr(), aligned as u32, &mut did_read, std::ptr::null_mut()) } == 0 || did_read == 0 {
+                        break;
+                    }
+                    let recs = (did_read as usize) / bytes_per_record;
+                    if full_tx.send((buf, recs, cur_frn)).is_err() { return; }
+                    cur_frn += recs as u64;
+                    disk_off += did_read as i64;
+                    run_rem = run_rem.saturating_sub(did_read as u64);
+                    rem_v = rem_v.saturating_sub(did_read as u64);
+                }
             }
-            let mut new_pos: i64 = 0;
-            if unsafe { SetFilePointerEx(h, disk_off, &mut new_pos, FILE_BEGIN) } == 0 {
-                break;
-            }
-            let mut did_read: u32 = 0;
-            if unsafe { ReadFile(h, io_buf.as_mut_ptr(), aligned as u32, &mut did_read, std::ptr::null_mut()) } == 0 || did_read == 0 {
-                break;
-            }
-            let recs_in_chunk = (did_read as usize) / bytes_per_record;
-            // Layer 1 parallel slice parse on 16 MB bulk sequential $MFT buffers (zero mutex contention!)
+        });
+        while let Ok((mut io_buf, recs_in_chunk, base_chunk_frn)) = full_rx.recv() {
             let n_workers = if recs_in_chunk >= 4096 { 4usize } else { 1usize };
             if n_workers == 1 {
                 for r_idx in 0..recs_in_chunk {
-                    let slice = &io_buf[r_idx * bytes_per_record..(r_idx + 1) * bytes_per_record];
-                    let fallback = frn_cursor + r_idx as u64;
-                    if let Some(rec) = parse_mft_record(slice, bytes_per_sector, fallback, false) {
+                    let slice = &mut io_buf[r_idx * bytes_per_record..(r_idx + 1) * bytes_per_record];
+                    if let Some(rec) = parse_mft_record_in_place(slice, bytes_per_sector, base_chunk_frn + r_idx as u64, false) {
                         record_count += 1;
                         let idx = rec.frn as usize;
                         if rec.is_dir {
-                            if idx >= dirs.len() {
-                                dirs.resize(idx + 4096, None);
-                            }
-                            dirs[idx] = Some((rec.parent_frn as u32, rec.name));
+                            if idx >= dirs.len() { dirs.resize(idx + 4096, None); }
+                            dirs[idx] = Some((rec.parent_frn as u32, rec.mtime_secs, rec.name));
                         } else if rec.frn >= FIRST_USER_FRN || rec.name.eq_ignore_ascii_case("pagefile.sys") || rec.name.eq_ignore_ascii_case("swapfile.sys") || rec.name.eq_ignore_ascii_case("hiberfil.sys") {
-                            files.push((rec.parent_frn as u32, rec.size_bytes, rec.name));
+                            files.push((rec.frn, rec.parent_frn as u32, rec.size_bytes, rec.mtime_secs, rec.name));
                         }
                     }
                 }
             } else {
                 let per_w = recs_in_chunk.div_ceil(n_workers);
-                let chunk_slice = &io_buf[..recs_in_chunk * bytes_per_record];
-                let parts: Vec<(u64, Vec<(usize, u32, String)>, Vec<(u32, u64, String)>)> = std::thread::scope(|sc| {
+                let chunk_slice = &mut io_buf[..recs_in_chunk * bytes_per_record];
+                let parts: Vec<(u64, Vec<(usize, u32, u64, String)>, Vec<(u64, u32, u64, u64, String)>)> = std::thread::scope(|sc| {
                     let mut handles = Vec::with_capacity(n_workers);
-                    for wi in 0..n_workers {
-                        let start_r = wi * per_w;
-                        if start_r >= recs_in_chunk { break; }
-                        let end_r = (start_r + per_w).min(recs_in_chunk);
-                        let sub = &chunk_slice[start_r * bytes_per_record..end_r * bytes_per_record];
-                        let base_frn = frn_cursor + start_r as u64;
+                    let mut rest = chunk_slice;
+                    let mut cur_start = 0usize;
+                    while !rest.is_empty() {
+                        let take_r = per_w.min(recs_in_chunk - cur_start);
+                        let (sub, tail) = rest.split_at_mut(take_r * bytes_per_record);
+                        rest = tail;
+                        let base_frn = base_chunk_frn + cur_start as u64;
+                        cur_start += take_r;
                         handles.push(sc.spawn(move || {
                             let mut rc_n = 0u64;
                             let mut d_local = Vec::new();
                             let mut f_local = Vec::new();
-                            for r_idx in 0..(end_r - start_r) {
-                                let slice = &sub[r_idx * bytes_per_record..(r_idx + 1) * bytes_per_record];
-                                if let Some(rec) = parse_mft_record(slice, bytes_per_sector, base_frn + r_idx as u64, false) {
+                            for r_idx in 0..take_r {
+                                let slice = &mut sub[r_idx * bytes_per_record..(r_idx + 1) * bytes_per_record];
+                                if let Some(rec) = parse_mft_record_in_place(slice, bytes_per_sector, base_frn + r_idx as u64, false) {
                                     rc_n += 1;
                                     if rec.is_dir {
-                                        d_local.push((rec.frn as usize, rec.parent_frn as u32, rec.name));
+                                        d_local.push((rec.frn as usize, rec.parent_frn as u32, rec.mtime_secs, rec.name));
                                     } else if rec.frn >= FIRST_USER_FRN || rec.name.eq_ignore_ascii_case("pagefile.sys") || rec.name.eq_ignore_ascii_case("swapfile.sys") || rec.name.eq_ignore_ascii_case("hiberfil.sys") {
-                                        f_local.push((rec.parent_frn as u32, rec.size_bytes, rec.name));
+                                        f_local.push((rec.frn, rec.parent_frn as u32, rec.size_bytes, rec.mtime_secs, rec.name));
                                     }
                                 }
                             }
@@ -642,21 +692,18 @@ pub fn scan_drive_mft(drive: &str) -> Result<MftVolumeIndex, String> {
                 });
                 for (rc_n, d_local, f_local) in parts {
                     record_count += rc_n;
-                    for (idx, pfrn, nm) in d_local {
-                        if idx >= dirs.len() {
-                            dirs.resize(idx + 4096, None);
-                        }
-                        dirs[idx] = Some((pfrn, nm));
+                    for (idx, pfrn, mt, nm) in d_local {
+                        if idx >= dirs.len() { dirs.resize(idx + 4096, None); }
+                        dirs[idx] = Some((pfrn, mt, nm));
                     }
                     files.extend(f_local);
                 }
             }
-            frn_cursor += recs_in_chunk as u64;
-            disk_off += did_read as i64;
-            run_rem = run_rem.saturating_sub(did_read as u64);
-            rem_valid = rem_valid.saturating_sub(did_read as u64);
+            let _ = empty_tx.send(io_buf);
         }
-    }
+        let _ = reader_handle.join();
+    });
+    let _ = (&mut rem_valid, &mut frn_cursor);
     unsafe { CloseHandle(h) };
 
     // Memoize full path for each directory FRN -> instant O(1) lookup for files!
@@ -664,17 +711,11 @@ pub fn scan_drive_mft(drive: &str) -> Result<MftVolumeIndex, String> {
     if dir_paths.len() > ROOT_FRN as usize {
         dir_paths[ROOT_FRN as usize] = Some(format!("{drv_norm}\\"));
     }
-    fn resolve_dir(idx: usize, dirs: &[Option<(u32, String)>], cache: &mut [Option<String>], root: &str, depth: u8) -> Option<String> {
-        if idx >= dirs.len() || depth > 40 {
-            return None;
-        }
-        if let Some(p) = &cache[idx] {
-            return Some(p.clone());
-        }
-        let (pfrn, name) = dirs[idx].as_ref()?;
-        if name.starts_with('$') && *pfrn as u64 == ROOT_FRN {
-            return None;
-        }
+    fn resolve_dir(idx: usize, dirs: &[Option<(u32, u64, String)>], cache: &mut [Option<String>], root: &str, depth: u8) -> Option<String> {
+        if idx >= dirs.len() || depth > 40 { return None; }
+        if let Some(p) = &cache[idx] { return Some(p.clone()); }
+        let (pfrn, _, name) = dirs[idx].as_ref()?;
+        if name.starts_with('$') && *pfrn as u64 == ROOT_FRN { return None; }
         let p_path = if *pfrn as u64 == ROOT_FRN {
             root.to_string()
         } else {
@@ -692,13 +733,52 @@ pub fn scan_drive_mft(drive: &str) -> Result<MftVolumeIndex, String> {
         }
     }
 
+    // Build real-FRN ArenaTree directly from $MFT (ALL user files, NO 80k truncation & real mtime!).
+    let mut arena = crate::arena_index::ArenaTree::new();
+    if let Some((jid, nusn)) = pre_usn {
+        arena.journal_id = jid;
+        arena.next_usn = nusn;
+    }
+    let super_root = arena.add_node(0, crate::arena_index::NO_NODE, "", 0, true, 0);
+    let drv_node = arena.add_node(ROOT_FRN, super_root, &drv_norm, 0, true, 0);
+    let mut frn_to_arena: Vec<u32> = vec![crate::arena_index::NO_NODE; dirs.len()];
+    if frn_to_arena.len() > ROOT_FRN as usize {
+        frn_to_arena[ROOT_FRN as usize] = drv_node;
+    }
+    fn ensure_arena_dir(
+        idx: usize,
+        dirs: &[Option<(u32, u64, String)>],
+        map: &mut [u32],
+        arena: &mut crate::arena_index::ArenaTree,
+        drv_node: u32,
+        depth: u8,
+    ) -> u32 {
+        if idx >= dirs.len() || depth > 40 { return crate::arena_index::NO_NODE; }
+        if map[idx] != crate::arena_index::NO_NODE { return map[idx]; }
+        let Some((pfrn, mt, name)) = dirs[idx].as_ref() else { return crate::arena_index::NO_NODE; };
+        if name.starts_with('$') && *pfrn as u64 == ROOT_FRN { return crate::arena_index::NO_NODE; }
+        let nl = name.to_ascii_lowercase();
+        if *pfrn as u64 == ROOT_FRN && (nl == "$recycle.bin" || nl == "system volume information") {
+            return crate::arena_index::NO_NODE;
+        }
+        let parent_id = if *pfrn as u64 == ROOT_FRN {
+            drv_node
+        } else {
+            ensure_arena_dir(*pfrn as usize, dirs, map, arena, drv_node, depth + 1)
+        };
+        if parent_id == crate::arena_index::NO_NODE { return crate::arena_index::NO_NODE; }
+        let nid = arena.add_node(idx as u64, parent_id, name, 0, true, *mt);
+        map[idx] = nid;
+        nid
+    }
+
     let mut sums = [0u64; 6];
     let mut root_buckets: HashMap<String, (bool, u64, u64, [u64; 6])> = HashMap::new();
     let mut large_heap: Vec<LargeFileItem> = Vec::new();
     let mut index_entries: Vec<crate::store::IndexedEntry> = Vec::new();
     let large_min = 100 * 1024 * 1024;
 
-    for (pfrn, sz, name) in files {
+    for (f_frn, pfrn, sz, mt, name) in files {
         let dir_p = match dir_paths.get(pfrn as usize).and_then(|o| o.as_ref()) {
             Some(p) => p,
             None => continue,
@@ -708,8 +788,17 @@ pub fn scan_drive_mft(drive: &str) -> Result<MftVolumeIndex, String> {
             continue;
         }
         let full = if dir_p.ends_with('\\') { format!("{dir_p}{name}") } else { format!("{dir_p}\\{name}") };
-        if full.to_lowercase().contains("\\$recycle.bin\\") || full.to_lowercase().contains("\\system volume information\\") {
+        let full_low = full.to_lowercase();
+        if full_low.contains("\\$recycle.bin\\") || full_low.contains("\\system volume information\\") {
             continue;
+        }
+        let parent_arena = if pfrn as u64 == ROOT_FRN {
+            drv_node
+        } else {
+            ensure_arena_dir(pfrn as usize, &dirs, &mut frn_to_arena, &mut arena, drv_node, 0)
+        };
+        if parent_arena != crate::arena_index::NO_NODE {
+            let _ = arena.add_node(f_frn, parent_arena, &name, sz, false, mt);
         }
         let cat = engine::classify_file_with_size(&full, sz);
         let ci = match cat {
@@ -751,9 +840,13 @@ pub fn scan_drive_mft(drive: &str) -> Result<MftVolumeIndex, String> {
                 name,
                 path: full,
                 is_dir: false,
-                mtime_secs: 0,
+                mtime_secs: mt,
             });
         }
+    }
+    arena.recompute_subtree_sizes();
+    if let Some(shard_fp) = crate::arena_index::ArenaTree::per_drive_snapshot_path(&drv_norm) {
+        let _ = arena.save_bin(&shard_fp);
     }
 
     large_heap.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
@@ -819,7 +912,16 @@ pub fn scan_drive_mft(drive: &str) -> Result<MftVolumeIndex, String> {
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let breakdown = DriveBreakdown { volume: VolumeStats { ..vol_stats }, segments, items, elapsed_ms };
-    Ok(MftVolumeIndex { drive: drv_norm, elapsed_ms, record_count, breakdown, large_files: large_heap, index_entries })
+    Ok(MftVolumeIndex {
+        drive: drv_norm,
+        elapsed_ms,
+        record_count,
+        breakdown,
+        large_files: large_heap,
+        index_entries,
+        arena: if arena.len() > 2 { Some(arena) } else { None },
+        usn_journal: pre_usn,
+    })
 }
 
 #[cfg(test)]

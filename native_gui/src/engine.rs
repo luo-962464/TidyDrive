@@ -760,10 +760,30 @@ pub struct FileSafetyInfo {
     pub allow_recycle: bool,
 }
 
-/// Fast (<5 ms) registry-only read of installed app `InstallLocation` roots (zero disk sizing!).
-pub fn collect_installed_app_roots() -> Vec<String> {
-    let mut roots: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+#[derive(Debug, Clone)]
+pub struct InstalledAppMeta {
+    pub name: String,
+    pub publisher: String,
+    pub install_loc: String,
+    pub install_root_norm: String,
+    pub est_bytes: u64,
+    pub sys_comp: u32,
+}
+
+/// Shared cached registry-only Uninstall metadata crawl (120s TTL, zero disk I/O).
+/// Used by safety roots, installed apps list, AND orphan detection (preventing `<50MB` / `#81+` false positives!).
+pub fn collect_installed_app_metadata() -> Vec<InstalledAppMeta> {
+    use std::sync::{Mutex, OnceLock};
+    static META_CACHE: OnceLock<Mutex<Option<(Instant, Vec<InstalledAppMeta>)>>> = OnceLock::new();
+    let lock = META_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, ref cached)) = *g {
+            if ts.elapsed().as_secs() < 120 {
+                return cached.clone();
+            }
+        }
+    }
+    let mut out = Vec::new();
     let hives = [
         (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
         (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
@@ -791,16 +811,41 @@ pub fn collect_installed_app_roots() -> Vec<String> {
             if unsafe { RegOpenKeyExW(hroot, wchild.as_ptr(), 0, KEY_READ, &mut hsub) } != 0 {
                 continue;
             }
-            if let Some(loc) = reg_read_string(hsub, "InstallLocation") {
-                let norm = fold_path_ascii(loc.trim().trim_matches('"').trim_end_matches(&['\\', '/'][..]));
-                // Reject drive roots or tiny/broad folders like C:\ or C:\Users!
-                if norm.len() >= 8 && norm.matches('\\').count() >= 1 && !norm.ends_with("\\users") && seen.insert(norm.clone()) {
-                    roots.push(norm);
-                }
+            let dname = reg_read_string(hsub, "DisplayName").unwrap_or_default();
+            let publisher = reg_read_string(hsub, "Publisher").unwrap_or_default();
+            let install_loc = reg_read_string(hsub, "InstallLocation").unwrap_or_default();
+            let sys_comp = reg_read_dword(hsub, "SystemComponent").unwrap_or(0);
+            let est_kb = reg_read_dword(hsub, "EstimatedSize").unwrap_or(0) as u64;
+            let install_root_norm = fold_path_ascii(install_loc.trim().trim_matches('"').trim_end_matches(&['\\', '/'][..]));
+            if !dname.is_empty() || !install_root_norm.is_empty() {
+                out.push(InstalledAppMeta {
+                    name: dname,
+                    publisher,
+                    install_loc,
+                    install_root_norm,
+                    est_bytes: est_kb * 1024,
+                    sys_comp,
+                });
             }
             unsafe { RegCloseKey(hsub) };
         }
         unsafe { RegCloseKey(hroot) };
+    }
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), out.clone()));
+    }
+    out
+}
+
+/// Fast (<0.05 ms cached) registry-only read of installed app `InstallLocation` roots (zero disk sizing!).
+pub fn collect_installed_app_roots() -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for m in collect_installed_app_metadata() {
+        let norm = &m.install_root_norm;
+        if norm.len() >= 8 && norm.matches('\\').count() >= 1 && !norm.ends_with("\\users") && seen.insert(norm.clone()) {
+            roots.push(norm.clone());
+        }
     }
     roots
 }
@@ -958,7 +1003,7 @@ fn folder_has_recent_write(root: &Path, max_age_days: u64, max_entries: usize) -
         for ent in rd.flatten() {
             seen += 1;
             if seen > max_entries {
-                return false;
+                return true; // fail-safe: large active portable dirs must not be falsely flagged as stale orphans
             }
             if let Ok(md) = ent.metadata() {
                 if let Ok(mt) = md.modified() {
@@ -2317,82 +2362,31 @@ pub fn scan_installed_apps_and_sizes() -> (Vec<AppFootprint>, f64) {
 
 pub fn scan_installed_apps_and_sizes_cancel(cancel: Option<&AtomicBool>) -> (Vec<AppFootprint>, f64) {
     let t0 = Instant::now();
-    let roots = [
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-    ];
-
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut apps: Vec<AppFootprint> = Vec::new();
-
-    for (hive, subkey) in roots {
+    for m in collect_installed_app_metadata() {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
-        let wsub = to_wide_null(subkey);
-        let mut hroot: HKEY = std::ptr::null_mut();
-        let rc = unsafe { RegOpenKeyExW(hive, wsub.as_ptr(), 0, KEY_READ, &mut hroot) };
-        if rc != 0 {
+        if m.name.is_empty() || m.sys_comp != 0 {
             continue;
         }
-        let mut idx = 0u32;
-        let mut name_buf = vec![0u16; 256];
-        loop {
-            if idx % 16 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                break;
+        let norm = m.name.to_lowercase();
+        if !seen_names.contains(&norm) && (m.est_bytes >= 50 * 1024 * 1024 || !m.install_loc.is_empty()) {
+            seen_names.insert(norm);
+            let mut data_paths = Vec::new();
+            if !m.install_loc.is_empty() {
+                data_paths.push((m.install_loc.clone(), m.est_bytes));
             }
-            let mut nlen = name_buf.len() as u32;
-            let er = unsafe {
-                RegEnumKeyExW(
-                    hroot,
-                    idx,
-                    name_buf.as_mut_ptr(),
-                    &mut nlen,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if er != 0 {
-                break;
-            }
-            idx += 1;
-            let child_name = String::from_utf16_lossy(&name_buf[..nlen as usize]);
-            let wchild = to_wide_null(&child_name);
-            let mut hsub: HKEY = std::ptr::null_mut();
-            if unsafe { RegOpenKeyExW(hroot, wchild.as_ptr(), 0, KEY_READ, &mut hsub) } != 0 {
-                continue;
-            }
-            if let Some(dname) = reg_read_string(hsub, "DisplayName") {
-                let norm = dname.to_lowercase();
-                let sys_comp = reg_read_dword(hsub, "SystemComponent").unwrap_or(0);
-                if sys_comp == 0 && !seen_names.contains(&norm) {
-                    let publisher = reg_read_string(hsub, "Publisher").unwrap_or_default();
-                    let install_loc = reg_read_string(hsub, "InstallLocation").unwrap_or_default();
-                    let est_kb = reg_read_dword(hsub, "EstimatedSize").unwrap_or(0) as u64;
-                    let total_bytes = est_kb * 1024;
-                    if total_bytes >= 50 * 1024 * 1024 || !install_loc.is_empty() {
-                        seen_names.insert(norm);
-                        let mut data_paths = Vec::new();
-                        if !install_loc.is_empty() {
-                            data_paths.push((install_loc.clone(), total_bytes));
-                        }
-                        apps.push(AppFootprint {
-                            name: dname,
-                            publisher,
-                            install_path: install_loc,
-                            data_paths,
-                            total_bytes,
-                            source: "注册表",
-                        });
-                    }
-                }
-            }
-            unsafe { RegCloseKey(hsub) };
+            apps.push(AppFootprint {
+                name: m.name,
+                publisher: m.publisher,
+                install_path: m.install_loc,
+                data_paths,
+                total_bytes: m.est_bytes,
+                source: "注册表",
+            });
         }
-        unsafe { RegCloseKey(hroot) };
     }
 
     // Measure AppData + common heavy user/AI folders to catch portable apps, updaters & chat suites
@@ -2697,6 +2691,7 @@ fn quick_edge_hash(path: &Path, size: u64) -> Option<u64> {
     Some(h)
 }
 
+#[allow(dead_code)]
 fn files_identical_exact(a: &Path, b: &Path) -> bool {
     let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
         return false;
@@ -2999,43 +2994,87 @@ pub fn scan_duplicates_smart(
         if physical_unique.len() < 2 {
             continue;
         }
+        // Parallel O(K) edge-128k hash + parallel O(K) full 1 MiB CNG SHA-256 (eliminates O(K²) pairwise reads!).
+        let edge_results: Vec<(PathBuf, bool, String)> = if physical_unique.len() >= 4 {
+            std::thread::scope(|sc| {
+                let workers = physical_unique.len().clamp(1, 6);
+                let csz = physical_unique.len().div_ceil(workers).max(1);
+                let handles: Vec<_> = physical_unique
+                    .chunks(csz)
+                    .map(|chunk| {
+                        sc.spawn(move || {
+                            let mut loc = Vec::new();
+                            for (p, is_ref) in chunk {
+                                if is_cancelled() { break; }
+                                if let Ok(h) = crate::sha256::sha256_edge_128k(p, sz) {
+                                    loc.push((p.clone(), *is_ref, h));
+                                }
+                            }
+                            loc
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::new();
+                for h in handles {
+                    if let Ok(mut part) = h.join() { all.append(&mut part); }
+                }
+                all
+            })
+        } else {
+            let mut v = Vec::new();
+            for (p, is_ref) in physical_unique {
+                if is_cancelled() { break; }
+                if let Some(h) = cached_or_compute_edge_hash(&p, sz, &mut hcache, &mut cache_dirty) {
+                    v.push((p, is_ref, h));
+                }
+            }
+            v
+        };
         let mut by_hash: HashMap<String, Vec<(PathBuf, bool)>> = HashMap::new();
-        for (p, is_ref) in physical_unique {
-            if is_cancelled() {
-                break;
+        for (p, is_ref, h) in edge_results {
+            let key = p.to_string_lossy().to_lowercase();
+            let mt = file_mtime_ns(&p);
+            if mt != 0 {
+                hcache.insert(key, (sz, mt, h.clone()));
+                cache_dirty = true;
             }
-            if let Some(h) = cached_or_compute_edge_hash(&p, sz, &mut hcache, &mut cache_dirty) {
-                by_hash.entry(h).or_default().push((p, is_ref));
-            }
+            by_hash.entry(h).or_default().push((p, is_ref));
         }
         for (_, cand) in by_hash {
-            if is_cancelled() {
-                break;
+            if is_cancelled() { break; }
+            if cand.len() < 2 { continue; }
+            // Full CNG hardware-accelerated SHA-256 once per candidate file (O(K), zero pairwise quadratic reads!).
+            let full_hashes: Vec<(PathBuf, bool, String)> = std::thread::scope(|sc| {
+                let workers = cand.len().clamp(1, 4);
+                let csz = cand.len().div_ceil(workers).max(1);
+                let handles: Vec<_> = cand
+                    .chunks(csz)
+                    .map(|chunk| {
+                        sc.spawn(move || {
+                            let mut loc = Vec::new();
+                            for (p, is_ref) in chunk {
+                                if is_cancelled() { break; }
+                                if let Ok(fh) = crate::sha256::sha256_file(p) {
+                                    loc.push((p.clone(), *is_ref, fh));
+                                }
+                            }
+                            loc
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::new();
+                for h in handles {
+                    if let Ok(mut part) = h.join() { all.append(&mut part); }
+                }
+                all
+            });
+            let mut by_full: HashMap<String, Vec<(PathBuf, bool)>> = HashMap::new();
+            for (p, is_ref, fh) in full_hashes {
+                by_full.entry(fh).or_default().push((p, is_ref));
             }
-            if cand.len() < 2 {
-                continue;
-            }
-            let mut clusters: Vec<Vec<(PathBuf, bool)>> = Vec::new();
-            for (p, is_ref) in cand {
-                let mut matched = false;
-                for cl in &mut clusters {
-                    if files_identical_exact(&cl[0].0, &p) {
-                        cl.push((p.clone(), is_ref));
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    clusters.push(vec![(p, is_ref)]);
-                }
-            }
-            for mut cl in clusters {
-                if cl.len() < 2 {
-                    continue;
-                }
-                if !ref_norms.is_empty() && cl.iter().all(|(_, is_r)| *is_r) {
-                    continue;
-                }
+            for (_, mut cl) in by_full {
+                if cl.len() < 2 { continue; }
+                if !ref_norms.is_empty() && cl.iter().all(|(_, is_r)| *is_r) { continue; }
                 cl.sort_by_key(|(_, is_r)| !*is_r);
                 let wasted = sz.saturating_mul((cl.len() - 1) as u64);
                 groups.push(DupGroup {
@@ -3409,8 +3448,9 @@ pub fn scan_uninstall_orphans_opts(
         .filter_map(native_cleanup::resolve_cache_spec_path)
         .map(|p| native_cleanup::normalize_win_path_strict(&p).trim_end_matches('\\').to_string())
         .collect();
-    let (installed, _) = scan_installed_apps_and_sizes();
-    let app_tokens: Vec<String> = installed
+    // Use FULL cached Uninstall metadata (including <50 MB & #81+ apps!) — zero duplicate disk crawl, zero false positives!
+    let all_meta = collect_installed_app_metadata();
+    let app_tokens: Vec<String> = all_meta
         .iter()
         .flat_map(|a| [a.name.to_lowercase(), a.publisher.to_lowercase()])
         .filter(|s| s.len() >= 3)

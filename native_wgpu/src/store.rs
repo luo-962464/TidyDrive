@@ -598,40 +598,88 @@ pub fn rebuild_file_index_with_opts(
         return Err("未找到任何有效可访问盘符，已保留原有索引未被覆盖".into());
     }
     let mut all: Vec<IndexedEntry> = Vec::with_capacity(valid_drives.len() * 8_000);
+    #[cfg(target_os = "windows")]
+    let enum_dir_fast = |dir: &Path| -> Vec<(String, PathBuf, bool, bool, u64, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, MAX_PATH};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+            WIN32_FIND_DATAW,
+        };
+        let ds = dir.to_string_lossy();
+        let pat_raw = if ds.ends_with('\\') { format!("{ds}*") } else { format!("{ds}\\*") };
+        let pat_s = if pat_raw.encode_utf16().count() >= 240 && !pat_raw.starts_with(r"\\?\") {
+            format!(r"\\?\{}", pat_raw.replace('/', "\\"))
+        } else {
+            pat_raw
+        };
+        let wpat: Vec<u16> = std::ffi::OsStr::new(&pat_s).encode_wide().chain(std::iter::once(0)).collect();
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        let h = unsafe {
+            FindFirstFileExW(
+                wpat.as_ptr(),
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        let mut out = Vec::new();
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return out;
+        }
+        let base_s = ds.trim_end_matches('\\');
+        loop {
+            let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(MAX_PATH as usize);
+            let name = String::from_utf16_lossy(&data.cFileName[..len]);
+            if name != "." && name != ".." {
+                let attrs = data.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                let ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | (data.ftLastWriteTime.dwLowDateTime as u64);
+                let mt = ft.saturating_sub(116_444_736_000_000_000) / 10_000_000;
+                let full = PathBuf::from(format!("{base_s}\\{name}"));
+                out.push((name, full, is_dir, is_reparse, sz, mt));
+            }
+            if unsafe { FindNextFileW(h, &mut data) } == 0 {
+                break;
+            }
+        }
+        unsafe { FindClose(h) };
+        out
+    };
     for drv in &valid_drives {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消索引构建".into());
         }
         let mut queue = VecDeque::new();
+        // Seed user dirs FIRST without re-entering C:\Users or USERPROFILE twice.
         if drv.eq_ignore_ascii_case("C:") {
             if let Ok(prof) = std::env::var("USERPROFILE") {
                 queue.push_back(PathBuf::from(prof));
             }
-            queue.push_back(PathBuf::from(r"C:\Users"));
         }
         queue.push_back(PathBuf::from(format!("{drv}\\")));
         let mut visited_dirs: HashSet<String> = HashSet::new();
         let mut count = 0usize;
+        let drv_up = drv.to_uppercase();
         while let Some(cur) = queue.pop_front() {
             if count >= max_per_drive || cancel.load(Ordering::Relaxed) { break; }
-            let cur_low = cur.to_string_lossy().to_lowercase();
+            let cur_low = cur.to_string_lossy().trim_end_matches('\\').to_lowercase();
             if !visited_dirs.insert(cur_low) { continue; }
             if native_cleanup::hits_user_exclusions(&cur, exclusions) { continue; }
-            let Ok(rd) = fs::read_dir(&cur) else { continue; };
-            for ent in rd.flatten() {
+            for (name, p, is_dir, is_reparse, sz, mtime_secs) in enum_dir_fast(&cur) {
                 if count >= max_per_drive || cancel.load(Ordering::Relaxed) { break; }
-                let p = ent.path();
-                let name = ent.file_name().to_string_lossy().into_owned();
                 let nl = name.to_lowercase();
                 if nl == "$recycle.bin" || nl == "system volume information" || nl == "winsxs" { continue; }
-                // P1-8: accurate Junction detection via GetFileAttributesW
-                if native_cleanup::is_reparse_point_path(&p) { continue; }
-                if native_cleanup::hits_user_exclusions(&p, exclusions) { continue; }
-                let Ok(meta) = fs::symlink_metadata(&p) else { continue; };
-                if meta.is_dir() {
-                    let mtime_secs = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                if is_reparse { continue; }
+                if !exclusions.is_empty() && native_cleanup::hits_user_exclusions(&p, exclusions) { continue; }
+                if is_dir {
                     all.push(IndexedEntry {
-                        drive: drv.to_uppercase(),
+                        drive: drv_up.clone(),
                         size_bytes: 0,
                         category: "dir".into(),
                         name,
@@ -642,12 +690,10 @@ pub fn rebuild_file_index_with_opts(
                     queue.push_back(p);
                 } else {
                     count += 1;
-                    let sz = meta.len();
-                    let mtime_secs = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
                     let pstr = p.to_string_lossy().into_owned();
                     let cat = engine::classify_file_with_size(&pstr, sz).to_string();
                     all.push(IndexedEntry {
-                        drive: drv.to_uppercase(),
+                        drive: drv_up.clone(),
                         size_bytes: sz,
                         category: cat,
                         name,
@@ -703,23 +749,30 @@ pub fn check_index_freshness_lang(summary: Option<&IndexSummary>, is_en: bool) -
     let age_secs = now.saturating_sub(s.built_at_secs);
     if !s.usn_cursors.is_empty() {
         let mut stale_drives = Vec::new();
+        let mut checked_any = false;
         for (drv, jid, next_usn) in &s.usn_cursors {
             let live = crate::ntfs_mft::query_usn_status(drv);
-            if live.active && (live.journal_id != *jid || live.next_usn > *next_usn + 65536) {
+            if !live.active {
+                continue;
+            }
+            checked_any = true;
+            if live.journal_id != *jid || live.next_usn > *next_usn + 65536 {
                 stale_drives.push(drv.clone());
             }
         }
-        if !stale_drives.is_empty() {
-            return (
-                false,
-                if is_en {
-                    format!("{} changed · refresh", stale_drives.join("/"))
-                } else {
-                    format!("{} USN 有新写入，可刷新", stale_drives.join("/"))
-                },
-            );
+        if checked_any {
+            if !stale_drives.is_empty() {
+                return (
+                    false,
+                    if is_en {
+                        format!("{} changed · refresh", stale_drives.join("/"))
+                    } else {
+                        format!("{} USN 有新写入，可刷新", stale_drives.join("/"))
+                    },
+                );
+            }
+            return (true, if is_en { "USN fresh".into() } else { "USN 校验最新".into() });
         }
-        return (true, if is_en { "USN fresh".into() } else { "USN 校验最新".into() });
     }
     if age_secs > 12 * 3600 {
         (

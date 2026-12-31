@@ -88,13 +88,29 @@ impl App {
             if elev {
                 if let Ok(mft) = ntfs_mft::scan_drive_mft(&d) {
                     if !cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(BgMsg::Breakdown { epoch, bd: mft.breakdown, used_mft: true, mft_recs: mft.record_count, mft_index: mft.index_entries });
+                        let _ = tx.send(BgMsg::Breakdown {
+                            epoch,
+                            bd: mft.breakdown,
+                            used_mft: true,
+                            mft_recs: mft.record_count,
+                            mft_index: mft.index_entries,
+                            mft_arena: mft.arena,
+                            mft_usn: mft.usn_journal,
+                        });
                     }
                     return;
                 }
             }
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMsg::Breakdown { epoch, bd: engine::scan_drive_breakdown(&d), used_mft: false, mft_recs: 0, mft_index: Vec::new() });
+                let _ = tx.send(BgMsg::Breakdown {
+                    epoch,
+                    bd: engine::scan_drive_breakdown(&d),
+                    used_mft: false,
+                    mft_recs: 0,
+                    mft_index: Vec::new(),
+                    mft_arena: None,
+                    mft_usn: None,
+                });
             }
         });
     }
@@ -629,7 +645,7 @@ impl App {
                     for (drv, jid, last_usn) in &mut cursors {
                         if let Ok(delta) = ntfs_mft::read_usn_journal_deltas(drv, *jid, *last_usn, 4096) {
                             if !delta.needs_full_rescan && delta.next_usn != *last_usn {
-                                let (applied, need_full) = tree.apply_usn_deltas(&delta);
+                                let (applied, need_full) = tree.apply_usn_deltas_for_drive(Some(drv), &delta);
                                 if !need_full {
                                     *jid = delta.journal_id;
                                     *last_usn = delta.next_usn;
@@ -1122,27 +1138,33 @@ impl App {
                     }
                 }
                 BgMsg::Usn(u) => {
-                    if u.active && u.journal_id > 0 {
-                        let cur_drv = self.active_drive.clone();
-                        let mut cursors = arena_index::ArenaTree::load_usn_cursors();
-                        if let Some(entry) = cursors.iter_mut().find(|(d, _, _)| d.eq_ignore_ascii_case(&cur_drv)) {
-                            entry.1 = u.journal_id;
-                            entry.2 = u.next_usn;
-                        } else {
-                            cursors.push((cur_drv, u.journal_id, u.next_usn));
-                        }
-                        let _ = arena_index::ArenaTree::save_usn_cursors(&cursors);
-                    }
+                    // Never overwrite saved USN cursor before deltas are actually applied!
                     self.usn_status = Some(u);
                     self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, self.indexed_count());
                 }
-                BgMsg::Breakdown { epoch, bd, used_mft, mft_recs, mft_index } => {
+                BgMsg::Breakdown { epoch, bd, used_mft, mft_recs, mft_index, mft_arena, mft_usn } => {
                     if epoch != self.cancel_epoch { continue; }
                     store::save_ui_breakdown_cache(&bd);
                     let _ = engine::maybe_auto_snapshot(&bd);
-                    // R-2: merge ONLY this drive's MFT entries & preserve all other drives + USN cursors!
-                    if !mft_index.is_empty() {
-                        if let Some((merged, msum)) = store::merge_drive_index_entries(&bd.volume.drive, &mft_index, None) {
+                    // Install direct real-FRN $MFT ArenaTree when available (preserves ALL files & real mtimes!).
+                    if let Some(tree) = mft_arena {
+                        let drv = bd.volume.drive.clone();
+                        let n_nodes = tree.len();
+                        if let Some((jid, nusn)) = mft_usn {
+                            let mut cursors = arena_index::ArenaTree::load_usn_cursors();
+                            if let Some(entry) = cursors.iter_mut().find(|(d, _, _)| d.eq_ignore_ascii_case(&drv)) {
+                                entry.1 = jid;
+                                entry.2 = nusn;
+                            } else {
+                                cursors.push((drv.clone(), jid, nusn));
+                            }
+                            let _ = arena_index::ArenaTree::save_usn_cursors(&cursors);
+                        }
+                        self.arena = Some(tree);
+                        self.refresh_top_exts();
+                        self.tools_catalog = pro::detect_tools_catalog(&self.active_drive, n_nodes);
+                    } else if !mft_index.is_empty() {
+                        if let Some((merged, msum)) = store::merge_drive_index_entries(&bd.volume.drive, &mft_index, mft_usn) {
                             self.index_freshness = store::check_index_freshness(Some(&msum)).1;
                             self.file_index = merged.clone();
                             self.index_summary = Some(msum);

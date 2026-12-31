@@ -89,6 +89,21 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+fn extended_win_pattern(cur: &str) -> Vec<u16> {
+    let raw = if cur.ends_with('\\') {
+        format!("{cur}*")
+    } else {
+        format!("{cur}\\*")
+    };
+    let wide_len = raw.encode_utf16().count();
+    let final_s = if wide_len >= 240 && !raw.starts_with(r"\\?\") && raw.len() >= 3 && raw.as_bytes()[1] == b':' {
+        format!(r"\\?\{}", raw.replace('/', "\\"))
+    } else {
+        raw
+    };
+    to_wide_null(&final_s)
+}
+
 pub fn list_fixed_drives() -> Vec<String> {
     let mut out = Vec::new();
     let mask = unsafe { GetLogicalDrives() };
@@ -128,12 +143,13 @@ pub fn get_volume_stats(drive: &str) -> Option<VolumeStats> {
     if ok == 0 || total == 0 {
         return None;
     }
-    let used = total.saturating_sub(free);
+    let eff_free = avail.min(free);
+    let used = total.saturating_sub(eff_free);
     let used_pct = ((used as f64 / total as f64) * 1000.0).round() / 10.0;
     Some(VolumeStats {
         drive: root.trim_end_matches('\\').to_string(),
         total_bytes: total,
-        free_bytes: free,
+        free_bytes: eff_free,
         used_bytes: used,
         used_pct,
     })
@@ -175,12 +191,7 @@ pub fn measure_dir_fast(root: &Path, max_entries: u64) -> DirMeasure {
         if visited >= max_entries {
             break;
         }
-        let pattern = if cur.ends_with('\\') {
-            format!("{cur}*")
-        } else {
-            format!("{cur}\\*")
-        };
-        let wpat = to_wide_null(&pattern);
+        let wpat = extended_win_pattern(&cur);
         let h = unsafe {
             FindFirstFileExW(
                 wpat.as_ptr(),
@@ -267,6 +278,11 @@ pub fn get_volume_disk_number(drive: &str) -> Option<u32> {
         fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
     }
     const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+    const ERROR_MORE_DATA: u32 = 234;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
     let drv = drive.trim().trim_end_matches(&['\\', '/'][..]).to_uppercase();
     let d_norm = if drv.ends_with(':') { drv } else { format!("{drv}:") };
     let vol_path = format!(r"\\.\{d_norm}");
@@ -275,20 +291,31 @@ pub fn get_volume_disk_number(drive: &str) -> Option<u32> {
     if h == INVALID_HANDLE_VALUE || h.is_null() {
         return None;
     }
-    let mut buf = [0u8; 256];
+    let mut buf = vec![0u8; 256];
     let mut ret = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(
-            h,
-            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-            std::ptr::null(),
-            0,
-            buf.as_mut_ptr() as *mut core::ffi::c_void,
-            buf.len() as u32,
-            &mut ret,
-            std::ptr::null_mut(),
-        )
-    };
+    let mut ok = 0i32;
+    for _ in 0..4 {
+        ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            break;
+        }
+        if unsafe { GetLastError() } == ERROR_MORE_DATA && buf.len() < 65_536 {
+            buf.resize(buf.len() * 4, 0);
+        } else {
+            break;
+        }
+    }
     unsafe { CloseHandle(h) };
     if ok != 0 && ret >= 16 {
         let count = u32::from_le_bytes(buf[0..4].try_into().ok()?);

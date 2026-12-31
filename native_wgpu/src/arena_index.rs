@@ -139,26 +139,109 @@ impl ArenaTree {
         }
     }
 
-    /// Applies incremental `FSCTL_READ_USN_JOURNAL` events directly onto the in-memory Arena.
-    /// Returns `(applied_count, needs_full_rescan)`.
-    pub fn apply_usn_deltas(&mut self, delta: &UsnDeltaResult) -> (usize, bool) {
+    /// Returns the drive-root node name (e.g. `"C:"`) for `id` with ZERO heap allocation.
+    pub fn drive_of_node(&self, id: u32) -> &str {
+        let mut drv_node = id;
+        let mut cur = id;
+        let mut steps = 0u32;
+        while cur != NO_NODE && (cur as usize) < self.parent.len() && steps < 64 {
+            if !self.node_name(cur).is_empty() {
+                drv_node = cur;
+            }
+            cur = self.parent[cur as usize];
+            steps += 1;
+        }
+        self.node_name(drv_node).trim_end_matches('\\')
+    }
+
+    fn mark_subtree_deleted(&mut self, root_id: u32) {
+        let mut stack = vec![root_id];
+        while let Some(nid) = stack.pop() {
+            let idx = nid as usize;
+            if idx >= self.flags.len() || self.is_deleted(nid) {
+                continue;
+            }
+            self.flags[idx] |= 2;
+            let mut ch = self.first_child[idx];
+            while ch != NO_NODE && (ch as usize) < self.next_sibling.len() {
+                stack.push(ch);
+                ch = self.next_sibling[ch as usize];
+            }
+        }
+    }
+
+    fn detach_from_parent(&mut self, nid: u32) {
+        let p = self.parent[nid as usize];
+        if p == NO_NODE || (p as usize) >= self.first_child.len() {
+            return;
+        }
+        let mut cur = self.first_child[p as usize];
+        let mut prev = NO_NODE;
+        while cur != NO_NODE && (cur as usize) < self.next_sibling.len() {
+            if cur == nid {
+                let nxt = self.next_sibling[cur as usize];
+                if prev == NO_NODE {
+                    self.first_child[p as usize] = nxt;
+                } else {
+                    self.next_sibling[prev as usize] = nxt;
+                }
+                self.next_sibling[cur as usize] = NO_NODE;
+                return;
+            }
+            prev = cur;
+            cur = self.next_sibling[cur as usize];
+        }
+    }
+
+    /// Applies incremental `FSCTL_READ_USN_JOURNAL` events directly onto the in-memory Arena,
+    /// scoped to `drive` (so FRNs across drives never collide), with cascade directory delete & rename support.
+    pub fn apply_usn_deltas_for_drive(&mut self, drive: Option<&str>, delta: &UsnDeltaResult) -> (usize, bool) {
         const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
         const USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
+        const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
         const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
         if delta.needs_full_rescan {
             return (0, true);
         }
+        let drv_want = drive.map(|d| d.trim().trim_end_matches('\\').to_ascii_lowercase());
         let mut frn_map: HashMap<u64, u32> = HashMap::with_capacity(self.len());
         for (i, &f) in self.frn.iter().enumerate() {
-            if f != 0 && !self.is_deleted(i as u32) {
-                frn_map.insert(f, i as u32);
+            let id = i as u32;
+            if f == 0 || self.is_deleted(id) {
+                continue;
             }
+            if let Some(ref want) = drv_want {
+                if !self.drive_of_node(id).eq_ignore_ascii_case(want) {
+                    continue;
+                }
+            }
+            frn_map.insert(f, id);
         }
         let mut applied = 0usize;
         for rec in &delta.records {
             if (rec.reason & USN_REASON_FILE_DELETE) != 0 {
                 if let Some(&id) = frn_map.get(&rec.frn) {
-                    self.flags[id as usize] |= 2;
+                    self.mark_subtree_deleted(id);
+                    applied += 1;
+                }
+            } else if (rec.reason & USN_REASON_RENAME_NEW_NAME) != 0 {
+                if let Some(&id) = frn_map.get(&rec.frn) {
+                    if !rec.name.is_empty() {
+                        let nb = rec.name.as_bytes();
+                        let take = nb.len().min(u16::MAX as usize);
+                        let off = self.name_blob.len() as u32;
+                        self.name_blob.extend_from_slice(&nb[..take]);
+                        self.name_off[id as usize] = off;
+                        self.name_len[id as usize] = take as u16;
+                    }
+                    if let Some(&new_p) = frn_map.get(&rec.parent_frn) {
+                        if new_p != id && new_p != self.parent[id as usize] {
+                            self.detach_from_parent(id);
+                            self.parent[id as usize] = new_p;
+                            self.next_sibling[id as usize] = self.first_child[new_p as usize];
+                            self.first_child[new_p as usize] = id;
+                        }
+                    }
                     applied += 1;
                 }
             } else if (rec.reason & USN_REASON_FILE_CREATE) != 0 && !frn_map.contains_key(&rec.frn) {
@@ -175,6 +258,10 @@ impl ArenaTree {
         self.journal_id = delta.journal_id;
         self.next_usn = delta.next_usn;
         (applied, false)
+    }
+
+    pub fn apply_usn_deltas(&mut self, delta: &UsnDeltaResult) -> (usize, bool) {
+        self.apply_usn_deltas_for_drive(None, delta)
     }
 
     fn fnv64(bytes: &[u8]) -> u64 {
@@ -367,6 +454,17 @@ impl ArenaTree {
         Some(dir.join("native_arena.bin"))
     }
 
+    pub fn per_drive_snapshot_path(drive: &str) -> Option<std::path::PathBuf> {
+        let ch = drive.trim().chars().next()?.to_ascii_lowercase();
+        if !ch.is_ascii_alphabetic() {
+            return None;
+        }
+        let base = std::env::var("LOCALAPPDATA").ok()?;
+        let dir = std::path::PathBuf::from(base).join("TidyDrive");
+        let _ = fs::create_dir_all(&dir);
+        Some(dir.join(format!("native_arena_{ch}.bin")))
+    }
+
     /// Builds a compact SoA ArenaTree directly from `IndexedEntry` records (single rollup pass!).
     pub fn build_from_indexed_entries(entries: &[crate::store::IndexedEntry]) -> Self {
         let mut t = Self::new();
@@ -493,6 +591,9 @@ impl ArenaTree {
         let root_low = root_filter
             .map(|s| s.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase())
             .filter(|s| !s.is_empty() && s != "all");
+        let is_drive_only = root_low
+            .as_deref()
+            .is_some_and(|r| r.len() == 2 && r.as_bytes()[1] == b':');
         let mut hits: Vec<(u64, u32)> = Vec::new();
         for i in 1..self.len() {
             let id = i as u32;
@@ -504,8 +605,12 @@ impl ArenaTree {
                 if mt == 0 || mt > cutoff { continue; }
             }
             if let Some(ref rl) = root_low {
-                let fp = self.node_full_path(id).to_lowercase();
-                if !fp.starts_with(rl.as_str()) { continue; }
+                if is_drive_only {
+                    if !self.drive_of_node(id).eq_ignore_ascii_case(rl) { continue; }
+                } else {
+                    let fp = self.node_full_path(id).to_lowercase();
+                    if !fp.starts_with(rl.as_str()) { continue; }
+                }
             }
             hits.push((sz, id));
         }
@@ -552,8 +657,7 @@ impl ArenaTree {
                 if crate::engine::classify_name(nm) != c_want { continue; }
             }
             if let Some(ref dl) = drv_low {
-                let fp = self.node_full_path(id);
-                if !fp.to_lowercase().starts_with(dl.as_str()) { continue; }
+                if !self.drive_of_node(id).eq_ignore_ascii_case(dl) { continue; }
             }
             hits.push((sz, self.mtime_secs[i], id));
         }
@@ -584,18 +688,7 @@ impl ArenaTree {
             let sz = self.size[i];
             if sz == 0 { continue; }
             if let Some(ref want) = drv_want {
-                let mut drv_node = id;
-                let mut cur = id;
-                let mut steps = 0u32;
-                while cur != NO_NODE && (cur as usize) < self.parent.len() && steps < 64 {
-                    if !self.node_name(cur).is_empty() {
-                        drv_node = cur;
-                    }
-                    cur = self.parent[cur as usize];
-                    steps += 1;
-                }
-                let root_nm = self.node_name(drv_node).trim_end_matches('\\');
-                if !root_nm.eq_ignore_ascii_case(want.as_str()) { continue; }
+                if !self.drive_of_node(id).eq_ignore_ascii_case(want.as_str()) { continue; }
             }
             let nm = self.node_name(id);
             let Some(dot) = nm.rfind('.') else { continue; };
@@ -650,6 +743,40 @@ mod tests {
         let (applied, need_full) = loaded.apply_usn_deltas(&delta);
         assert!(!need_full && applied == 1);
         assert_eq!(loaded.subtree_size[root as usize], 4096);
+
+        // Drive-scoped USN delta: cascade-delete directory removes children & ignores same FRN on another drive!
+        let mut multi = ArenaTree::new();
+        let sr = multi.add_node(0, NO_NODE, "", 0, true, 0);
+        let c_drv = multi.add_node(5, sr, "C:", 0, true, 0);
+        let d_drv = multi.add_node(5, sr, "D:", 0, true, 0);
+        let c_dir = multi.add_node(200, c_drv, "OldFolder", 0, true, 0);
+        let _c_child = multi.add_node(201, c_dir, "inner.bin", 1024, false, 1);
+        let _d_same_frn = multi.add_node(200, d_drv, "KeepOnD", 2048, false, 1);
+        multi.recompute_subtree_sizes();
+        let del_c = UsnDeltaResult {
+            journal_id: 88,
+            next_usn: 900,
+            records: vec![UsnDeltaRecord { frn: 200, parent_frn: 5, usn: 899, reason: 0x200, file_attrs: 0x10, name: "OldFolder".into() }],
+            needs_full_rescan: false,
+        };
+        let (ap, _) = multi.apply_usn_deltas_for_drive(Some("C:"), &del_c);
+        assert_eq!(ap, 1);
+        assert!(multi.is_deleted(c_dir) && multi.is_deleted(_c_child), "cascade delete must drop children");
+        assert!(!multi.is_deleted(_d_same_frn), "drive-scoped USN must not touch same FRN on D:");
+        assert_eq!(multi.subtree_size[c_drv as usize], 0);
+        assert_eq!(multi.subtree_size[d_drv as usize], 2048);
+
+        // Rename event updates name without losing node size
+        let ren_d = UsnDeltaResult {
+            journal_id: 88,
+            next_usn: 905,
+            records: vec![UsnDeltaRecord { frn: 200, parent_frn: 5, usn: 904, reason: 0x2000, file_attrs: 0, name: "RenamedOnD.dat".into() }],
+            needs_full_rescan: false,
+        };
+        let (ap2, _) = multi.apply_usn_deltas_for_drive(Some("D:"), &ren_d);
+        assert_eq!(ap2, 1);
+        assert_eq!(multi.node_name(_d_same_frn), "RenamedOnD.dat");
+        assert_eq!(multi.subtree_size[d_drv as usize], 2048);
     }
 
     #[test]

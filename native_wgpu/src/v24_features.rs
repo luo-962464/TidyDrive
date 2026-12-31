@@ -37,14 +37,30 @@ fn export_dir_or_desktop(prefer_desktop: bool) -> PathBuf {
 
 // ─── 1. Pure-Rust Store-Only PKZIP Writer (PowerToys-style Diag Bundle) ───
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB8_8320 ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -137,17 +153,47 @@ pub fn export_diag_zip_bundle(
     }
     let diag_bytes = diag.join("\r\n").into_bytes();
 
+    let json_esc = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    };
     let cfg_json = format!(
         "{{\n  \"theme\": \"{}\",\n  \"lang\": \"{}\",\n  \"default_drive\": \"{}\",\n  \"low_space_gb\": {},\n  \"large_min_mb\": {},\n  \"dup_min_mb\": {},\n  \"dry_run\": {},\n  \"low_space_alert\": {}\n}}\n",
-        cfg.theme, cfg.lang, cfg.default_drive, cfg.low_space_gb, cfg.large_min_mb, cfg.dup_min_mb, cfg.dry_run, cfg.low_space_alert
+        json_esc(&cfg.theme),
+        json_esc(&cfg.lang),
+        json_esc(&cfg.default_drive),
+        cfg.low_space_gb,
+        cfg.large_min_mb,
+        cfg.dup_min_mb,
+        cfg.dry_run,
+        cfg.low_space_alert
     );
 
     let ledger = extras::load_ledger(40);
     let mut csv = String::from("\u{FEFF}timestamp_unix,operation,status,bytes,target,note\r\n");
     for le in ledger {
-        let tgt = ai_client::redact_prompt_for_ai(&le.target, false).replace('"', "\"\"");
-        let note = ai_client::redact_prompt_for_ai(&le.note, false).replace('"', "\"\"");
-        csv.push_str(&format!("{},\"{}\",\"{}\",{},\"{}\",\"{}\"\r\n", le.ts_secs, le.op, le.status, le.bytes, tgt, note));
+        let tgt = ai_client::redact_prompt_for_ai(&le.target, false);
+        let note = ai_client::redact_prompt_for_ai(&le.note, false);
+        csv.push_str(&format!(
+            "{},{},{},{},{},{}\r\n",
+            le.ts_secs,
+            crate::tools::csv_cell_safe(&le.op),
+            crate::tools::csv_cell_safe(&le.status),
+            le.bytes,
+            crate::tools::csv_cell_safe(&tgt),
+            crate::tools::csv_cell_safe(&note)
+        ));
     }
 
     let panic_txt = fs::read_to_string(std::env::temp_dir().join("tidydrive_glass_panic.log"))
@@ -344,12 +390,19 @@ fn probe_drive_ssd(drive: &str) -> DriveHealthMeta {
             let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
             model = String::from_utf8_lossy(&slice[..end]).trim().to_string();
         }
-        bus_type = match buf[28] {
+        let bus_raw = if returned >= 32 {
+            u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]])
+        } else {
+            0
+        };
+        bus_type = match bus_raw {
             17 => "NVMe",
             11 => "SATA",
             7 => "USB",
             8 => "RAID",
             3 => "ATA",
+            14 => "Virtual",
+            15 => "FileVirtual",
             _ => "Local",
         };
     }
@@ -369,15 +422,18 @@ pub fn query_drive_health_infos() -> Vec<DriveHealthMeta> {
 
 pub fn scan_hidden_system_space() -> Vec<HiddenSpaceRow> {
     let mut rows = Vec::new();
-    for (lbl_z, lbl_e, p, cmd, nz, ne) in [
-        ("休眠文件 (hiberfil.sys)", "Hibernation (hiberfil.sys)", r"C:\hiberfil.sys", "powercfg -h off", "不用休眠功能时，管理员运行命令可立刻释放整块内存大小空间", "If unused, running as Admin reclaims full RAM-sized space"),
-        ("虚拟内存 (pagefile.sys)", "Paging File (pagefile.sys)", r"C:\pagefile.sys", "sysdm.cpl", "建议只在系统属性→高级→性能里改到 D 盘，勿手删", "Move via System Properties → Performance; never delete manually"),
-        ("交换文件 (swapfile.sys)", "Swap File (swapfile.sys)", r"C:\swapfile.sys", "sysdm.cpl", "UWP/现代应用交换文件，由 Windows 自动管理", "Managed automatically by Windows for modern apps"),
-    ] {
-        let pp = Path::new(p);
-        if let Ok(m) = fs::symlink_metadata(pp) {
-            if m.len() > 0 {
-                rows.push(HiddenSpaceRow { label_zh: lbl_z, label_en: lbl_e, path: p.into(), bytes: m.len(), cmd, note_zh: nz, note_en: ne });
+    for drv in win_native::list_fixed_drives() {
+        for (lbl_z, lbl_e, fname, cmd, nz, ne) in [
+            ("休眠文件 (hiberfil.sys)", "Hibernation (hiberfil.sys)", "hiberfil.sys", "powercfg -h off", "不用休眠功能时，管理员运行命令可立刻释放整块内存大小空间", "If unused, running as Admin reclaims full RAM-sized space"),
+            ("虚拟内存 (pagefile.sys)", "Paging File (pagefile.sys)", "pagefile.sys", "sysdm.cpl", "建议只在系统属性→高级→性能里改到 D 盘，勿手删", "Move via System Properties → Performance; never delete manually"),
+            ("交换文件 (swapfile.sys)", "Swap File (swapfile.sys)", "swapfile.sys", "sysdm.cpl", "UWP/现代应用交换文件，由 Windows 自动管理", "Managed automatically by Windows for modern apps"),
+        ] {
+            let p = format!("{drv}\\{fname}");
+            let pp = Path::new(&p);
+            if let Ok(m) = fs::symlink_metadata(pp) {
+                if m.len() > 0 {
+                    rows.push(HiddenSpaceRow { label_zh: lbl_z, label_en: lbl_e, path: p, bytes: m.len(), cmd, note_zh: nz, note_en: ne });
+                }
             }
         }
     }
@@ -482,9 +538,62 @@ fn scan_empty_folders_impl(root: &Path, limit: usize, skip_appdata: bool) -> Vec
     out
 }
 
+/// Resolves a Windows `.lnk` target path via COM `IShellLinkW::GetPath` (supports Unicode/Chinese paths).
+fn resolve_lnk_target_com(lnk_path: &Path) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct Guid { d1: u32, d2: u16, d3: u16, d4: [u8; 8] }
+    #[repr(C)]
+    struct ComObj { vtbl: *const *const core::ffi::c_void }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv: *mut core::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(clsid: *const Guid, unk: *mut core::ffi::c_void, ctx: u32, iid: *const Guid, ppv: *mut *mut core::ffi::c_void) -> i32;
+    }
+    const CLSID_SHELL_LINK: Guid = Guid { d1: 0x00021401, d2: 0x0000, d3: 0x0000, d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] };
+    const IID_ISHELL_LINK_W: Guid = Guid { d1: 0x000214F9, d2: 0x0000, d3: 0x0000, d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] };
+    const IID_IPERSIST_FILE: Guid = Guid { d1: 0x0000010B, d2: 0x0000, d3: 0x0000, d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] };
+    const SLGP_RAWPATH: u32 = 4;
+
+    let wide: Vec<u16> = OsStr::new(lnk_path).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let init_hr = CoInitializeEx(std::ptr::null_mut(), 0x2);
+        let mut p_sl: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(&CLSID_SHELL_LINK, std::ptr::null_mut(), 1, &IID_ISHELL_LINK_W, &mut p_sl);
+        let mut out = None;
+        if hr >= 0 && !p_sl.is_null() {
+            let vt = (*(p_sl as *mut ComObj)).vtbl;
+            let qi: unsafe extern "system" fn(*mut core::ffi::c_void, *const Guid, *mut *mut core::ffi::c_void) -> i32 = std::mem::transmute(*vt.add(0));
+            let release_sl: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 = std::mem::transmute(*vt.add(2));
+            let get_path: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u16, i32, *mut core::ffi::c_void, u32) -> i32 = std::mem::transmute(*vt.add(3));
+            let mut p_pf: *mut core::ffi::c_void = std::ptr::null_mut();
+            if qi(p_sl, &IID_IPERSIST_FILE, &mut p_pf) >= 0 && !p_pf.is_null() {
+                let pf_vt = (*(p_pf as *mut ComObj)).vtbl;
+                let pf_rel: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 = std::mem::transmute(*pf_vt.add(2));
+                let pf_load: unsafe extern "system" fn(*mut core::ffi::c_void, *const u16, u32) -> i32 = std::mem::transmute(*pf_vt.add(5));
+                if pf_load(p_pf, wide.as_ptr(), 0) >= 0 {
+                    let mut buf = [0u16; 1024];
+                    if get_path(p_sl, buf.as_mut_ptr(), buf.len() as i32, std::ptr::null_mut(), SLGP_RAWPATH) >= 0 {
+                        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                        if !s.is_empty() && !s.contains('%') {
+                            out = Some(s);
+                        }
+                    }
+                }
+                pf_rel(p_pf);
+            }
+            release_sl(p_sl);
+        }
+        if init_hr == 0 || init_hr == 1 { CoUninitialize(); }
+        out
+    }
+}
+
 /// Extracts an ASCII drive target like `C:\...\foo.exe` from a Windows `.lnk` binary if present.
 fn extract_lnk_drive_target(bytes: &[u8]) -> Option<String> {
-    // Minimal check: must start with ShellLink header size 0x4C.
     if bytes.len() < 80 || u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0x4C {
         return None;
     }
@@ -528,16 +637,16 @@ pub fn scan_broken_shortcuts_safe(root: &Path, limit: usize) -> Vec<HygieneItem>
         if !p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
             continue;
         }
-        if let Ok(bytes) = fs::read(&p) {
-            if let Some(target) = extract_lnk_drive_target(&bytes) {
-                if is_shortcut_target_genuinely_broken(&target) && native_cleanup::is_safe_to_recycle(&p) {
-                    out.push(HygieneItem {
-                        kind: "broken_lnk",
-                        name: p.file_name().and_then(|s| s.to_str()).unwrap_or("shortcut.lnk").to_string(),
-                        path: p.to_string_lossy().into_owned(),
-                        detail: format!("目标不存在：{target}"),
-                    });
-                }
+        let target = resolve_lnk_target_com(&p)
+            .or_else(|| fs::read(&p).ok().and_then(|bytes| extract_lnk_drive_target(&bytes)));
+        if let Some(target) = target {
+            if is_shortcut_target_genuinely_broken(&target) && native_cleanup::is_safe_to_recycle(&p) {
+                out.push(HygieneItem {
+                    kind: "broken_lnk",
+                    name: p.file_name().and_then(|s| s.to_str()).unwrap_or("shortcut.lnk").to_string(),
+                    path: p.to_string_lossy().into_owned(),
+                    detail: format!("目标不存在：{target}"),
+                });
             }
         }
     }
@@ -548,21 +657,40 @@ pub fn scan_broken_shortcuts_safe(root: &Path, limit: usize) -> Vec<HygieneItem>
 
 pub fn export_breakdown_csv(path: &str, items: &[engine::BreakdownItem]) -> Result<PathBuf, String> {
     let out = export_dir_or_desktop(false).join(format!("tidydrive_scan_{}.csv", ts_now()));
-    let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut buf = String::from("\u{FEFF}root,name,path,is_dir,size_bytes,file_count,category\r\n");
     for it in items {
         buf.push_str(&format!(
             "{},{},{},{},{},{},{}\r\n",
-            esc(path), esc(&it.name), esc(&it.path), it.is_dir, it.size_bytes, it.file_count, esc(engine::category_display(it.category))
+            crate::tools::csv_cell_safe(path),
+            crate::tools::csv_cell_safe(&it.name),
+            crate::tools::csv_cell_safe(&it.path),
+            it.is_dir,
+            it.size_bytes,
+            it.file_count,
+            crate::tools::csv_cell_safe(engine::category_display(it.category))
         ));
     }
-    fs::write(&out, buf).map_err(|e| format!("导出扫描 CSV 失败: {e}"))?;
+    crate::atomic_io::write_text_atomic(&out, &buf).map_err(|e| format!("导出扫描 CSV 失败: {e}"))?;
     Ok(out)
 }
 
 pub fn export_breakdown_json(path: &str, items: &[engine::BreakdownItem]) -> Result<PathBuf, String> {
     let out = export_dir_or_desktop(false).join(format!("tidydrive_scan_{}.json", ts_now()));
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let esc = |s: &str| {
+        let mut o = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '\\' => o.push_str("\\\\"),
+                '"' => o.push_str("\\\""),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                '\t' => o.push_str("\\t"),
+                c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                c => o.push(c),
+            }
+        }
+        o
+    };
     let mut rows = Vec::with_capacity(items.len());
     for it in items {
         rows.push(format!(
@@ -571,7 +699,7 @@ pub fn export_breakdown_json(path: &str, items: &[engine::BreakdownItem]) -> Res
         ));
     }
     let json = format!("{{\n\"root\":\"{}\",\n\"items\":[\n{}\n]\n}}\n", esc(path), rows.join(",\n"));
-    fs::write(&out, json).map_err(|e| format!("导出扫描 JSON 失败: {e}"))?;
+    crate::atomic_io::write_text_atomic(&out, &json).map_err(|e| format!("导出扫描 JSON 失败: {e}"))?;
     Ok(out)
 }
 

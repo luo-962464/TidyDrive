@@ -6,9 +6,10 @@
 //! - Junction repair conflict detection (same-size differing content)
 //! - DPAPI per-profile endpoint binding fingerprint
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -158,6 +159,12 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(d) = cng_sha256_oneshot(data) {
+            return d;
+        }
+    }
     let mut h = Sha256::new();
     h.update(data);
     h.finalize()
@@ -167,11 +174,200 @@ pub fn sha256_hex(data: &[u8]) -> String {
     to_hex(&sha256_bytes(data))
 }
 
-/// Streams a file with a 1 MiB buffer and returns lowercase hex SHA-256.
+#[cfg(target_os = "windows")]
+mod cng {
+    use super::OnceLock;
+
+    type NtStatus = i32;
+    type Handle = *mut core::ffi::c_void;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            ph_algorithm: *mut Handle,
+            psz_alg_id: *const u16,
+            psz_implementation: *const u16,
+            dw_flags: u32,
+        ) -> NtStatus;
+        fn BCryptGetProperty(
+            h_object: Handle,
+            psz_property: *const u16,
+            pb_output: *mut u8,
+            cb_output: u32,
+            pcb_result: *mut u32,
+            dw_flags: u32,
+        ) -> NtStatus;
+        fn BCryptCreateHash(
+            h_algorithm: Handle,
+            ph_hash: *mut Handle,
+            pb_hash_object: *mut u8,
+            cb_hash_object: u32,
+            pb_secret: *const u8,
+            cb_secret: u32,
+            dw_flags: u32,
+        ) -> NtStatus;
+        fn BCryptHashData(h_hash: Handle, pb_input: *const u8, cb_input: u32, dw_flags: u32) -> NtStatus;
+        fn BCryptFinishHash(h_hash: Handle, pb_output: *mut u8, cb_output: u32, dw_flags: u32) -> NtStatus;
+        fn BCryptDestroyHash(h_hash: Handle) -> NtStatus;
+    }
+
+    struct AlgProvider {
+        handle: usize,
+        obj_len: usize,
+    }
+
+    fn alg() -> Option<&'static AlgProvider> {
+        static PROV: OnceLock<Option<AlgProvider>> = OnceLock::new();
+        PROV.get_or_init(|| {
+            const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0;
+            let alg_id: Vec<u16> = "SHA256\0".encode_utf16().collect();
+            let prop_len: Vec<u16> = "ObjectLength\0".encode_utf16().collect();
+            let mut h: Handle = core::ptr::null_mut();
+            if unsafe { BCryptOpenAlgorithmProvider(&mut h, alg_id.as_ptr(), core::ptr::null(), BCRYPT_ALG_HANDLE_HMAC_FLAG) } != 0 || h.is_null() {
+                return None;
+            }
+            let mut obj_len_bytes = [0u8; 4];
+            let mut ret = 0u32;
+            let rc = unsafe {
+                BCryptGetProperty(h, prop_len.as_ptr(), obj_len_bytes.as_mut_ptr(), 4, &mut ret, 0)
+            };
+            if rc != 0 || ret != 4 {
+                return None;
+            }
+            let obj_len = u32::from_le_bytes(obj_len_bytes) as usize;
+            if obj_len == 0 || obj_len > 65_536 {
+                return None;
+            }
+            Some(AlgProvider { handle: h as usize, obj_len })
+        })
+        .as_ref()
+    }
+
+    pub struct CngHasher {
+        handle: Handle,
+        _obj: Vec<u8>,
+    }
+
+    impl CngHasher {
+        pub fn new() -> Option<Self> {
+            let p = alg()?;
+            let mut obj = vec![0u8; p.obj_len];
+            let mut h: Handle = core::ptr::null_mut();
+            let rc = unsafe {
+                BCryptCreateHash(
+                    p.handle as Handle,
+                    &mut h,
+                    obj.as_mut_ptr(),
+                    obj.len() as u32,
+                    core::ptr::null(),
+                    0,
+                    0,
+                )
+            };
+            if rc != 0 || h.is_null() {
+                None
+            } else {
+                Some(Self { handle: h, _obj: obj })
+            }
+        }
+
+        pub fn update(&mut self, data: &[u8]) -> bool {
+            let mut off = 0usize;
+            while off < data.len() {
+                let chunk = (data.len() - off).min(u32::MAX as usize);
+                if unsafe { BCryptHashData(self.handle, data[off..].as_ptr(), chunk as u32, 0) } != 0 {
+                    return false;
+                }
+                off += chunk;
+            }
+            true
+        }
+
+        pub fn finish(self) -> Option<[u8; 32]> {
+            let mut out = [0u8; 32];
+            let rc = unsafe { BCryptFinishHash(self.handle, out.as_mut_ptr(), 32, 0) };
+            if rc == 0 { Some(out) } else { None }
+        }
+    }
+
+    impl Drop for CngHasher {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { BCryptDestroyHash(self.handle) };
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cng_sha256_oneshot(data: &[u8]) -> Option<[u8; 32]> {
+    let mut h = cng::CngHasher::new()?;
+    if !h.update(data) {
+        return None;
+    }
+    h.finish()
+}
+
+fn open_sequential_read(path: &Path) -> Result<File, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+            .map_err(|e| format!("打开文件失败: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| format!("打开文件失败: {e}"))
+    }
+}
+
+fn read_up_to(f: &mut File, buf: &mut [u8]) -> Result<usize, String> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = f.read(&mut buf[total..]).map_err(|e| format!("读取文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+/// Streams a file with a 1 MiB buffer (`FILE_FLAG_SEQUENTIAL_SCAN` + Windows CNG hardware SHA-NI/AVX2)
+/// and returns lowercase hex SHA-256. Falls back transparently to pure-Rust `Sha256` if CNG fails.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
-    let mut h = Sha256::new();
+    let mut f = open_sequential_read(path)?;
     let mut buf = vec![0u8; 1024 * 1024];
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(mut ch) = cng::CngHasher::new() {
+            let mut ok = true;
+            loop {
+                let n = f.read(&mut buf).map_err(|e| format!("读取文件失败: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                if !ch.update(&buf[..n]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Some(digest) = ch.finish() {
+                    return Ok(to_hex(&digest));
+                }
+            }
+            let _ = f.seek(SeekFrom::Start(0));
+        }
+    }
+    let mut h = Sha256::new();
     loop {
         let n = f.read(&mut buf).map_err(|e| format!("读取文件失败: {e}"))?;
         if n == 0 {
@@ -182,21 +378,40 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(to_hex(&h.finalize()))
 }
 
-/// Fast partial fingerprint: SHA-256 of file length + first 64 KiB + last 64 KiB.
+/// Fast partial fingerprint: SHA-256 of file length + first 64 KiB + last 64 KiB (short-read safe).
 pub fn sha256_edge_128k(path: &Path, known_size: u64) -> Result<String, String> {
     const CHUNK: u64 = 64 * 1024;
-    let mut f = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
-    let mut h = Sha256::new();
-    h.update(&known_size.to_le_bytes());
+    let mut f = open_sequential_read(path)?;
     let mut buf = vec![0u8; CHUNK as usize];
-    let head = f.read(&mut buf).map_err(|e| format!("读取头部失败: {e}"))?;
-    h.update(&buf[..head]);
-    if known_size > CHUNK {
+    let head = read_up_to(&mut f, &mut buf)?;
+    let mut tail_buf = Vec::new();
+    let tail_len = if known_size > CHUNK {
         let tail_start = known_size.saturating_sub(CHUNK);
         f.seek(SeekFrom::Start(tail_start))
             .map_err(|e| format!("定位尾部失败: {e}"))?;
-        let tail = f.read(&mut buf).map_err(|e| format!("读取尾部失败: {e}"))?;
-        h.update(&buf[..tail]);
+        tail_buf.resize(CHUNK as usize, 0);
+        read_up_to(&mut f, &mut tail_buf)?
+    } else {
+        0
+    };
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(mut ch) = cng::CngHasher::new() {
+            if ch.update(&known_size.to_le_bytes())
+                && ch.update(&buf[..head])
+                && ch.update(&tail_buf[..tail_len])
+            {
+                if let Some(digest) = ch.finish() {
+                    return Ok(to_hex(&digest));
+                }
+            }
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(&known_size.to_le_bytes());
+    h.update(&buf[..head]);
+    if tail_len > 0 {
+        h.update(&tail_buf[..tail_len]);
     }
     Ok(to_hex(&h.finalize()))
 }
@@ -219,12 +434,21 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
-        let fp = std::env::temp_dir().join("tidydrive_sha256_test.bin");
-        let payload = vec![0x5Au8; 160 * 1024];
+        let fp = std::env::temp_dir().join(format!("tidydrive_sha256_test_{}.bin", std::process::id()));
+        let payload: Vec<u8> = (0usize..(2 * 1024 * 1024 + 137)).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
         std::fs::write(&fp, &payload).unwrap();
-        assert_eq!(sha256_file(&fp).unwrap(), sha256_hex(&payload));
+        let mut pure = Sha256::new();
+        pure.update(&payload);
+        let pure_hex = to_hex(&pure.finalize());
+        assert_eq!(sha256_file(&fp).unwrap(), pure_hex, "CNG sha256_file must match pure Rust SHA-256");
+        assert_eq!(sha256_hex(&payload), pure_hex, "CNG sha256_hex must match pure Rust SHA-256");
         let e1 = sha256_edge_128k(&fp, payload.len() as u64).unwrap();
         assert_eq!(e1.len(), 64);
+        let mut edge_pure = Sha256::new();
+        edge_pure.update(&(payload.len() as u64).to_le_bytes());
+        edge_pure.update(&payload[..64 * 1024]);
+        edge_pure.update(&payload[payload.len() - 64 * 1024..]);
+        assert_eq!(e1, to_hex(&edge_pure.finalize()));
         let _ = std::fs::remove_file(&fp);
     }
 }

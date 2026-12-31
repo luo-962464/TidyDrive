@@ -33,7 +33,7 @@ pub(crate) enum CacheFilter { All, L1, L2, System, App, Dev, Migrate }
 
 pub(crate) enum BgMsg {
     Overview { drives: Vec<VolumeStats>, rb: RecycleBinStats, rb_pol: Vec<RecyclePolicy> },
-    Breakdown { epoch: u64, bd: DriveBreakdown, used_mft: bool, mft_recs: u64, mft_index: Vec<IndexedEntry> },
+    Breakdown { epoch: u64, bd: DriveBreakdown, used_mft: bool, mft_recs: u64, mft_index: Vec<IndexedEntry>, mft_arena: Option<arena_index::ArenaTree>, mft_usn: Option<(u64, i64)> },
     Children { epoch: u64, path: String, items: Vec<BreakdownItem>, elapsed_ms: f64, is_exp: bool },
     DrillPrewarm { path: String, items: Vec<BreakdownItem>, elapsed_ms: f64 },
     DrillLarge { epoch: u64, path: String, files: Vec<LargeFileItem>, elapsed_ms: f64 },

@@ -339,11 +339,31 @@ pub fn scan_hot_cold_presets() -> Vec<HotColdPreset> {
 }
 
 pub fn quick_search_files(root: &Path, query: &str, max_entries: usize) -> (Vec<SearchHit>, f64) {
+    quick_search_files_opts(root, query, max_entries, None)
+}
+
+/// Single-pass Win32 `FindFirstFileExW` search with Top-K min-heap (ranks largest hits globally instead
+/// of halting at the first 100 matches) and optional cooperative cancellation. Supports empty `query`.
+pub fn quick_search_files_opts(
+    root: &Path,
+    query: &str,
+    max_entries: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (Vec<SearchHit>, f64) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, MAX_PATH};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+    const TOP_K: usize = 100;
     let t0 = Instant::now();
     let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return (Vec::new(), 0.0);
-    }
     let root_s = root.to_string_lossy().trim().to_lowercase();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     if root_s.is_empty() || root_s == "all" {
@@ -370,46 +390,76 @@ pub fn quick_search_files(root: &Path, query: &str, max_entries: usize) -> (Vec<
     }
 
     let mut visited_dirs: HashSet<String> = HashSet::new();
-    let mut hits = Vec::new();
+    let mut heap: BinaryHeap<Reverse<(u64, String, String)>> = BinaryHeap::with_capacity(TOP_K + 1);
     let mut seen = 0usize;
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     while let Some(cur) = queue.pop_front() {
-        if seen >= max_entries || hits.len() >= 100 {
+        if seen >= max_entries || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
-        if !visited_dirs.insert(cur.to_string_lossy().to_lowercase()) {
+        let cur_s = cur.to_string_lossy();
+        if !visited_dirs.insert(cur_s.trim_end_matches('\\').to_lowercase()) {
             continue;
         }
-        let Ok(rd) = fs::read_dir(&cur) else { continue; };
-        for ent in rd.flatten() {
-            seen += 1;
-            if seen >= max_entries {
+        let pat_raw = if cur_s.ends_with('\\') { format!("{cur_s}*") } else { format!("{cur_s}\\*") };
+        let pat_s = if pat_raw.encode_utf16().count() >= 240 && !pat_raw.starts_with(r"\\?\") {
+            format!(r"\\?\{}", pat_raw.replace('/', "\\"))
+        } else {
+            pat_raw
+        };
+        let wpat: Vec<u16> = OsStr::new(&pat_s).encode_wide().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            FindFirstFileExW(
+                wpat.as_ptr(),
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            continue;
+        }
+        let base_s = cur_s.trim_end_matches('\\');
+        loop {
+            if seen >= max_entries || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break;
             }
-            let p = ent.path();
-            let name = ent.file_name().to_string_lossy().into_owned();
-            let nl = name.to_lowercase();
-            if nl == "$recycle.bin" || nl == "system volume information" || nl == "winsxs" {
-                continue;
-            }
-            // P1-8: skip NTFS Junctions accurately via GetFileAttributesW
-            if crate::native_cleanup::is_reparse_point_path(&p) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&p) else { continue; };
-            if meta.is_dir() {
-                queue.push_back(p);
-            } else if nl.contains(&q) {
-                hits.push(SearchHit {
-                    name,
-                    path: p.to_string_lossy().into_owned(),
-                    size_bytes: meta.len(),
-                });
-                if hits.len() >= 100 {
-                    break;
+            let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(MAX_PATH as usize);
+            let name = String::from_utf16_lossy(&data.cFileName[..len]);
+            if name != "." && name != ".." {
+                seen += 1;
+                let nl = name.to_lowercase();
+                let attrs = data.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                if !is_reparse && nl != "$recycle.bin" && nl != "system volume information" && nl != "winsxs" {
+                    if is_dir {
+                        queue.push_back(PathBuf::from(format!("{base_s}\\{name}")));
+                    } else if q.is_empty() || nl.contains(&q) {
+                        let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                        let push_it = heap.len() < TOP_K || heap.peek().is_some_and(|Reverse((min_s, _, _))| sz > *min_s);
+                        if push_it {
+                            let full = format!("{base_s}\\{name}");
+                            heap.push(Reverse((sz, name, full)));
+                            if heap.len() > TOP_K {
+                                let _ = heap.pop();
+                            }
+                        }
+                    }
                 }
             }
+            if unsafe { FindNextFileW(h, &mut data) } == 0 {
+                break;
+            }
         }
+        unsafe { FindClose(h) };
     }
+    let mut hits: Vec<SearchHit> = heap
+        .into_iter()
+        .map(|Reverse((size_bytes, name, path))| SearchHit { name, path, size_bytes })
+        .collect();
     hits.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
     (hits, t0.elapsed().as_secs_f64() * 1000.0)
 }
