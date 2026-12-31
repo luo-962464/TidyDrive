@@ -179,26 +179,9 @@ pub fn check_github_latest_release(current_version: &str) -> Result<(String, Str
 }
 
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let pos = json.find(&pat)?;
-    let rest = json[pos + pat.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut esc = false;
-    for ch in rest.chars() {
-        if esc {
-            out.push(ch);
-            esc = false;
-        } else if ch == '\\' {
-            esc = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
+    crate::json_min::parse_json(json)
+        .ok()
+        .and_then(|v| v.get(key).and_then(|s| s.as_str()).map(|s| s.to_string()))
 }
 
 /// Optional Feishu / Tencent Survey feedback URL for everyday Chinese users (no GitHub account needed).

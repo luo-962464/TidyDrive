@@ -178,7 +178,11 @@ pub fn check_junction_health(candidate_paths: &[String]) -> Vec<JunctionHealth> 
                 Ok(tgt) => {
                     let clean_tgt = tgt.to_string_lossy().trim_start_matches(r"\\?\").to_string();
                     let tp = Path::new(&clean_tgt);
-                    let healthy = tp.is_dir() || tp.is_file();
+                    let drive_mounted = clean_tgt
+                        .get(..2)
+                        .filter(|d| d.as_bytes()[0].is_ascii_alphabetic() && d.as_bytes()[1] == b':')
+                        .is_none_or(|d| Path::new(&format!("{d}\\")).exists());
+                    let healthy = if drive_mounted { tp.is_dir() || tp.is_file() } else { false };
                     out.push(JunctionHealth {
                         path: raw.clone(),
                         target: clean_tgt,
@@ -338,6 +342,7 @@ pub fn scan_hot_cold_presets() -> Vec<HotColdPreset> {
     out
 }
 
+#[allow(dead_code)]
 pub fn quick_search_files(root: &Path, query: &str, max_entries: usize) -> (Vec<SearchHit>, f64) {
     quick_search_files_opts(root, query, max_entries, None)
 }
@@ -768,6 +773,15 @@ fn find_exe_on_path(exe_name: &str) -> Option<PathBuf> {
 }
 
 pub fn detect_tools_catalog(active_drive: &str, index_count: usize) -> Vec<EngineToolItem> {
+    static CATALOG_CACHE: OnceLock<Mutex<Option<(Instant, String, usize, Vec<EngineToolItem>)>>> = OnceLock::new();
+    let lock = CATALOG_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, ref drv, cnt, ref list)) = *g {
+            if ts.elapsed().as_secs() < 60 && drv.eq_ignore_ascii_case(active_drive) && cnt == index_count {
+                return list.clone();
+            }
+        }
+    }
     let elevated = is_process_elevated();
     let usn = crate::ntfs_mft::query_usn_status(active_drive);
     let mut out = vec![
@@ -828,6 +842,9 @@ pub fn detect_tools_catalog(active_drive: &str, index_count: usize) -> Vec<Engin
             status_label: if found.is_some() { "已检测到" } else { "可选未安装" },
             detail: found.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| desc.into()),
         });
+    }
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), active_drive.to_string(), index_count, out.clone()));
     }
     out
 }

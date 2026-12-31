@@ -31,16 +31,8 @@ impl App {
         F: FnOnce() + Send + 'static,
     {
         let tx = self.tx.clone();
-        thread::spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-            if let Err(payload) = res {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown worker panic".into());
-                let _ = tx.send(BgMsg::WorkerPanic { task, msg });
-            }
+        self.task_mgr.spawn_panic_safe(task, f, move |t, msg| {
+            let _ = tx.send(BgMsg::WorkerPanic { task: t, msg });
         });
     }
 
@@ -761,13 +753,15 @@ impl App {
         let root = self.exp_root.clone();
         let min_b = self.search_min_mb.saturating_mul(1024 * 1024);
         let cat = self.search_cat;
+        let cancel = self.cancel_flag.clone();
         let tx = self.tx.clone();
         let epoch = self.cancel_epoch;
-        thread::spawn(move || {
-            let q = if query.trim().is_empty() { "." } else { query.trim() };
-            let (mut hits, elapsed_ms) = pro::quick_search_files(Path::new(&root), q, 45_000);
+        self.spawn_guarded("search", move || {
+            let (mut hits, elapsed_ms) = pro::quick_search_files_opts(Path::new(&root), query.trim(), 45_000, Some(&cancel));
             hits.retain(|h| h.size_bytes >= min_b && cat.is_none_or(|c| engine::classify_file_with_size(&h.path, h.size_bytes) == c));
-            let _ = tx.send(BgMsg::Search { epoch, hits, elapsed_ms, query });
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::Search { epoch, hits, elapsed_ms, query });
+            }
         });
     }
 
@@ -837,8 +831,10 @@ impl App {
         self.spawn_guarded("mig", move || {
             if cancel.load(Ordering::Relaxed) { return; }
             let (items, elapsed_ms) = engine::scan_migration_candidates_with_pins(&pins);
+            let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+            let junction_broken_count = pro::check_junction_health(&paths).iter().filter(|h| !h.healthy).count();
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMsg::Migration { epoch, items, elapsed_ms });
+                let _ = tx.send(BgMsg::Migration { epoch, items, elapsed_ms, junction_broken_count });
             }
         });
     }
@@ -1345,11 +1341,9 @@ impl App {
                     }
                     self.suspects_busy = false;
                 }
-                BgMsg::Migration { epoch, items, elapsed_ms } => {
+                BgMsg::Migration { epoch, items, elapsed_ms, junction_broken_count } => {
                     if epoch == self.cancel_epoch {
-                        let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-                        let health = pro::check_junction_health(&paths);
-                        self.junction_broken_count = health.iter().filter(|h| !h.healthy).count();
+                        self.junction_broken_count = junction_broken_count;
                         self.mig_items = items;
                         self.mig_ms = elapsed_ms;
                         self.mig_busy = false;
@@ -1632,6 +1626,66 @@ impl App {
                         _ => {}
                     }
                     self.toast(format!("后台任务 ({task}) 异常已安全隔离：{}", ellipsize_end(&msg, 48)), true);
+                }
+                BgMsg::BentoExported(res) => match res {
+                    Ok(out) => {
+                        extras::append_ledger("生成战报", &out.to_string_lossy(), 0, &format!("分享战绩图 PNG ({})", self.bento_ratio));
+                        self.ledger_entries = extras::load_ledger(10);
+                        self.toast(format!("已保存战绩图到桌面：{}", out.file_name().unwrap_or_default().to_string_lossy()), false);
+                    }
+                    Err(e) => self.toast(e, true),
+                },
+                BgMsg::ArchiveDone { res, preview, ledger } => {
+                    self.ledger_entries = ledger;
+                    self.archive_preview = preview;
+                    match res {
+                        Ok((n, b, sk)) => {
+                            self.archive_excluded.clear();
+                            let msg = if sk > 0 {
+                                format!("已整理归档 {n} 个文件（{}），跳过 {sk} 个（见账本）", engine::fmt_bytes(b))
+                            } else {
+                                format!("已整理归档 {n} 个文件（{}），零覆盖", engine::fmt_bytes(b))
+                            };
+                            self.toast(msg, sk > 0 && n == 0);
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+                BgMsg::VaultOpDone { msg, is_err, items, ledger, removed_heur, requeue_basket } => {
+                    self.vault_items = items;
+                    self.ledger_entries = ledger;
+                    if let Some(p) = removed_heur {
+                        if let Some(st) = &mut self.heur_stats {
+                            st.findings.retain(|f| !f.path.eq_ignore_ascii_case(&p));
+                        }
+                        self.drill_cache.clear();
+                        self.bd_cache.clear();
+                    }
+                    if !requeue_basket.is_empty() {
+                        self.basket.extend(requeue_basket);
+                    }
+                    if !is_err && msg.contains("恢复") {
+                        self.drill_cache.clear();
+                    }
+                    self.toast(msg, is_err);
+                }
+                BgMsg::ReportReady { title, line1, md } => {
+                    self.report_preview_md = md;
+                    self.report_scroll = 0;
+                    self.modal = Some(PendingModal {
+                        title,
+                        line1,
+                        line2: String::new(),
+                        confirm_label: i18n::tr(&self.lang, "知道了", "Close").into(),
+                        is_danger: false,
+                        kind: ModalKind::ReportPreview,
+                    });
+                }
+                BgMsg::MigCatalogReady(catalog) => {
+                    self.mig_catalog = catalog;
+                }
+                BgMsg::ToastNotice { msg, is_err } => {
+                    self.toast(msg, is_err);
                 }
                 BgMsg::UpdateChecked(res) => {
                     self.update_checking = false;

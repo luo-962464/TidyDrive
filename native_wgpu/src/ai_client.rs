@@ -44,6 +44,15 @@ extern "system" {
     fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 }
 
+struct LocalFreeGuard(*mut u8);
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0 as *mut core::ffi::c_void) };
+        }
+    }
+}
+
 #[link(name = "winhttp")]
 extern "system" {
     fn WinHttpOpen(
@@ -181,8 +190,8 @@ pub fn dpapi_protect_scoped(plain: &[u8], profile_id: &str, provider: &str, base
     if ok == 0 {
         return Err("DPAPI CryptProtectData failed".into());
     }
+    let _g = LocalFreeGuard(out_blob.pb_data);
     let bytes = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }.to_vec();
-    unsafe { LocalFree(out_blob.pb_data as *mut core::ffi::c_void) };
     Ok(bytes)
 }
 
@@ -208,8 +217,8 @@ pub fn dpapi_unprotect_scoped(cipher: &[u8], profile_id: &str, provider: &str, b
     if ok == 0 {
         return Err("DPAPI 解密失败（可能更换了端点 URL 或账号，已拒用旧密钥）".into());
     }
+    let _g = LocalFreeGuard(out_blob.pb_data);
     let bytes = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }.to_vec();
-    unsafe { LocalFree(out_blob.pb_data as *mut core::ffi::c_void) };
     Ok(bytes)
 }
 
@@ -235,8 +244,8 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     if ok == 0 {
         return Err("DPAPI CryptProtectData failed".into());
     }
+    let _g = LocalFreeGuard(out_blob.pb_data);
     let bytes = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }.to_vec();
-    unsafe { LocalFree(out_blob.pb_data as *mut core::ffi::c_void) };
     Ok(bytes)
 }
 
@@ -261,8 +270,8 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     if ok == 0 {
         return Err("DPAPI CryptUnprotectData failed".into());
     }
+    let _g = LocalFreeGuard(out_blob.pb_data);
     let bytes = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }.to_vec();
-    unsafe { LocalFree(out_blob.pb_data as *mut core::ffi::c_void) };
     Ok(bytes)
 }
 
@@ -780,6 +789,7 @@ pub fn build_chat_payload(model: &str, system_prompt: &str, user_prompt: &str) -
     build_payload_for(ApiProtocol::OpenAiCompat, model, system_prompt, user_prompt)
 }
 
+#[allow(dead_code)]
 fn read_json_string_at(bytes: &[u8], start_quote_idx: usize) -> Option<String> {
     let mut i = start_quote_idx + 1;
     let mut out = String::new();
@@ -841,74 +851,53 @@ fn read_json_string_at(bytes: &[u8], start_quote_idx: usize) -> Option<String> {
 }
 
 fn find_json_string_for_key(json: &str, key: &str) -> Option<String> {
-    let bytes = json.as_bytes();
-    let needle = format!("\"{key}\"");
-    let nb = needle.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            if i + nb.len() <= bytes.len() && &bytes[i..i + nb.len()] == nb {
-                let mut idx = i + nb.len();
-                while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                    idx += 1;
-                }
-                if idx < bytes.len() && bytes[idx] == b':' {
-                    idx += 1;
-                    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                        idx += 1;
-                    }
-                    if idx < bytes.len() && bytes[idx] == b'"' {
-                        return read_json_string_at(bytes, idx);
-                    }
-                }
-            }
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        i += 1;
-    }
-    None
+    crate::json_min::parse_json(json)
+        .ok()
+        .and_then(|v| v.find_first_str(key).map(|s| s.to_string()))
 }
 
-/// Extracts OpenAI `"content"`, Ollama native `/api/chat` `"message.content"`, Gemini/Anthropic `"text"`, or `"error.message"` safely.
+/// Extracts OpenAI `"choices[0].message.content"`, Ollama native `/api/chat` `"message.content"`,
+/// Gemini `"candidates[0].content.parts[0].text"`, Anthropic `"content[0].text"`, or `"error.message"` safely.
 pub fn extract_chat_content(json: &str) -> Result<String, String> {
-    if let Some(s) = find_json_string_for_key(json, "content") {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+    if let Ok(root) = crate::json_min::parse_json(json) {
+        let pick = root
+            .get("choices")
+            .and_then(|v| v.as_arr())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|s| s.as_str())
+            .or_else(|| {
+                root.get("candidates")
+                    .and_then(|v| v.as_arr())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("content"))
+                    .and_then(|ct| ct.get("parts"))
+                    .and_then(|p| p.as_arr())
+                    .and_then(|a| a.first())
+                    .and_then(|pt| pt.get("text"))
+                    .and_then(|s| s.as_str())
+            })
+            .or_else(|| {
+                root.get("content")
+                    .and_then(|v| v.as_arr())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("text"))
+                    .and_then(|s| s.as_str())
+            })
+            .or_else(|| root.get("message").and_then(|m| m.get("content")).and_then(|s| s.as_str()))
+            .or_else(|| root.get("response").and_then(|s| s.as_str()))
+            .or_else(|| root.find_first_str("content"))
+            .or_else(|| root.find_first_str("text"));
+        if let Some(s) = pick.map(str::trim).filter(|t| !t.is_empty()) {
+            return Ok(s.to_string());
         }
-    }
-    if let Some(s) = find_json_string_for_key(json, "text") {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+        if let Some(err) = root.get("error").and_then(|e| e.get("message").and_then(|s| s.as_str()).or_else(|| e.as_str())) {
+            return Err(format!("接口返回错误: {err}"));
         }
-    }
-    if let Some(s) = find_json_string_for_key(json, "response") {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+        if let Some(msg) = root.get("message").and_then(|s| s.as_str()) {
+            return Err(format!("接口返回错误: {msg}"));
         }
-    }
-    if let Some(s) = find_json_string_for_key(json, "error") {
-        return Err(format!("接口返回错误: {s}"));
-    }
-    if let Some(s) = find_json_string_for_key(json, "message") {
-        return Err(format!("接口返回错误: {s}"));
     }
     Err(format!("未能解析模型响应：{}", &json.chars().take(160).collect::<String>()))
 }
@@ -1179,30 +1168,20 @@ pub fn test_ai_connection_timed(cfg: &AiConfig) -> Result<(String, u128), String
     Ok((msg, t0.elapsed().as_millis()))
 }
 
-/// Parses Ollama `GET /api/tags` JSON response into installed model names.
+/// Parses Ollama `GET /api/tags` JSON response into installed model names via strict RFC 8259 JSON parser.
 #[allow(dead_code)]
 pub fn parse_ollama_tags_json(json: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let bytes = json.as_bytes();
-    let needle = b"\"name\"";
-    let mut i = 0;
-    while i + needle.len() < bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let mut idx = i + needle.len();
-            while idx < bytes.len() && (bytes[idx] == b':' || bytes[idx].is_ascii_whitespace()) {
-                idx += 1;
-            }
-            if idx < bytes.len() && bytes[idx] == b'"' {
-                if let Some(s) = read_json_string_at(bytes, idx) {
-                    if !s.is_empty() && !out.contains(&s) {
-                        out.push(s);
+    if let Ok(root) = crate::json_min::parse_json(json) {
+        if let Some(models) = root.get("models").and_then(|v| v.as_arr()) {
+            for m in models {
+                if let Some(s) = m.get("name").and_then(|v| v.as_str()) {
+                    if !s.is_empty() && !out.iter().any(|x| x == s) {
+                        out.push(s.to_string());
                     }
                 }
             }
-            i = idx;
-            continue;
         }
-        i += 1;
     }
     out
 }

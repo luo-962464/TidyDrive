@@ -50,130 +50,57 @@ pub fn verify_rulepack_sha256(path: &Path, expected_hex: &str) -> Result<bool, S
     Ok(actual.eq_ignore_ascii_case(expected_hex.trim()))
 }
 
-fn json_str(obj: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = obj.find(&needle)?;
-    let bytes = obj.as_bytes();
-    let mut i = pos + needle.len();
-    while i < bytes.len() && (bytes[i] == b':' || bytes[i].is_ascii_whitespace()) { i += 1; }
-    if i >= bytes.len() || bytes[i] != b'"' { return None; }
-    i += 1;
-    let mut out = String::new();
-    while i < bytes.len() {
-        let ch = obj[i..].chars().next()?;
-        i += ch.len_utf8();
-        if ch == '\\' {
-            let esc = obj[i..].chars().next()?;
-            i += esc.len_utf8();
-            match esc {
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex = obj.get(i..i + 4)?;
-                    let cp = u32::from_str_radix(hex, 16).ok()?;
-                    if let Some(c) = char::from_u32(cp) { out.push(c); }
-                    i += 4;
-                }
-                other => out.push(other),
-            }
-            continue;
-        }
-        if ch == '"' { break; }
-        out.push(ch);
-    }
-    Some(out)
-}
-
-fn json_bool(obj: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let pos = obj.find(&needle)?;
-    let rest = obj.get(pos + needle.len()..)?;
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if rest.starts_with("true") { Some(true) }
-    else if rest.starts_with("false") { Some(false) }
-    else { None }
-}
-
 pub fn parse_rulepack_json(json: &str) -> Vec<RulePackEntry> {
     let mut out = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
-    let Some(arr_pos) = json.find("\"rules\"") else { return out; };
-    let tail = &json[arr_pos..];
-    let Some(arr_open) = tail.find('[') else { return out; };
-    let arr = &tail[arr_open..];
-    let mut cur = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut depth_arr = 0usize;
-    let mut obj_start: Option<usize> = None;
-    let bytes = arr.as_bytes();
-    while cur < bytes.len() {
-        let b = bytes[cur];
-        if in_str {
-            if esc { esc = false; }
-            else if b == b'\\' { esc = true; }
-            else if b == b'"' { in_str = false; }
-            cur += 1;
+    let Ok(root) = crate::json_min::parse_json(json) else { return out; };
+    let Some(arr) = root.get("rules").and_then(crate::json_min::JsonVal::as_arr) else { return out; };
+    for obj in arr {
+        if out.len() >= 128 { break; }
+        let Some(id) = obj.get("id").and_then(crate::json_min::JsonVal::as_str).map(str::to_string) else { continue; };
+        let Some(rel_pattern) = obj.get("rel_pattern").and_then(crate::json_min::JsonVal::as_str) else { continue; };
+        let rt = rel_pattern.trim();
+        if rt.is_empty()
+            || rt.len() > 220
+            || rt.contains("..")
+            || rt.contains(':')
+            || rt.starts_with(['\\', '/'])
+            || rt == "*"
+            || rt.contains("**")
+            || rt.split(['\\', '/']).any(|s| s == "." || s.trim().is_empty())
+            || rt.to_lowercase().contains("program files")
+            || rt.to_lowercase().contains("windows\\")
+        {
             continue;
         }
-        match b {
-            b'"' => in_str = true,
-            b'[' => depth_arr += 1,
-            b']' => {
-                depth_arr = depth_arr.saturating_sub(1);
-                if depth_arr == 0 { break; }
-            }
-            b'{' if obj_start.is_none() => obj_start = Some(cur),
-            b'}' => {
-                if let Some(st) = obj_start.take() {
-                    let obj = &arr[st..=cur];
-                    if out.len() >= 128 { break; }
-                    let Some(id) = json_str(obj, "id") else { cur += 1; continue; };
-                    let Some(rel_pattern) = json_str(obj, "rel_pattern") else { cur += 1; continue; };
-                    let rt = rel_pattern.trim();
-                    if rt.is_empty()
-                        || rt.len() > 220
-                        || rt.contains("..")
-                        || rt.contains(':')
-                        || rt.starts_with(['\\', '/'])
-                        || rt == "*"
-                        || rt.contains("**")
-                        || rt.split(['\\', '/']).any(|s| s == "." || s.trim().is_empty())
-                        || rt.to_lowercase().contains("program files")
-                        || rt.to_lowercase().contains("windows\\")
-                    {
-                        cur += 1;
-                        continue;
-                    }
-                    let env_base = json_str(obj, "env_base").unwrap_or_else(|| "LOCALAPPDATA".into()).to_uppercase();
-                    if !matches!(env_base.as_str(), "LOCALAPPDATA" | "APPDATA" | "USERPROFILE" | "ALL_DRIVES") {
-                        cur += 1;
-                        continue;
-                    }
-                    if !seen_ids.insert(id.to_lowercase()) {
-                        cur += 1;
-                        continue;
-                    }
-                    let name = json_str(obj, "name").unwrap_or_else(|| id.clone());
-                    let enabled = json_bool(obj, "enabled").unwrap_or(true);
-                    out.push(RulePackEntry {
-                        id,
-                        name,
-                        env_base,
-                        rel_pattern: rt.to_string(),
-                        risk: "L2".into(), // External packs are ALWAYS clamped to L2 (never auto-checked!)
-                        enabled,
-                    });
-                }
-            }
-            _ => {}
+        let env_base = obj
+            .get("env_base")
+            .and_then(crate::json_min::JsonVal::as_str)
+            .unwrap_or("LOCALAPPDATA")
+            .to_uppercase();
+        if !matches!(env_base.as_str(), "LOCALAPPDATA" | "APPDATA" | "USERPROFILE" | "ALL_DRIVES") {
+            continue;
         }
-        cur += 1;
+        if !seen_ids.insert(id.to_lowercase()) {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(crate::json_min::JsonVal::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| id.clone());
+        let enabled = obj
+            .get("enabled")
+            .and_then(crate::json_min::JsonVal::as_bool)
+            .unwrap_or(true);
+        out.push(RulePackEntry {
+            id,
+            name,
+            env_base,
+            rel_pattern: rt.to_string(),
+            risk: "L2".into(), // External packs are ALWAYS clamped to L2 (never auto-checked!)
+            enabled,
+        });
     }
     out
 }

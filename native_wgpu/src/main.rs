@@ -39,6 +39,7 @@ mod heuristic;
 mod i18n;
 mod icons;
 mod input;
+mod json_min;
 mod media_sim;
 mod migrator;
 mod ntfs_mft;
@@ -46,6 +47,7 @@ mod pro;
 mod quarantine;
 mod renderer;
 mod rulepack;
+mod task_mgr;
 mod tools;
 mod v24_features;
 mod winapp_rules;
@@ -744,6 +746,7 @@ struct App {
 
     tx: Sender<BgMsg>,
     rx: Receiver<BgMsg>,
+    task_mgr: task_mgr::TaskManager,
 }
 
 impl App {
@@ -1062,6 +1065,7 @@ impl App {
             last_mem_poll: Instant::now(),
             tx,
             rx,
+            task_mgr: task_mgr::TaskManager::new(),
         };
         if archive_temp_warn.is_some() {
             app.toast("检测到直接从压缩包临时目录启动，请先完整解压到固定文件夹后再做搬家/索引", true);
@@ -1133,7 +1137,13 @@ impl App {
             self.spawn_mig();
             if self.mig_sub == MigSub::Software {
                 if self.mig_catalog.is_empty() {
-                    self.mig_catalog = migrator::scan_software_migration_catalog(&self.apps, &self.exclusions);
+                    let apps = self.apps.clone();
+                    let excl = self.exclusions.clone();
+                    let tx = self.tx.clone();
+                    self.spawn_guarded("mig_catalog", move || {
+                        let catalog = migrator::scan_software_migration_catalog(&apps, &excl);
+                        let _ = tx.send(BgMsg::MigCatalogReady(catalog));
+                    });
                 }
                 if !self.apps_loaded { self.spawn_apps(); }
             }
@@ -1460,7 +1470,13 @@ impl ApplicationHandler for App {
                 if !p_str.is_empty() {
                     self.ai_path = p_str.clone();
                     self.ai_res = Some(engine::explain_path_offline(&p_str));
-                    self.ai_deep = Some(engine::inspect_path_deep(&p_str));
+                    self.ai_deep = None;
+                    let p_bg = p_str.clone();
+                    let tx = self.tx.clone();
+                    self.spawn_guarded("deep_inspect", move || {
+                        let stats = engine::inspect_path_deep(&p_bg);
+                        let _ = tx.send(BgMsg::DeepInspect { path: p_bg, stats });
+                    });
                     self.ai_quick_tab = 0;
                     self.modal = Some(PendingModal {
                         title: i18n::tr(&self.lang, "拖入项目分析（这是啥 / 能不能删）", "Dropped Item Inspector").into(),
@@ -2127,5 +2143,72 @@ mod v41_tests {
         assert!(freed >= 4096);
         assert!(!hold_target.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_phase1_phase2_real_speedups() {
+        use std::io::Read;
+        // 1. SHA-256 CNG vs pure-Rust on 32 MiB temp file
+        let tmp = std::env::temp_dir().join(format!("tidydrive_bench32_{}.bin", std::process::id()));
+        let buf = vec![0xA5u8; 32 * 1024 * 1024];
+        std::fs::write(&tmp, &buf).unwrap();
+        let t0 = Instant::now();
+        let h_cng = sha256::sha256_file(&tmp).unwrap();
+        let ms_cng = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        let mut rb = vec![0u8; 1024 * 1024];
+        let mut pure = sha256::Sha256::new();
+        while let Ok(n) = f.read(&mut rb) {
+            if n == 0 { break; }
+            pure.update(&rb[..n]);
+        }
+        let h_pure = sha256::to_hex(&pure.finalize());
+        let ms_pure = t1.elapsed().as_secs_f64() * 1000.0;
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(h_cng, h_pure);
+        println!("BENCH sha256_32mb: CNG={ms_cng:.1}ms ({:.0} MB/s) | Pure={ms_pure:.1}ms ({:.0} MB/s) | speedup={:.1}x",
+            32000.0 / ms_cng, 32000.0 / ms_pure, ms_pure / ms_cng.max(0.01));
+
+        // 2. Startup apps advapi32 UTF-16
+        let t2 = Instant::now();
+        let su = everyday_helpers::query_startup_apps();
+        let ms_su = t2.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH query_startup_apps (advapi32): {ms_su:.2}ms ({} entries)", su.len());
+
+        // 3. Installed app metadata cold vs cached
+        let t3 = Instant::now();
+        let apps1 = engine::collect_installed_app_metadata();
+        let ms_a1 = t3.elapsed().as_secs_f64() * 1000.0;
+        let t4 = Instant::now();
+        let apps2 = engine::collect_installed_app_metadata();
+        let ms_a2 = t4.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH collect_installed_app_metadata: cold={ms_a1:.2}ms ({} apps) | cached={ms_a2:.3}ms ({} apps)", apps1.len(), apps2.len());
+
+        // 4. scan_domestic_apps cold vs cached
+        let t5 = Instant::now();
+        let dom1 = everyday_helpers::scan_domestic_apps_cached(true);
+        let ms_d1 = t5.elapsed().as_secs_f64() * 1000.0;
+        let t6 = Instant::now();
+        let dom2 = everyday_helpers::scan_domestic_apps_cached(false);
+        let ms_d2 = t6.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH scan_domestic_apps: cold={ms_d1:.1}ms ({} rows) | cached={ms_d2:.3}ms ({} rows)", dom1.len(), dom2.len());
+
+        // 5. detect_tools_catalog cold vs cached
+        let t7 = Instant::now();
+        let _c1 = pro::detect_tools_catalog("C:", 0);
+        let ms_c1 = t7.elapsed().as_secs_f64() * 1000.0;
+        let t8 = Instant::now();
+        let _c2 = pro::detect_tools_catalog("C:", 0);
+        let ms_c2 = t8.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH detect_tools_catalog: cold={ms_c1:.2}ms | cached={ms_c2:.3}ms");
+
+        // 6. CRC32 lookup table 16 MiB
+        let cbuf = vec![0x3Cu8; 16 * 1024 * 1024];
+        let t9 = Instant::now();
+        let _crc = v24_features::crc32(&cbuf);
+        let ms_crc = t9.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH crc32_16mb_table: {ms_crc:.2}ms ({:.0} MB/s)", 16000.0 / ms_crc.max(0.01));
     }
 }

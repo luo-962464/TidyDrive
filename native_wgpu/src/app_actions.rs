@@ -330,14 +330,17 @@ impl App {
                     self.toast("已复制配文", false);
                 }
             }
-            HitAction::ExportBentoCard => match pro::export_bento_share_card_png_opts(self.breakdown.as_ref(), self.bento_ratio, self.app_cfg.bento_hide_names) {
-                Ok(out) => {
-                    extras::append_ledger("生成战报", &out.to_string_lossy(), 0, &format!("分享战绩图 PNG ({})", self.bento_ratio));
-                    self.ledger_entries = extras::load_ledger(10);
-                    self.toast(format!("已保存战绩图到桌面：{}", out.file_name().unwrap_or_default().to_string_lossy()), false);
-                }
-                Err(e) => self.toast(e, true),
-            },
+            HitAction::ExportBentoCard => {
+                let bd = self.breakdown.clone();
+                let ratio = self.bento_ratio;
+                let hide = self.app_cfg.bento_hide_names;
+                let tx = self.tx.clone();
+                self.toast(i18n::tr(&self.lang, "正在后台渲染高清战绩图…", "Rendering share card in background…"), false);
+                self.spawn_guarded("bento", move || {
+                    let res = pro::export_bento_share_card_png_opts(bd.as_ref(), ratio, hide);
+                    let _ = tx.send(BgMsg::BentoExported(res));
+                });
+            }
             HitAction::RelaunchAdminMft => {
                 if self.has_active_mutation() || self.is_user_task_busy() {
                     self.toast(i18n::tr(&self.lang, "后台仍有任务在运行，请等完成或停止后再切换管理员模式", "Finish or stop active tasks before relaunching as admin"), true);
@@ -430,7 +433,13 @@ impl App {
             HitAction::ToggleMigSoftRec(rec) => {
                 self.mig_soft_rec_only = rec;
                 if rec && self.mig_catalog.is_empty() {
-                    self.mig_catalog = migrator::scan_software_migration_catalog(&self.apps, &self.exclusions);
+                    let apps = self.apps.clone();
+                    let excl = self.exclusions.clone();
+                    let tx = self.tx.clone();
+                    self.spawn_guarded("mig_catalog", move || {
+                        let catalog = migrator::scan_software_migration_catalog(&apps, &excl);
+                        let _ = tx.send(BgMsg::MigCatalogReady(catalog));
+                    });
                 }
                 self.mig_app_expanded.clear();
                 self.reset_scroll(0.0);
@@ -922,21 +931,19 @@ impl App {
                             }
                         }
                         ModalKind::Archive(dir) => {
-                            if self.block_if_readonly() || self.block_if_dry_run() { return; }
-                            match extras::execute_smart_archive_selected_filtered(&dir, &self.exclusions, self.archive_min_age_days, &self.archive_excluded, self.archive_cat_filter) {
-                            Ok((n, b, sk)) => {
-                                self.ledger_entries = extras::load_ledger(40);
-                                self.archive_excluded.clear();
-                                self.archive_preview = extras::preview_smart_archive_filtered(&dir, &self.exclusions, self.archive_min_age_days);
-                                let msg = if sk > 0 {
-                                    format!("已整理归档 {n} 个文件（{}），跳过 {sk} 个（见账本）", engine::fmt_bytes(b))
-                                } else {
-                                    format!("已整理归档 {n} 个文件（{}），零覆盖", engine::fmt_bytes(b))
-                                };
-                                self.toast(msg, sk > 0 && n == 0);
-                            }
-                            Err(e) => self.toast(e, true),
-                        }
+                            if !self.require_writable_live() { return; }
+                            let excl = self.exclusions.clone();
+                            let min_age = self.archive_min_age_days;
+                            let ar_excl = self.archive_excluded.clone();
+                            let cat_f = self.archive_cat_filter;
+                            let tx = self.tx.clone();
+                            self.toast(i18n::tr(&self.lang, "正在后台安全归档文件…", "Archiving files in background…"), false);
+                            self.spawn_guarded("archive", move || {
+                                let res = extras::execute_smart_archive_selected_filtered(&dir, &excl, min_age, &ar_excl, cat_f);
+                                let ledger = extras::load_ledger(40);
+                                let preview = extras::preview_smart_archive_filtered(&dir, &excl, min_age);
+                                let _ = tx.send(BgMsg::ArchiveDone { res, preview, ledger });
+                            });
                         },
                         ModalKind::BentoStudio => self.handle_action(HitAction::ExportBentoCard, event_loop),
                         ModalKind::AiQuick => self.handle_action(HitAction::JumpAiFullPage, event_loop),
@@ -1365,46 +1372,47 @@ impl App {
                 }
             }
             HitAction::BasketHoldAll => {
-                if self.block_if_readonly() { return; }
-                if self.app_cfg.dry_run {
-                    self.toast(i18n::tr(&self.lang, "演练模式已开启：仅预览，未移入暂存箱", "Dry-Run active: nothing moved to Hold Box"), false);
-                    return;
-                }
+                if !self.require_writable_live() { return; }
                 let drained = std::mem::take(&mut self.basket);
-                let mut ok = 0usize;
-                let mut failed = 0usize;
-                for b in drained {
-                    match quarantine::quarantine_path(&b.path, "待处理篮子", &self.exclusions, 7) {
-                        Ok(_) => ok += 1,
-                        Err(_) => {
-                            failed += 1;
-                            self.basket.push(b);
+                let excl = self.exclusions.clone();
+                let tx = self.tx.clone();
+                self.toast(i18n::tr(&self.lang, "正在后台移入 7 天暂存箱…", "Moving items to 7-day Hold Box…"), false);
+                self.spawn_guarded("vault", move || {
+                    let mut ok = 0usize;
+                    let mut requeue = Vec::new();
+                    for b in drained {
+                        match quarantine::quarantine_path(&b.path, "待处理篮子", &excl, 7) {
+                            Ok(_) => ok += 1,
+                            Err(_) => requeue.push(b),
                         }
                     }
-                }
-                self.vault_items = quarantine::load_active_quarantine();
-                self.ledger_entries = extras::load_ledger(40);
-                self.toast(
-                    if failed == 0 {
+                    let failed = requeue.len();
+                    let items = quarantine::load_active_quarantine();
+                    let ledger = extras::load_ledger(40);
+                    let msg = if failed == 0 {
                         format!("已把篮子里 {ok} 项安全移入 7 天暂存箱")
                     } else {
                         format!("移入 {ok} 项，跳过 {failed} 项（已留在篮子里）")
-                    },
-                    failed > 0,
-                );
+                    };
+                    let _ = tx.send(BgMsg::VaultOpDone { msg, is_err: failed > 0, items, ledger, removed_heur: None, requeue_basket: requeue });
+                });
             }
             HitAction::ScanSimilarPhotos => self.spawn_similar_photos(),
             HitAction::ScanHygiene => self.spawn_hygiene(),
             HitAction::ToggleMigGuide => { self.mig_guide_open = !self.mig_guide_open; }
             HitAction::GracefulCloseApps(exes) => {
-                let n = everyday_helpers::graceful_close_processes(&exes);
-                if n > 0 {
-                    self.mig_blocking_apps.clear();
-                    self.cleanup_blocking_apps.clear();
-                    self.toast(format!("已向 {n} 个软件发送安全退出请求（有未保存内容会先提示你保存）"), false);
-                } else {
-                    self.toast("未能自动退出，可点「任务管理器」手动关闭后再重试", true);
-                }
+                self.mig_blocking_apps.clear();
+                self.cleanup_blocking_apps.clear();
+                let tx = self.tx.clone();
+                self.spawn_guarded("graceful_close", move || {
+                    let n = everyday_helpers::graceful_close_processes(&exes);
+                    let (msg, is_err) = if n > 0 {
+                        (format!("已向 {n} 个软件发送安全退出请求（有未保存内容会先提示你保存）"), false)
+                    } else {
+                        ("未能自动退出，可点「任务管理器」手动关闭后再重试".into(), true)
+                    };
+                    let _ = tx.send(BgMsg::ToastNotice { msg, is_err });
+                });
             }
             HitAction::OpenTaskManager => {
                 let _ = everyday_helpers::open_task_manager();
@@ -1541,19 +1549,17 @@ impl App {
                     .filter(|s| s.contains('[') && s.to_lowercase().contains("filekey"))
                     .map(|s| winapp_rules::parse_winapp2_safe_rules(&s))
                     .unwrap_or_default();
-                if !clip_rules.is_empty() {
-                    md.push_str(&format!("已从剪贴板解析 {} 条安全 FileKey（全部强制 L2，已自动丢弃所有 RegKey/ExcludeKey/系统目录）：\n\n", clip_rules.len()));
-                }
-                md.push_str(&winapp_rules::preview_winapp_audit_markdown(&clip_rules));
-                self.report_preview_md = md;
-                self.report_scroll = 0;
-                self.modal = Some(PendingModal {
-                    title: i18n::tr(&self.lang, "声明式规则校验与 winapp2 只读预览", "Rule Schema Audit & winapp2 Preview").into(),
-                    line1: i18n::tr(&self.lang, "仅做安全语法校验与只读体积预览，不会修改注册表或删除任何文件。", "Read-only validation & preview; zero registry edits or deletions.").into(),
-                    line2: String::new(),
-                    confirm_label: i18n::tr(&self.lang, "知道了", "Close").into(),
-                    is_danger: false,
-                    kind: ModalKind::ReportPreview,
+                let title = i18n::tr(&self.lang, "声明式规则校验与 winapp2 只读预览", "Rule Schema Audit & winapp2 Preview").to_string();
+                let line1 = i18n::tr(&self.lang, "仅做安全语法校验与只读体积预览，不会修改注册表或删除任何文件。", "Read-only validation & preview; zero registry edits or deletions.").to_string();
+                let tx = self.tx.clone();
+                self.toast(i18n::tr(&self.lang, "正在后台只读预览规则命中体积…", "Auditing rule hits in background…"), false);
+                self.spawn_guarded("winapp_preview", move || {
+                    let mut out = md;
+                    if !clip_rules.is_empty() {
+                        out.push_str(&format!("已从剪贴板解析 {} 条安全 FileKey（全部强制 L2，已自动丢弃所有 RegKey/ExcludeKey/系统目录）：\n\n", clip_rules.len()));
+                    }
+                    out.push_str(&winapp_rules::preview_winapp_audit_markdown(&clip_rules));
+                    let _ = tx.send(BgMsg::ReportReady { title, line1, md: out });
                 });
             }
             HitAction::CheckUpdates => {
@@ -1571,20 +1577,18 @@ impl App {
             HitAction::ScanHeuristic => self.spawn_heuristic(),
             HitAction::SetHeuristicFilter(f) => { self.heur_filter = f; self.reset_scroll(0.0); }
             HitAction::QuarantineNow { path, reason } => {
-                if self.block_if_readonly() || self.block_if_dry_run() { return; }
-                match quarantine::quarantine_path(&path, &reason, &self.exclusions, quarantine::DEFAULT_TTL_DAYS) {
-                    Ok(it) => {
-                        self.vault_items = quarantine::load_active_quarantine();
-                        if let Some(st) = &mut self.heur_stats {
-                            st.findings.retain(|f| !f.path.eq_ignore_ascii_case(&path));
-                        }
-                        self.ledger_entries = extras::load_ledger(40);
-                        self.drill_cache.clear();
-                        self.bd_cache.clear();
-                        self.toast(format!("已 0.1ms 零拷贝隔离 {}（7 天可随时 1 秒恢复）", engine::fmt_bytes(it.bytes)), false);
-                    }
-                    Err(e) => self.toast(e, true),
-                }
+                if !self.require_writable_live() { return; }
+                let excl = self.exclusions.clone();
+                let tx = self.tx.clone();
+                self.spawn_guarded("vault", move || {
+                    let (msg, is_err, rem) = match quarantine::quarantine_path(&path, &reason, &excl, quarantine::DEFAULT_TTL_DAYS) {
+                        Ok(it) => (format!("已 0.1ms 零拷贝隔离 {}（7 天可随时 1 秒恢复）", engine::fmt_bytes(it.bytes)), false, Some(path)),
+                        Err(e) => (e, true, None),
+                    };
+                    let items = quarantine::load_active_quarantine();
+                    let ledger = extras::load_ledger(40);
+                    let _ = tx.send(BgMsg::VaultOpDone { msg, is_err, items, ledger, removed_heur: rem, requeue_basket: Vec::new() });
+                });
             }
             HitAction::JudgeHeuristic(idx) => {
                 if let Some(f) = self.heur_stats.as_ref().and_then(|s| s.findings.get(idx)).cloned() {
@@ -1673,34 +1677,49 @@ impl App {
                 self.toast(format!("暂存箱共有 {} 项", self.vault_items.len()), false);
             }
             HitAction::RestoreVault(id) => {
-                if self.block_if_readonly() || self.block_if_dry_run() { return; }
-                match quarantine::restore_quarantine_item(&id) {
-                Ok(orig) => {
-                    self.vault_items = quarantine::load_active_quarantine();
-                    self.ledger_entries = extras::load_ledger(40);
-                    self.drill_cache.clear();
-                    self.toast(format!("已 1 秒无损恢复至：{orig}"), false);
-                }
-                Err(e) => self.toast(e, true),
-            }
+                if !self.require_writable_live() { return; }
+                let tx = self.tx.clone();
+                self.spawn_guarded("vault", move || {
+                    let (msg, is_err) = match quarantine::restore_quarantine_item(&id) {
+                        Ok(orig) => (format!("已 1 秒无损恢复至：{orig}"), false),
+                        Err(e) => (e, true),
+                    };
+                    let items = quarantine::load_active_quarantine();
+                    let ledger = extras::load_ledger(40);
+                    let _ = tx.send(BgMsg::VaultOpDone { msg, is_err, items, ledger, removed_heur: None, requeue_basket: Vec::new() });
+                });
             }
             HitAction::PurgeVault(id) => {
-                if self.block_if_readonly() || self.block_if_dry_run() { return; }
-                match quarantine::purge_quarantine_item(&id) {
-                Ok(b) => {
-                    self.vault_items = quarantine::load_active_quarantine();
-                    self.ledger_entries = extras::load_ledger(40);
-                    self.toast(format!("已彻底释放物理空间 {}", engine::fmt_bytes(b)), false);
-                }
-                Err(e) => self.toast(e, true),
-            }
+                if !self.require_writable_live() { return; }
+                let tx = self.tx.clone();
+                self.toast(i18n::tr(&self.lang, "正在后台彻底清空暂存项…", "Purging vault item in background…"), false);
+                self.spawn_guarded("vault", move || {
+                    let (msg, is_err) = match quarantine::purge_quarantine_item(&id) {
+                        Ok(b) => (format!("已彻底释放物理空间 {}", engine::fmt_bytes(b)), false),
+                        Err(e) => (e, true),
+                    };
+                    let items = quarantine::load_active_quarantine();
+                    let ledger = extras::load_ledger(40);
+                    let _ = tx.send(BgMsg::VaultOpDone { msg, is_err, items, ledger, removed_heur: None, requeue_basket: Vec::new() });
+                });
             }
             HitAction::PurgeExpiredVault => {
-                if self.block_if_readonly() || self.block_if_dry_run() { return; }
-                let (cnt, b) = quarantine::purge_expired_quarantine();
-                self.vault_items = quarantine::load_active_quarantine();
-                self.ledger_entries = extras::load_ledger(40);
-                self.toast(format!("已清空 {cnt} 项到期隔离数据，释放 {}", engine::fmt_bytes(b)), false);
+                if !self.require_writable_live() { return; }
+                let tx = self.tx.clone();
+                self.toast(i18n::tr(&self.lang, "正在后台清空到期暂存项…", "Purging expired vault items…"), false);
+                self.spawn_guarded("vault", move || {
+                    let (cnt, b) = quarantine::purge_expired_quarantine();
+                    let items = quarantine::load_active_quarantine();
+                    let ledger = extras::load_ledger(40);
+                    let _ = tx.send(BgMsg::VaultOpDone {
+                        msg: format!("已清空 {cnt} 项到期隔离数据，释放 {}", engine::fmt_bytes(b)),
+                        is_err: false,
+                        items,
+                        ledger,
+                        removed_heur: None,
+                        requeue_basket: Vec::new(),
+                    });
+                });
             }
             HitAction::AddExclusion => self.add_exclusion_from_input(),
             HitAction::RemoveExclusion(idx) => {
