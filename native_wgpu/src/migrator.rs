@@ -251,6 +251,19 @@ pub fn find_blocking_processes(src_path: &str) -> Vec<String> {
         ("docker", &["docker desktop.exe", "com.docker.backend.exe", "vmmem", "vmmemwsl"]),
         ("steam", &["steam.exe"]),
         ("ollama", &["ollama.exe", "ollama app.exe"]),
+        ("discord", &["discord.exe"]),
+        ("telegram", &["telegram.exe"]),
+        ("spotify", &["spotify.exe"]),
+        ("slack", &["slack.exe"]),
+        ("teams", &["ms-teams.exe", "teams.exe"]),
+        ("whatsapp", &["whatsapp.exe"]),
+        ("notion", &["notion.exe"]),
+        ("obsidian", &["obsidian.exe"]),
+        ("zoom", &["zoom.exe"]),
+        ("brave", &["brave.exe"]),
+        ("opera", &["opera.exe"]),
+        ("vivaldi", &["vivaldi.exe"]),
+        ("firefox", &["firefox.exe"]),
     ];
     let mut matched = Vec::new();
     for (kw, exe_names) in patterns {

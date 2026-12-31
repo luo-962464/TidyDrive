@@ -42,6 +42,19 @@ const ALLOWED_GRACEFUL_APPS: &[(&str, &str)] = &[
     ("ollama.exe", "Ollama"),
     ("ollama app.exe", "Ollama"),
     ("steam.exe", "Steam"),
+    ("discord.exe", "Discord"),
+    ("telegram.exe", "Telegram"),
+    ("spotify.exe", "Spotify"),
+    ("slack.exe", "Slack"),
+    ("ms-teams.exe", "Microsoft Teams"),
+    ("teams.exe", "Microsoft Teams"),
+    ("whatsapp.exe", "WhatsApp"),
+    ("notion.exe", "Notion"),
+    ("obsidian.exe", "Obsidian"),
+    ("zoom.exe", "Zoom"),
+    ("brave.exe", "Brave 浏览器"),
+    ("opera.exe", "Opera 浏览器"),
+    ("vivaldi.exe", "Vivaldi 浏览器"),
 ];
 
 pub fn friendly_app_name(exe: &str) -> &'static str {
@@ -172,17 +185,186 @@ pub enum AppTierKind {
 
 #[derive(Debug, Clone)]
 pub struct DomesticAppRow {
-    pub app: &'static str,
-    pub label_zh: &'static str,
-    pub label_en: &'static str,
+    pub app: String,
+    pub label_zh: String,
+    pub label_en: String,
     pub tier: AppTierKind,
     pub path: String,
     pub bytes: u64,
     pub files: u64,
 }
 
-fn measure_if_dir(app: &'static str, label_zh: &'static str, label_en: &'static str, tier: AppTierKind, p: &Path, out: &mut Vec<DomesticAppRow>) {
+fn norm_key(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+pub fn is_forbidden_browser_state_path(path: &Path) -> bool {
+    let low = format!("{}\\", norm_key(path));
+    const BLOCKED: &[&str] = &[
+        "\\cookies\\",
+        "\\login data\\",
+        "\\local storage\\",
+        "\\session storage\\",
+        "\\indexeddb\\",
+        "\\bookmarks\\",
+        "\\web data\\",
+        "\\passwords\\",
+        "\\db_storage\\",
+        "\\msg\\",
+        "\\nt_db\\",
+        "\\localstate\\",
+        "\\.git\\",
+        "\\node_modules\\",
+    ];
+    if BLOCKED.iter().any(|t| low.contains(t)) {
+        return true;
+    }
+    // Block Telegram `tdata` root & login keys, while explicitly allowing `tdata\user_data\cache` & `media_cache`.
+    if low.contains("\\tdata\\") {
+        let is_tg_cache = low.contains("\\tdata\\user_data\\cache\\")
+            || low.contains("\\tdata\\user_data\\media_cache\\")
+            || low.contains("\\tdata\\user_data#");
+        if !is_tg_cache {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_chromium_cache_dir_name(name_low: &str, parent_low: &str) -> bool {
+    matches!(
+        name_low,
+        "code cache" | "gpucache" | "grshadercache" | "dawnwebgpucache" | "dawncache"
+    ) || (name_low == "cache_data" && parent_low == "cache")
+        || (name_low == "cachestorage" && parent_low == "service worker")
+}
+
+fn is_system_msix_package(pkg_name: &str) -> bool {
+    let l = pkg_name.to_lowercase();
+    l.starts_with("microsoft.windows.")
+        || l.starts_with("microsoftwindows.")
+        || l.starts_with("microsoft.aad.")
+        || l.starts_with("microsoft.bioenrollment")
+        || l.starts_with("microsoft.ecapp")
+        || l.starts_with("microsoft.lockapp")
+        || l.starts_with("microsoft.sechealthui")
+        || l.starts_with("microsoft.desktopappinstaller")
+}
+
+fn short_app_label_from_root(root_name: &str) -> String {
+    let trimmed = root_name.split('_').next().unwrap_or(root_name);
+    let clean = trimmed
+        .strip_prefix("Microsoft.")
+        .or_else(|| trimmed.strip_prefix("SpotifyAB."))
+        .unwrap_or(trimmed);
+    clean.chars().take(28).collect()
+}
+
+/// Layer 1: Universal Chromium / Electron / WebView2 / MSIX `LocalCache` pure-cache detector.
+/// Automatically discovers caches from ANY domestic or foreign app (Discord, Slack, X/Twitter,
+/// Notion, Obsidian, future Electron/WebView2 apps) while hard-blocking cookies/logins/IndexedDB/tdata.
+pub fn scan_universal_webview_caches(
+    bases: &[PathBuf],
+    is_packages_root: bool,
+    min_bytes: u64,
+    seen: &mut std::collections::HashSet<String>,
+) -> Vec<DomesticAppRow> {
+    let mut out = Vec::new();
+    for base in bases {
+        if !base.is_dir() || native_cleanup::is_reparse_point_attr(base) {
+            continue;
+        }
+        let Ok(top_rd) = fs::read_dir(base) else { continue; };
+        for top_ent in top_rd.flatten().take(200) {
+            let app_root = top_ent.path();
+            if !app_root.is_dir() || native_cleanup::is_reparse_point_attr(&app_root) {
+                continue;
+            }
+            let raw_name = top_ent.file_name().to_string_lossy().into_owned();
+            if is_packages_root && is_system_msix_package(&raw_name) {
+                continue;
+            }
+            let app_label = short_app_label_from_root(&raw_name);
+            let walk_start = if is_packages_root {
+                let lc = app_root.join("LocalCache");
+                if !lc.is_dir() || native_cleanup::is_reparse_point_attr(&lc) {
+                    continue;
+                }
+                lc
+            } else {
+                app_root.clone()
+            };
+            let mut stack = vec![(walk_start, 0usize)];
+            let mut visited = 0usize;
+            while let Some((dir, depth)) = stack.pop() {
+                if visited >= 1_200 || depth > 5 {
+                    break;
+                }
+                visited += 1;
+                let Ok(rd) = fs::read_dir(&dir) else { continue; };
+                let parent_low = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                for ent in rd.flatten() {
+                    let cp = ent.path();
+                    if !cp.is_dir() || native_cleanup::is_reparse_point_attr(&cp) || native_cleanup::is_game_or_program_asset_blocked(&cp) {
+                        continue;
+                    }
+                    if is_forbidden_browser_state_path(&cp) {
+                        continue;
+                    }
+                    let nm = ent.file_name().to_string_lossy().into_owned();
+                    let nl = nm.to_lowercase();
+                    if is_chromium_cache_dir_name(&nl, &parent_low) {
+                        let key = norm_key(&cp);
+                        if seen.insert(key) {
+                            let m = win_native::measure_dir_fast(&cp, 8_000);
+                            if m.total_bytes >= min_bytes {
+                                let kind_zh = if nl == "cache_data" {
+                                    "网页缓存"
+                                } else if nl == "code cache" {
+                                    "脚本编译缓存"
+                                } else if nl == "cachestorage" {
+                                    "离线脚本缓存"
+                                } else {
+                                    "显卡着色缓存"
+                                };
+                                out.push(DomesticAppRow {
+                                    app: app_label.clone(),
+                                    label_zh: format!("{app_label} · {kind_zh}"),
+                                    label_en: format!("{app_label} · {nm}"),
+                                    tier: AppTierKind::SafeCache,
+                                    path: cp.to_string_lossy().into_owned(),
+                                    bytes: m.total_bytes,
+                                    files: m.file_count,
+                                });
+                            }
+                        }
+                    } else if depth < 5 && !matches!(nl.as_str(), "extensions" | "themes" | "dictionaries" | "user scripts") {
+                        stack.push((cp, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_app_row(
+    app: &str,
+    label_zh: &str,
+    label_en: &str,
+    tier: AppTierKind,
+    p: &Path,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<DomesticAppRow>,
+) {
     if !p.is_dir() || native_cleanup::is_reparse_point_attr(p) {
+        return;
+    }
+    if tier == AppTierKind::SafeCache && is_forbidden_browser_state_path(p) {
+        return;
+    }
+    let key = norm_key(p);
+    if !seen.insert(key) {
         return;
     }
     let m = win_native::measure_dir_fast(p, 12_000);
@@ -190,9 +372,9 @@ fn measure_if_dir(app: &'static str, label_zh: &'static str, label_en: &'static 
         return;
     }
     out.push(DomesticAppRow {
-        app,
-        label_zh,
-        label_en,
+        app: app.to_string(),
+        label_zh: label_zh.to_string(),
+        label_en: label_en.to_string(),
         tier,
         path: p.to_string_lossy().into_owned(),
         bytes: m.total_bytes,
@@ -215,11 +397,12 @@ fn walk_sub_account_dirs(base: &Path, max_depth: usize, out: &mut Vec<PathBuf>) 
 
 pub fn scan_domestic_apps() -> Vec<DomesticAppRow> {
     let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let prof = std::env::var("USERPROFILE").unwrap_or_default();
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let roam = std::env::var("APPDATA").unwrap_or_default();
 
-    // 1. WeChat / xWeChat (check Documents + standard profile locations)
+    // 1. WeChat / xWeChat / QQ
     if !prof.is_empty() {
         let wc_root = PathBuf::from(&prof).join("Documents").join("WeChat Files");
         let mut wc_accts = Vec::new();
@@ -229,45 +412,111 @@ pub fn scan_domestic_apps() -> Vec<DomesticAppRow> {
             if matches!(name, "All Users" | "Applet" | "WMPF") {
                 continue;
             }
-            measure_if_dir("微信", "微信图片/网页缓存", "WeChat Cache", AppTierKind::SafeCache, &acct.join("FileStorage").join("Cache"), &mut rows);
-            measure_if_dir("微信", "微信临时文件", "WeChat Temp", AppTierKind::SafeCache, &acct.join("FileStorage").join("Temp"), &mut rows);
-            measure_if_dir("微信", "收到的视频（请自查）", "Received Videos", AppTierKind::ReviewMedia, &acct.join("FileStorage").join("Video"), &mut rows);
-            measure_if_dir("微信", "收到的文件（请自查）", "Received Files", AppTierKind::ReviewMedia, &acct.join("FileStorage").join("File"), &mut rows);
-            measure_if_dir("微信", "聊天记录数据库（已锁）", "Chat DB (Locked)", AppTierKind::LockedChat, &acct.join("Msg"), &mut rows);
+            push_app_row("微信", "微信图片/网页缓存", "WeChat Cache", AppTierKind::SafeCache, &acct.join("FileStorage").join("Cache"), &mut seen, &mut rows);
+            push_app_row("微信", "微信临时文件", "WeChat Temp", AppTierKind::SafeCache, &acct.join("FileStorage").join("Temp"), &mut seen, &mut rows);
+            push_app_row("微信", "收到的视频（请自查）", "WeChat Videos (Review)", AppTierKind::ReviewMedia, &acct.join("FileStorage").join("Video"), &mut seen, &mut rows);
+            push_app_row("微信", "收到的文件（请自查）", "WeChat Files (Review)", AppTierKind::ReviewMedia, &acct.join("FileStorage").join("File"), &mut seen, &mut rows);
+            push_app_row("微信", "聊天记录数据库（已锁）", "WeChat Chat DB (Locked)", AppTierKind::LockedChat, &acct.join("Msg"), &mut seen, &mut rows);
         }
 
         let xwc_root = PathBuf::from(&prof).join("Documents").join("xwechat_files");
         let mut xwc_accts = Vec::new();
         walk_sub_account_dirs(&xwc_root, 1, &mut xwc_accts);
         for acct in xwc_accts {
-            measure_if_dir("微信 4", "微信 4 缓存缩略图", "WeChat4 Cache", AppTierKind::SafeCache, &acct.join("cache"), &mut rows);
-            measure_if_dir("微信 4", "微信 4 接收视频（请自查）", "WeChat4 Videos", AppTierKind::ReviewMedia, &acct.join("msg").join("video"), &mut rows);
-            measure_if_dir("微信 4", "微信 4 接收文件（请自查）", "WeChat4 Files", AppTierKind::ReviewMedia, &acct.join("msg").join("file"), &mut rows);
-            measure_if_dir("微信 4", "微信 4 聊天数据库（已锁）", "WeChat4 DB (Locked)", AppTierKind::LockedChat, &acct.join("db_storage"), &mut rows);
+            push_app_row("微信 4", "微信 4 缓存缩略图", "WeChat4 Cache", AppTierKind::SafeCache, &acct.join("cache"), &mut seen, &mut rows);
+            push_app_row("微信 4", "微信 4 接收视频（请自查）", "WeChat4 Videos (Review)", AppTierKind::ReviewMedia, &acct.join("msg").join("video"), &mut seen, &mut rows);
+            push_app_row("微信 4", "微信 4 接收文件（请自查）", "WeChat4 Files (Review)", AppTierKind::ReviewMedia, &acct.join("msg").join("file"), &mut seen, &mut rows);
+            push_app_row("微信 4", "微信 4 聊天数据库（已锁）", "WeChat4 DB (Locked)", AppTierKind::LockedChat, &acct.join("db_storage"), &mut seen, &mut rows);
         }
 
-        // 2. QQ / QQNT
         let qq_root = PathBuf::from(&prof).join("Documents").join("Tencent Files");
         let mut qq_accts = Vec::new();
         walk_sub_account_dirs(&qq_root, 1, &mut qq_accts);
         for acct in qq_accts {
-            measure_if_dir("QQ", "QQ 临时缓存", "QQ Temp Cache", AppTierKind::SafeCache, &acct.join("nt_qq").join("global").join("nt_temp"), &mut rows);
-            measure_if_dir("QQ", "QQ 图片/视频（请自查）", "QQ Media", AppTierKind::ReviewMedia, &acct.join("nt_qq").join("global").join("nt_data").join("Video"), &mut rows);
-            measure_if_dir("QQ", "QQ 聊天数据库（已锁）", "QQ Chat DB (Locked)", AppTierKind::LockedChat, &acct.join("nt_qq").join("nt_db"), &mut rows);
+            push_app_row("QQ", "QQ 临时缓存", "QQ Temp Cache", AppTierKind::SafeCache, &acct.join("nt_qq").join("global").join("nt_temp"), &mut seen, &mut rows);
+            push_app_row("QQ", "QQ 图片/视频（请自查）", "QQ Media (Review)", AppTierKind::ReviewMedia, &acct.join("nt_qq").join("global").join("nt_data").join("Video"), &mut seen, &mut rows);
+            push_app_row("QQ", "QQ 聊天数据库（已锁）", "QQ Chat DB (Locked)", AppTierKind::LockedChat, &acct.join("nt_qq").join("nt_db"), &mut seen, &mut rows);
         }
     }
 
-    // 3. Feishu (LarkShell)
+    // 2. Feishu + International Roaming Apps (Discord, Telegram, Slack, Notion, Teams classic)
     if !roam.is_empty() {
-        measure_if_dir("飞书", "飞书离线缓存（非聊天）", "Feishu Offline Cache", AppTierKind::SafeCache, &PathBuf::from(&roam).join("LarkShell").join("aha"), &mut rows);
-        measure_if_dir("飞书", "飞书网页缓存", "Feishu Web Cache", AppTierKind::SafeCache, &PathBuf::from(&roam).join("LarkShell").join("Cache"), &mut rows);
+        let r = PathBuf::from(&roam);
+        push_app_row("飞书", "飞书离线缓存（非聊天）", "Feishu Offline Cache", AppTierKind::SafeCache, &r.join("LarkShell").join("aha"), &mut seen, &mut rows);
+        push_app_row("飞书", "飞书网页缓存", "Feishu Web Cache", AppTierKind::SafeCache, &r.join("LarkShell").join("Cache"), &mut seen, &mut rows);
+
+        // Discord (never touches Local Storage / IndexedDB)
+        for sub in ["Cache", "Code Cache", "GPUCache", "DawnWebGPUCache"] {
+            push_app_row("Discord", &format!("Discord {sub} 缓存"), &format!("Discord {sub}"), AppTierKind::SafeCache, &r.join("discord").join(sub), &mut seen, &mut rows);
+        }
+        // Telegram Desktop (hard-lock `tdata` root, only allow `user_data\cache` & `media_cache`)
+        let tg = r.join("Telegram Desktop").join("tdata");
+        push_app_row("Telegram", "Telegram 媒体缓存（不掉登录）", "Telegram Cache", AppTierKind::SafeCache, &tg.join("user_data").join("cache"), &mut seen, &mut rows);
+        push_app_row("Telegram", "Telegram 影音缓存（不掉登录）", "Telegram Media Cache", AppTierKind::SafeCache, &tg.join("user_data").join("media_cache"), &mut seen, &mut rows);
+        push_app_row("Telegram", "Telegram 登录态/数据库（已锁）", "Telegram tdata (Locked)", AppTierKind::LockedChat, &tg, &mut seen, &mut rows);
+        // Slack & Notion & classic Teams
+        for (app, folder) in [("Slack", "Slack"), ("Notion", "Notion"), ("Teams", "Microsoft\\Teams")] {
+            for sub in ["Cache", "Code Cache", "GPUCache"] {
+                push_app_row(app, &format!("{app} {sub} 缓存"), &format!("{app} {sub}"), AppTierKind::SafeCache, &r.join(folder).join(sub), &mut seen, &mut rows);
+            }
+        }
     }
 
-    // 4. JianyingPro (CapCut CN) & Quark Browser
+    // 3. Local Apps: JianyingPro, Quark, Spotify, Brave, Firefox, Store Packages (WhatsApp / X / Teams / Spotify)
     if !local.is_empty() {
-        measure_if_dir("剪映", "剪映渲染代理缓存", "Jianying Render Cache", AppTierKind::SafeCache, &PathBuf::from(&local).join("JianyingPro").join("User Data").join("Cache"), &mut rows);
-        measure_if_dir("剪映", "剪映工程草稿（请自查）", "Jianying Projects", AppTierKind::ReviewMedia, &PathBuf::from(&local).join("JianyingPro").join("User Data").join("Projects"), &mut rows);
-        measure_if_dir("夸克", "夸克浏览器网页缓存", "Quark Web Cache", AppTierKind::SafeCache, &PathBuf::from(&local).join("Quark").join("User Data").join("Default").join("Cache"), &mut rows);
+        let l = PathBuf::from(&local);
+        push_app_row("剪映", "剪映渲染代理缓存", "Jianying Render Cache", AppTierKind::SafeCache, &l.join("JianyingPro").join("User Data").join("Cache"), &mut seen, &mut rows);
+        push_app_row("剪映", "剪映工程草稿（请自查）", "Jianying Projects (Review)", AppTierKind::ReviewMedia, &l.join("JianyingPro").join("User Data").join("Projects"), &mut seen, &mut rows);
+        push_app_row("夸克", "夸克浏览器网页缓存", "Quark Web Cache", AppTierKind::SafeCache, &l.join("Quark").join("User Data").join("Default").join("Cache"), &mut seen, &mut rows);
+        push_app_row("Spotify", "Spotify 网页缓存", "Spotify Browser Cache", AppTierKind::SafeCache, &l.join("Spotify").join("Browser").join("Cache"), &mut seen, &mut rows);
+        push_app_row("Spotify", "Spotify 听歌/离线缓存（建议在软件内清）", "Spotify Data (Review)", AppTierKind::ReviewMedia, &l.join("Spotify").join("Data"), &mut seen, &mut rows);
+        push_app_row("Brave", "Brave 浏览器缓存", "Brave Cache", AppTierKind::SafeCache, &l.join("BraveSoftware").join("Brave-Browser").join("User Data").join("Default").join("Cache"), &mut seen, &mut rows);
+
+        let ff_root = l.join("Mozilla").join("Firefox").join("Profiles");
+        let mut ff_profs = Vec::new();
+        walk_sub_account_dirs(&ff_root, 1, &mut ff_profs);
+        for pf in ff_profs {
+            push_app_row("Firefox", "Firefox 网页缓存", "Firefox cache2", AppTierKind::SafeCache, &pf.join("cache2"), &mut seen, &mut rows);
+        }
+
+        // Microsoft Store / MSIX packages (WhatsApp, X/Twitter, Spotify, new Teams)
+        let pkgs = l.join("Packages");
+        if pkgs.is_dir() {
+            if let Ok(rd) = fs::read_dir(&pkgs) {
+                for ent in rd.flatten().take(180) {
+                    let pkg = ent.path();
+                    if !pkg.is_dir() || native_cleanup::is_reparse_point_attr(&pkg) { continue; }
+                    let pnm = ent.file_name().to_string_lossy().to_lowercase();
+                    if pnm.contains("whatsappdesktop") {
+                        push_app_row("WhatsApp", "WhatsApp 登录态/消息（已锁）", "WhatsApp State (Locked)", AppTierKind::LockedChat, &pkg.join("LocalState"), &mut seen, &mut rows);
+                    } else if pnm.contains("twitter") {
+                        push_app_row("X (Twitter)", "X/Twitter 登录态（已锁）", "X/Twitter State (Locked)", AppTierKind::LockedChat, &pkg.join("LocalState"), &mut seen, &mut rows);
+                    } else if pnm.contains("spotifyab.spotifymusic") {
+                        push_app_row("Spotify", "Spotify 商店版听歌缓存（请自查）", "Spotify Store Data (Review)", AppTierKind::ReviewMedia, &pkg.join("LocalCache").join("Spotify").join("Data"), &mut seen, &mut rows);
+                    }
+                }
+            }
+        }
+
+        // Layer 1 Universal pass: catch ANY unknown Electron / Chromium / WebView2 / Store LocalCache >= 10 MB!
+        let mut app_roots = vec![l.clone()];
+        if !roam.is_empty() {
+            app_roots.push(PathBuf::from(&roam));
+        }
+        let mut univ = scan_universal_webview_caches(&app_roots, false, 10 * 1024 * 1024, &mut seen);
+        univ.extend(scan_universal_webview_caches(&[pkgs], true, 10 * 1024 * 1024, &mut seen));
+        // Avoid double-counting a coarse parent row (e.g. `LarkShell\aha`) when exact Chromium cache children exist inside it.
+        if !univ.is_empty() {
+            let child_lows: Vec<String> = univ.iter().map(|u| norm_key(Path::new(&u.path))).collect();
+            rows.retain(|r| {
+                if r.tier != AppTierKind::SafeCache {
+                    return true;
+                }
+                let p_pref = format!("{}\\", norm_key(Path::new(&r.path)));
+                !child_lows.iter().any(|cl| cl.starts_with(&p_pref))
+            });
+        }
+        rows.extend(univ);
     }
 
     rows.sort_by(|a, b| {
@@ -371,5 +620,51 @@ mod tests {
             (r"C:\Windows\System32\foo.dll".into(), "命中保护名单".into()),
         ]);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn browser_state_guard_protects_logins_and_universal_scanner_catches_unknown_electron_and_msix() {
+        assert!(is_forbidden_browser_state_path(Path::new(r"C:\Users\A\AppData\Roaming\discord\Local Storage")));
+        assert!(is_forbidden_browser_state_path(Path::new(r"C:\Users\A\AppData\Roaming\discord\Cookies")));
+        assert!(is_forbidden_browser_state_path(Path::new(r"C:\Users\A\AppData\Roaming\discord\IndexedDB")));
+        assert!(is_forbidden_browser_state_path(Path::new(r"C:\Users\A\AppData\Roaming\Telegram Desktop\tdata")));
+        assert!(!is_forbidden_browser_state_path(Path::new(r"C:\Users\A\AppData\Roaming\Telegram Desktop\tdata\user_data\cache")));
+        assert!(!is_forbidden_browser_state_path(Path::new(r"C:\Users\A\AppData\Roaming\discord\Cache\Cache_Data")));
+
+        assert!(is_allowed_graceful_exe("discord.exe"));
+        assert!(is_allowed_graceful_exe("telegram.exe"));
+        assert!(is_allowed_graceful_exe("spotify.exe"));
+        assert!(is_allowed_graceful_exe("slack.exe"));
+
+        let base = std::env::temp_dir().join(format!("tidydrive_univ_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let elec = base.join("UnknownElectronApp");
+        fs::create_dir_all(elec.join("Cache").join("Cache_Data")).unwrap();
+        fs::create_dir_all(elec.join("Code Cache")).unwrap();
+        fs::create_dir_all(elec.join("Cookies")).unwrap();
+        fs::create_dir_all(elec.join("Local Storage")).unwrap();
+        fs::write(elec.join("Cache").join("Cache_Data").join("data_1"), vec![7u8; 4096]).unwrap();
+        fs::write(elec.join("Code Cache").join("js_blob"), vec![9u8; 2048]).unwrap();
+        fs::write(elec.join("Cookies").join("db"), vec![1u8; 4096]).unwrap();
+
+        let mut seen = std::collections::HashSet::new();
+        let hits = scan_universal_webview_caches(&[base.clone()], false, 1024, &mut seen);
+        assert!(hits.iter().any(|h| h.path.ends_with("Cache_Data")));
+        assert!(hits.iter().any(|h| h.path.ends_with("Code Cache")));
+        assert!(!hits.iter().any(|h| h.path.contains("Cookies")));
+        assert!(!hits.iter().any(|h| h.path.contains("Local Storage")));
+
+        let pkgs = base.join("Packages");
+        let x_pkg = pkgs.join("FakeCorp.FakeTwitter_12345").join("LocalCache").join("EBWebView").join("Default").join("Service Worker").join("CacheStorage");
+        let os_pkg = pkgs.join("Microsoft.Windows.ShellExperienceHost_123").join("LocalCache").join("Code Cache");
+        fs::create_dir_all(&x_pkg).unwrap();
+        fs::create_dir_all(&os_pkg).unwrap();
+        fs::write(x_pkg.join("chunk"), vec![3u8; 4096]).unwrap();
+        fs::write(os_pkg.join("chunk"), vec![3u8; 4096]).unwrap();
+        let msix_hits = scan_universal_webview_caches(&[pkgs], true, 1024, &mut seen);
+        assert!(msix_hits.iter().any(|h| h.app.contains("FakeTwitter") && h.path.ends_with("CacheStorage")));
+        assert!(!msix_hits.iter().any(|h| h.path.contains("ShellExperienceHost")));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

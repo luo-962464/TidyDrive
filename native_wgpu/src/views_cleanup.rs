@@ -124,7 +124,7 @@ impl App {
 
         match self.clean_sub {
             CleanSub::Domestic => {
-                sc.text(false, fit_single_line(i18n::tr(l, "微信 / QQ / 飞书 / 剪映 / 夸克 专清（三栏安全分级，聊天数据库永久锁定）", "WeChat / QQ / Feishu / Jianying / Quark (Chat DB permanently locked)"), (pw - 120.0).max(160.0), 12.0, false), px, c2[1] + 19.0, (pw - 120.0).max(160.0), 12.0, false, sc.t.fg2, false);
+                sc.text(false, fit_single_line(i18n::tr(l, "国内外应用专清（微信/QQ/飞书/剪映/Discord/Telegram/Spotify/X + 通用内核，登录态已锁）", "App Cleaner (WeChat/Discord/Telegram/Spotify/X + Electron/WebView2 caches; logins locked)"), (pw - 120.0).max(160.0), 11.6, false), px, c2[1] + 19.0, (pw - 120.0).max(160.0), 11.6, false, sc.t.fg2, false);
                 sc.btn(false, [c2[0] + c2[2] - 114.0, c2[1] + 13.0, 94.0, 30.0], if self.domestic_busy { "..." } else { i18n::tr(l, "重新扫描", "Rescan") }, 1, false, HitAction::ScanDomesticApps);
                 let row_h = 60.0;
                 self.scroll_max = (self.domestic_apps.len() as f32 * row_h + 12.0 - sc.list_clip[3]).max(0.0);
@@ -138,10 +138,10 @@ impl App {
                     let (fg, bg, badge) = match d.tier {
                         everyday_helpers::AppTierKind::SafeCache => (sc.t.green_u, rgba(52, 199, 89, 0.16), i18n::tr(l, "纯缓存", "Cache")),
                         everyday_helpers::AppTierKind::ReviewMedia => (sc.t.amber_u, rgba(255, 159, 10, 0.18), i18n::tr(l, "自查媒体", "Review")),
-                        everyday_helpers::AppTierKind::LockedChat => (sc.t.fg3, sc.t.track, i18n::tr(l, "聊天已锁", "Locked")),
+                        everyday_helpers::AppTierKind::LockedChat => (sc.t.fg3, sc.t.track, i18n::tr(l, "已硬锁", "Locked")),
                     };
                     sc.pill(true, px, ry + 19.0, 62.0, 22.0, badge, fg, bg, [0.0; 4]);
-                    let lbl = if i18n::is_en(l) { d.label_en } else { d.label_zh };
+                    let lbl = if i18n::is_en(l) { d.label_en.as_str() } else { d.label_zh.as_str() };
                     let tw = (pw - 320.0).max(120.0);
                     sc.text(true, fit_single_line(&format!("{lbl} ({} {})", d.files, i18n::tr(l, "个文件", "files")), tw, 13.0, false), px + 70.0, ry + 10.0, tw, 13.0, true, sc.t.fg1, false);
                     sc.text(true, ellipsize_head(&d.path, (tw / 6.6).max(20.0) as usize), px + 70.0, ry + 31.0, tw, 11.0, false, sc.t.fg3, false);
