@@ -118,6 +118,39 @@
     btn.addEventListener('click', () => applyTheme(btn.dataset.setTheme, true));
   });
 
+  // Responsive dropdown menu for narrow viewports (≤760px)
+  const menuBtn = document.getElementById('menu-btn');
+  const mobileNav = document.getElementById('mobile-nav');
+  const closeMobileNav = () => {
+    if (!menuBtn || !mobileNav || mobileNav.hidden) return;
+    mobileNav.hidden = true;
+    menuBtn.setAttribute('aria-expanded', 'false');
+  };
+  if (menuBtn && mobileNav) {
+    menuBtn.addEventListener('click', () => {
+      const opening = mobileNav.hidden;
+      mobileNav.hidden = !opening;
+      menuBtn.setAttribute('aria-expanded', String(opening));
+    });
+    mobileNav.querySelectorAll('a').forEach((a) => {
+      a.addEventListener('click', closeMobileNav);
+    });
+    document.addEventListener('click', (e) => {
+      if (!mobileNav.hidden && !mobileNav.contains(e.target) && !menuBtn.contains(e.target)) {
+        closeMobileNav();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !mobileNav.hidden) {
+        closeMobileNav();
+        menuBtn.focus();
+      }
+    });
+    window.addEventListener('resize', () => {
+      if (window.innerWidth > 760) closeMobileNav();
+    }, { passive: true });
+  }
+
   // #1 Interactive split slider input + reset + zoom button
   if (compareRange) {
     compareRange.addEventListener('input', () => setSplit(Number(compareRange.value), false));
@@ -167,6 +200,21 @@
       if (simSegCache) simSegCache.style.width = `${(cacheLeft / TOTAL) * 100}%`;
       if (simSegVault) simSegVault.style.width = vaulted ? '0%' : '2.6%';
     };
+    const syncSimSelection = () => {
+      if (!simCleanBtn || simCleanBtn.disabled) return;
+      let sum = 0;
+      simList.querySelectorAll('input[data-sim-gb]').forEach((cb) => {
+        if (cb.checked && !cb.disabled) sum += Number(cb.dataset.simGb || 0);
+      });
+      if (simStatus) {
+        simStatus.textContent = sum > 0
+          ? `已勾选 ${sum.toFixed(1)} GB 安全缓存`
+          : '当前未勾选任何项，点至少一项后再模拟清理';
+      }
+    };
+    simList.querySelectorAll('input[data-sim-gb]').forEach((cb) => {
+      cb.addEventListener('change', syncSimSelection);
+    });
     simScanBtn.addEventListener('click', () => {
       simScanBtn.disabled = true;
       simScanBtn.textContent = '扫描中…';
@@ -175,7 +223,7 @@
         simActions.hidden = false;
         simScanBtn.hidden = true;
         if (simResetBtn) simResetBtn.hidden = false;
-        if (simStatus) simStatus.textContent = '已自动勾选 6.2 GB 安全缓存';
+        syncSimSelection();
       }, 420);
     });
     simCleanBtn?.addEventListener('click', () => {
@@ -187,7 +235,10 @@
           cb.closest('.sim-row')?.classList.add('done');
         }
       });
-      if (sum === 0) return;
+      if (sum === 0) {
+        showToast('请先勾选至少一项要模拟清理的缓存');
+        return;
+      }
       cleanedGb += sum;
       updateMeter();
       if (simStatus) simStatus.textContent = `✓ 已模拟移入 Windows 回收站 ${sum.toFixed(1)} GB，随时可找回`;
@@ -347,15 +398,19 @@
     }
   });
 
-  // WeChat/QQ & Mobile hints
+  // WeChat/QQ, Mobile & Non-Windows Desktop (macOS / Linux) hints
   const ua = navigator.userAgent || '';
   const qp = new URLSearchParams(window.location.search);
-  const isWeChatOrQQ = /MicroMessenger|MQQBrowser|\bQQ\//i.test(ua) || qp.get('preview') === 'wechat';
-  const isMobile = /Android|iPhone|iPad|iPod|HarmonyOS/i.test(ua) || qp.get('preview') === 'mobile';
+  const preview = qp.get('preview');
+  const isWeChatOrQQ = /MicroMessenger|MQQBrowser|\bQQ\//i.test(ua) || preview === 'wechat';
+  const isMobile = /Android|iPhone|iPad|iPod|HarmonyOS/i.test(ua) || preview === 'mobile';
+  const isNonWinDesktop = (!isMobile && /\b(Macintosh|Mac OS X|X11; Linux|Ubuntu|Fedora|CrOS)\b/i.test(ua) && !/Windows/i.test(ua)) || preview === 'mac';
   const wechatBanner = document.getElementById('wechat-banner');
   const mobileBanner = document.getElementById('mobile-banner');
+  const desktopOsBanner = document.getElementById('desktop-os-banner');
   if (isWeChatOrQQ && wechatBanner) wechatBanner.hidden = false;
   else if (isMobile && mobileBanner) mobileBanner.hidden = false;
+  else if (isNonWinDesktop && desktopOsBanner) desktopOsBanner.hidden = false;
 
   document.querySelectorAll('[data-copy-page]').forEach((btn) => {
     btn.addEventListener('click', () => copyText(window.location.href, '已复制链接，请在电脑浏览器打开'));
@@ -477,6 +532,7 @@
     setHref('releases-link', dl.githubReleasePage);
     setHref('repo-link', dl.repoUrl);
     setHref('nav-repo', dl.repoUrl);
+    setHref('mobile-nav-repo', dl.repoUrl);
     setHref('band-star-link', dl.repoUrl);
     setHref('nudge-star-link', dl.repoUrl);
     setHref('footer-repo', dl.repoUrl);
@@ -527,10 +583,17 @@
   }
 
   // Lazy-loaded 42s Demo Video Modal + chapter jumps + error fallback + focus restore
+  let pendingSeekHandler = null;
   const closeVideoModal = () => {
     if (!videoModal || videoModal.hidden) return;
     videoModal.hidden = true;
-    if (demoVideo) demoVideo.pause();
+    if (demoVideo) {
+      if (pendingSeekHandler) {
+        demoVideo.removeEventListener('loadedmetadata', pendingSeekHandler);
+        pendingSeekHandler = null;
+      }
+      demoVideo.pause();
+    }
     unlockScroll();
     restoreFocus();
   };
@@ -543,10 +606,16 @@
     if (!demoVideo.getAttribute('src')) {
       demoVideo.setAttribute('src', src);
     }
+    if (pendingSeekHandler) {
+      demoVideo.removeEventListener('loadedmetadata', pendingSeekHandler);
+      pendingSeekHandler = null;
+    }
     videoModal.hidden = false;
     lockScroll();
-    if (videoClose) videoClose.focus();
+    // Focus video element (not Close) so pressing Space toggles play/pause instead of closing modal
+    demoVideo.focus();
     const seekAndPlay = () => {
+      pendingSeekHandler = null;
       try {
         if (Number.isFinite(sec) && sec >= 0) demoVideo.currentTime = sec;
       } catch {}
@@ -555,7 +624,8 @@
     if (demoVideo.readyState >= 1) {
       seekAndPlay();
     } else {
-      demoVideo.addEventListener('loadedmetadata', seekAndPlay, { once: true });
+      pendingSeekHandler = seekAndPlay;
+      demoVideo.addEventListener('loadedmetadata', pendingSeekHandler, { once: true });
       demoVideo.load();
     }
   };
@@ -619,8 +689,11 @@
   document.getElementById('star-nudge-close')?.addEventListener('click', closeNudge);
   document.getElementById('star-nudge-later')?.addEventListener('click', closeNudge);
   document.getElementById('nudge-star-link')?.addEventListener('click', closeNudge);
-  ['primary-download', 'nav-download', 'dl-primary-btn'].forEach((id) => {
+  ['primary-download', 'nav-download', 'dl-primary-btn', 'dl-alt-btn'].forEach((id) => {
     document.getElementById(id)?.addEventListener('click', () => {
+      const fileLabel = document.getElementById('tbl-file')?.textContent?.trim() || 'TidyDrive-Glass-win64.exe';
+      showToast(`正在开始下载 ${fileLabel}…`);
+      if (id === 'dl-alt-btn') return;
       let seen = false;
       try { seen = sessionStorage.getItem(NUDGE_KEY) === '1'; } catch {}
       if (!seen && starNudge) starNudge.hidden = false;

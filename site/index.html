@@ -72,8 +72,20 @@
           <button type="button" data-set-theme="dark" aria-pressed="false">深色</button>
         </div>
         <a id="nav-download" class="btn btn-primary btn-sm" href="https://cnb.cool/luo-962464/TidyDrive/-/releases/download/v2.3.1/TidyDrive-Glass-win64.exe">下载</a>
+        <button type="button" id="menu-btn" class="menu-btn" aria-expanded="false" aria-controls="mobile-nav" aria-label="打开导航菜单">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
       </div>
     </div>
+    <nav id="mobile-nav" class="mobile-nav" aria-label="窄屏导航" hidden>
+      <a href="#features">功能演示</a>
+      <a href="#demo">演示视频</a>
+      <a href="#download">下载与校验</a>
+      <a href="#faq">常见问题</a>
+      <a id="mobile-nav-repo" href="https://github.com/luo-962464/TidyDrive" target="_blank" rel="noopener">GitHub</a>
+    </nav>
     <div class="scroll-progress" aria-hidden="true"></div>
   </header>
 
@@ -90,6 +102,10 @@
         </div>
         <div id="mobile-banner" class="context-banner" hidden role="status">
           <span>TidyDrive 是 <strong>Windows 10 / 11 电脑软件</strong>，请复制链接到电脑浏览器打开下载。</span>
+          <button type="button" data-copy-page>复制链接</button>
+        </div>
+        <div id="desktop-os-banner" class="context-banner" hidden role="status">
+          <span>检测到当前为 <strong>macOS / Linux</strong>，TidyDrive 目前仅支持 Windows 10 / 11 (64 位) 电脑。</span>
           <button type="button" data-copy-page>复制链接</button>
         </div>
 
