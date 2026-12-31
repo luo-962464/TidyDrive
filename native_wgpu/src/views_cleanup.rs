@@ -124,8 +124,25 @@ impl App {
 
         match self.clean_sub {
             CleanSub::Domestic => {
-                sc.text(false, fit_single_line(i18n::tr(l, "国内外应用专清（微信/QQ/飞书/剪映/Discord/Telegram/Spotify/X + 通用内核，登录态已锁）", "App Cleaner (WeChat/Discord/Telegram/Spotify/X + Electron/WebView2 caches; logins locked)"), (pw - 120.0).max(160.0), 11.6, false), px, c2[1] + 19.0, (pw - 120.0).max(160.0), 11.6, false, sc.t.fg2, false);
-                sc.btn(false, [c2[0] + c2[2] - 114.0, c2[1] + 13.0, 94.0, 30.0], if self.domestic_busy { "..." } else { i18n::tr(l, "重新扫描", "Rescan") }, 1, false, HitAction::ScanDomesticApps);
+                let safe_sum: u64 = self.domestic_apps.iter().filter(|d| d.tier == everyday_helpers::AppTierKind::SafeCache).map(|d| d.bytes).sum();
+                let safe_cnt = self.domestic_apps.iter().filter(|d| d.tier == everyday_helpers::AppTierKind::SafeCache).count();
+                let hdr_dom = if safe_cnt > 0 {
+                    if i18n::is_en(l) {
+                        format!("{} safe caches ({}) · chats & logins locked", safe_cnt, engine::fmt_bytes(safe_sum))
+                    } else {
+                        format!("发现 {safe_cnt} 项纯缓存（共 {}）· 聊天记录与登录态已硬锁保护", engine::fmt_bytes(safe_sum))
+                    }
+                } else {
+                    i18n::tr(l, "国内外应用专清（微信/QQ/飞书/剪映/Discord/Telegram/Spotify/X + 通用内核）", "App Cleaner (WeChat/Discord/Telegram/Spotify/X + Electron/WebView2 caches)").into()
+                };
+                let bx_r = c2[0] + c2[2] - 20.0;
+                let batch_w = if safe_cnt > 0 { if i18n::is_en(l) { 126.0 } else { 116.0 } } else { 0.0 };
+                let rescan_w = 88.0;
+                sc.text(false, fit_single_line(&hdr_dom, (pw - rescan_w - batch_w - 26.0).max(140.0), 11.8, false), px, c2[1] + 19.0, (pw - rescan_w - batch_w - 26.0).max(140.0), 11.8, safe_cnt > 0, if safe_cnt > 0 { sc.t.green_u } else { sc.t.fg2 }, false);
+                sc.btn(false, [bx_r - rescan_w, c2[1] + 13.0, rescan_w, 30.0], if self.domestic_busy { "..." } else { i18n::tr(l, "重新扫描", "Rescan") }, 0, false, HitAction::ScanDomesticApps);
+                if safe_cnt > 0 {
+                    sc.btn(false, [bx_r - rescan_w - batch_w - 8.0, c2[1] + 13.0, batch_w, 30.0], i18n::tr(l, "回收全部纯缓存", "Clean Safe"), 1, false, HitAction::AskRecycleDomesticSafe);
+                }
                 let row_h = 60.0;
                 self.scroll_max = (self.domestic_apps.len() as f32 * row_h + 12.0 - sc.list_clip[3]).max(0.0);
                 if self.domestic_apps.is_empty() && !self.domestic_busy {
@@ -192,20 +209,40 @@ impl App {
                     return;
                 }
 
+                let compact_c = pw < 720.0;
+                let w_f0 = if compact_c { 34.0 } else { 42.0 };
+                let w_f1 = if compact_c { 54.0 } else { 58.0 };
+                let w_f2 = if compact_c { 52.0 } else { 56.0 };
+                let w_f3 = if compact_c { 54.0 } else { 56.0 };
+                let w_f4 = if compact_c { 44.0 } else { 48.0 };
+                let w_f5 = if compact_c { 52.0 } else { 54.0 };
+                let w_f6 = if compact_c { 58.0 } else { 58.0 };
                 sc.seg_bar(px, c2[1] + 13.0, 30.0, &[
-                    (i18n::tr_cache_filter(l, 0), 42.0, self.cache_filter == CacheFilter::All, HitAction::SetCacheFilter(CacheFilter::All)),
-                    (i18n::tr_cache_filter(l, 1), 56.0, self.cache_filter == CacheFilter::L1, HitAction::SetCacheFilter(CacheFilter::L1)),
-                    (i18n::tr_cache_filter(l, 2), 56.0, self.cache_filter == CacheFilter::L2, HitAction::SetCacheFilter(CacheFilter::L2)),
-                    (i18n::tr_cache_filter(l, 3), 48.0, self.cache_filter == CacheFilter::System, HitAction::SetCacheFilter(CacheFilter::System)),
-                    (i18n::tr_cache_filter(l, 4), 46.0, self.cache_filter == CacheFilter::App, HitAction::SetCacheFilter(CacheFilter::App)),
-                    (i18n::tr_cache_filter(l, 5), 54.0, self.cache_filter == CacheFilter::Dev, HitAction::SetCacheFilter(CacheFilter::Dev)),
-                    (i18n::tr_cache_filter(l, 6), 52.0, self.cache_filter == CacheFilter::Migrate, HitAction::SetCacheFilter(CacheFilter::Migrate)),
+                    (i18n::tr_cache_filter(l, 0), w_f0, self.cache_filter == CacheFilter::All, HitAction::SetCacheFilter(CacheFilter::All)),
+                    (i18n::tr_cache_filter(l, 1), w_f1, self.cache_filter == CacheFilter::L1, HitAction::SetCacheFilter(CacheFilter::L1)),
+                    (i18n::tr_cache_filter(l, 2), w_f2, self.cache_filter == CacheFilter::L2, HitAction::SetCacheFilter(CacheFilter::L2)),
+                    (i18n::tr_cache_filter(l, 3), w_f3, self.cache_filter == CacheFilter::System, HitAction::SetCacheFilter(CacheFilter::System)),
+                    (i18n::tr_cache_filter(l, 4), w_f4, self.cache_filter == CacheFilter::App, HitAction::SetCacheFilter(CacheFilter::App)),
+                    (i18n::tr_cache_filter(l, 5), w_f5, self.cache_filter == CacheFilter::Dev, HitAction::SetCacheFilter(CacheFilter::Dev)),
+                    (i18n::tr_cache_filter(l, 6), w_f6, self.cache_filter == CacheFilter::Migrate, HitAction::SetCacheFilter(CacheFilter::Migrate)),
                 ]);
-                let bx_r = c2[0] + c2[2] - 20.0;
-                sc.btn(false, [bx_r - 52.0, c2[1] + 13.0, 52.0, 30.0], i18n::tr(l, "清空", "None"), 0, false, HitAction::SelectCachesPreset(0));
-                sc.btn(false, [bx_r - 122.0, c2[1] + 13.0, 64.0, 30.0], i18n::tr(l, "全选可清", "All Safe"), 0, false, HitAction::SelectCachesPreset(2));
-                sc.btn(false, [bx_r - 196.0, c2[1] + 13.0, 68.0, 30.0], i18n::tr(l, "选安全项", "Safe Only"), 0, false, HitAction::SelectCachesPreset(1));
-                sc.btn(false, [bx_r - 270.0, c2[1] + 13.0, 82.0, 30.0], if self.cache_age7 { i18n::tr(l, "✓ ≥7天", "✓ ≥7d") } else { i18n::tr(l, "全部新旧", "All Age") }, 0, self.cache_age7, HitAction::ToggleCacheAge7);
+                let mut bx_cur = c2[0] + c2[2] - 20.0;
+                let w_clr = if compact_c { 44.0 } else { 50.0 };
+                bx_cur -= w_clr;
+                sc.btn(false, [bx_cur, c2[1] + 13.0, w_clr, 30.0], i18n::tr(l, "清空", "None"), 0, false, HitAction::SelectCachesPreset(0));
+                bx_cur -= 6.0;
+                let w_all = if compact_c { 56.0 } else { 64.0 };
+                bx_cur -= w_all;
+                sc.btn(false, [bx_cur, c2[1] + 13.0, w_all, 30.0], i18n::tr(l, "全选可清", "All Safe"), 0, false, HitAction::SelectCachesPreset(2));
+                bx_cur -= 6.0;
+                let w_safe = if compact_c { 44.0 } else { 68.0 };
+                bx_cur -= w_safe;
+                sc.btn(false, [bx_cur, c2[1] + 13.0, w_safe, 30.0], i18n::tr(l, "选安全项", "Safe"), 0, false, HitAction::SelectCachesPreset(1));
+                bx_cur -= 6.0;
+                let age_lbl = if self.cache_age7 { i18n::tr(l, "✓ ≥7天", "✓ ≥7d") } else { i18n::tr(l, "全部新旧", "All Age") };
+                let w_age = if compact_c { 56.0 } else { 76.0 };
+                bx_cur -= w_age;
+                sc.btn(false, [bx_cur, c2[1] + 13.0, w_age, 30.0], age_lbl, 0, self.cache_age7, HitAction::ToggleCacheAge7);
 
                 let q_low = self.cache_search.trim().to_lowercase();
                 let visible: Vec<(usize, &CacheEntry)> = self.caches.iter().enumerate().filter(|(_, c)| {
@@ -236,9 +273,10 @@ impl App {
                         d_bar_x += bw + 5.0;
                     }
                     let sr_x = (d_bar_x + 10.0).max(px + 200.0);
-                    let sr_w = (c2[0] + c2[2] - 196.0 - sr_x).clamp(110.0, 280.0);
+                    let adv_w = 114.0;
+                    let sr_w = (c2[0] + c2[2] - 28.0 - adv_w - 8.0 - sr_x).clamp(110.0, 320.0);
                     sc.text_input(true, [sr_x, drv_bar_y, sr_w, 24.0], FocusField::CacheSearch, &self.cache_search, i18n::tr(l, "搜垃圾名或路径 (Ctrl+F)", "Filter caches (Ctrl+F)..."), false, self.input.caret_bytes);
-                    sc.btn(true, [c2[0] + c2[2] - 186.0, drv_bar_y, 158.0, 24.0], i18n::tr(l, "关闭休眠省空间", "Hibernate Off Cmd"), 0, false, HitAction::CopyText("powercfg -h off".into()));
+                    sc.btn(true, [c2[0] + c2[2] - 28.0 - adv_w, drv_bar_y, adv_w, 24.0], i18n::tr(l, "系统大户顾问 ›", "System Advisor ›"), 0, false, HitAction::JumpHealth);
                 }
                 let row_y0 = list_top + 36.0;
                 let row_h = 60.0;

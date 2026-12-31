@@ -297,6 +297,8 @@ pub(crate) enum HitAction {
     OpenMsSettings(&'static str),
     JumpSearchExt(String),
     JumpOrphans,
+    JumpHealth,
+    AskRecycleDomesticSafe,
     SelectEmptyRbDrive(Option<String>),
     CleanupHistoryBackup { id: String, label: String },
     RollbackHistoryMig { id: String, src: String },

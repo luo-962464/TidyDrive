@@ -1427,6 +1427,46 @@ impl App {
                     self.spawn_orphans();
                 }
             }
+            HitAction::JumpHealth => {
+                self.nav = 0;
+                self.ov_sub = OvSub::Health;
+                self.reset_scroll(0.0);
+                if !self.health_meta_loaded {
+                    self.spawn_health_meta();
+                }
+            }
+            HitAction::AskRecycleDomesticSafe => {
+                let mut items = Vec::new();
+                let mut total_b = 0u64;
+                for d in &self.domestic_apps {
+                    if d.tier != everyday_helpers::AppTierKind::SafeCache {
+                        continue;
+                    }
+                    if everyday_helpers::is_forbidden_browser_state_path(Path::new(&d.path)) {
+                        continue;
+                    }
+                    if !native_cleanup::is_safe_with_exclusions(Path::new(&d.path), &self.exclusions) {
+                        continue;
+                    }
+                    total_b = total_b.saturating_add(d.bytes);
+                    items.push(native_cleanup::CleanupItem {
+                        path: d.path.clone(),
+                        action: "clean_children".into(),
+                    });
+                }
+                if items.is_empty() {
+                    self.toast(i18n::tr(&self.lang, "当前没有可一键回收的纯缓存项", "No safe app caches ready to recycle"), true);
+                } else {
+                    self.modal = Some(PendingModal {
+                        title: i18n::tr(&self.lang, "确认一键回收纯缓存（不掉登录）", "Recycle All Safe App Caches").into(),
+                        line1: format!("{} {} {} ({})", i18n::tr(&self.lang, "共选中", "Selected"), items.len(), i18n::tr(&self.lang, "项纯缓存，合计约", "pure cache folders, est."), engine::fmt_bytes(total_b)),
+                        line2: i18n::tr(&self.lang, "仅清理可自动重建的网页/脚本/渲染缓存，聊天数据库、登录态与接收文件已硬锁跳过，并先入回收站。", "Only rebuildable caches are included; chat DBs, logins & received files are locked and skipped.").into(),
+                        confirm_label: i18n::tr(&self.lang, "回收全部纯缓存", "Recycle Caches").into(),
+                        is_danger: true,
+                        kind: ModalKind::Recycle { items, tag: "domestic" },
+                    });
+                }
+            }
             HitAction::ShowLastCleanupDetails => {
                 let mut md = String::from("# 本次清理明细（点击任意行可复制路径）\n\n");
                 if self.last_cleanup_paths.is_empty() {

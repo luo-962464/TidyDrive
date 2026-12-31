@@ -635,6 +635,14 @@ impl App {
                     entries.push((i18n::tr(&self.lang, "在文件夹里打开", "Show in Folder"), HitAction::Open(cm.path.clone())));
                     if cm.allow_inspect {
                         entries.push((i18n::tr(&self.lang, "帮我看看这是啥", "What is this?"), HitAction::InspectAi(cm.path.clone())));
+                        entries.push((i18n::tr(&self.lang, "以后忽略此路径", "Ignore Forever"), HitAction::AskConfirm {
+                            title: i18n::tr(&self.lang, "加入永久忽略白名单", "Ignore This Path Forever").into(),
+                            line1: cm.path.clone(),
+                            line2: i18n::tr(&self.lang, "加入后今后扫描与清理都会自动跳过它（可在系统设置里移除）。", "Future scans & cleanups will skip it (removable in Settings).").into(),
+                            label: i18n::tr(&self.lang, "确认忽略", "Ignore").into(),
+                            danger: false,
+                            action: Box::new(HitAction::ExcludePathQuick(cm.path.clone())),
+                        }));
                     }
                 }
                 if !entries.is_empty() {

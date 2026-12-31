@@ -182,10 +182,12 @@ impl App {
                     let bx_end = c2[0] + c2[2] - 28.0;
                     let s_info = engine::classify_file_safety(&h.path, &self.installed_app_roots);
                     if s_info.allow_recycle && self.is_safe_ui(&h.path) {
+                        let in_b = self.basket.iter().any(|b| b.path.eq_ignore_ascii_case(&h.path));
                         sc.btn(true, [bx_end - 60.0, ry + 14.0, 60.0, 28.0], i18n::tr(l, "回收站", "Bin"), 3, false, HitAction::AskRecycleSingle { path: h.path.clone(), action: "clean_file".into(), label: h.name.clone(), tag: "large" });
-                        sc.btn(true, [bx_end - 116.0, ry + 14.0, 50.0, 28.0], i18n::tr(l, "识别", "AI"), 0, false, HitAction::InspectAi(h.path.clone()));
-                        sc.btn(true, [bx_end - 172.0, ry + 14.0, 50.0, 28.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(h.path.clone()));
-                        sc.text(true, engine::fmt_bytes(h.size_bytes), bx_end - 266.0, ry + 19.0, 84.0, 13.0, true, sc.t.fg1, true);
+                        sc.btn(true, [bx_end - 108.0, ry + 14.0, 42.0, 28.0], if in_b { i18n::tr(l, "✓篮", "✓B") } else { i18n::tr(l, "+篮", "+B") }, 0, in_b, HitAction::AddToBasket { path: h.path.clone(), name: h.name.clone(), bytes: h.size_bytes, tag: "search" });
+                        sc.btn(true, [bx_end - 160.0, ry + 14.0, 46.0, 28.0], i18n::tr(l, "识别", "AI"), 0, false, HitAction::InspectAi(h.path.clone()));
+                        sc.btn(true, [bx_end - 212.0, ry + 14.0, 46.0, 28.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(h.path.clone()));
+                        sc.text(true, engine::fmt_bytes(h.size_bytes), bx_end - 304.0, ry + 19.0, 82.0, 13.0, true, sc.t.fg1, true);
                     } else {
                         let blbl = i18n::tr(l, s_info.badge_zh, s_info.badge_en);
                         let bw = (est_text_w(blbl, 10.6) + 14.0).clamp(64.0, 98.0);

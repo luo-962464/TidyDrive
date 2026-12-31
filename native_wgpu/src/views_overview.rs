@@ -221,12 +221,15 @@ impl App {
                 }
                 if self.ov_treemap_mode && !filtered.is_empty() {
                     self.scroll_max = 0.0;
+                    let total_tm: u64 = filtered.iter().map(|it| it.size_bytes).sum::<u64>().max(1);
                     let sizes: Vec<(usize, u64)> = filtered.iter().enumerate().map(|(i, it)| (i, it.size_bytes)).collect();
                     let bounds = [px, list_top + 6.0, pw, (list_bot - list_top - 12.0).max(160.0)];
                     let rects = v24_features::compute_treemap_rects(&sizes, bounds);
+                    let mut tm_hover: Option<(&BreakdownItem, [f32; 4])> = None;
                     for tr in rects {
                         let it = filtered[tr.idx];
-                        let hov = in_rect(sc.mx, sc.my, tr.rect);
+                        let hov = in_rect(sc.mx, sc.my, sc.list_clip) && in_rect(sc.mx, sc.my, tr.rect);
+                        if hov { tm_hover = Some((it, tr.rect)); }
                         let mut fill = seg_color(it.category, self.dark_mode);
                         fill[3] = if hov { 0.94 } else if self.dark_mode { 0.68 } else { 0.78 };
                         sc.list_i.push(GlassInstance {
@@ -250,6 +253,29 @@ impl App {
                         if let Some(cr) = clip_rect(tr.rect, sc.list_clip) {
                             sc.hits.push(HitBox { rect: cr, action: act });
                         }
+                    }
+                    if let Some((it, _)) = tm_hover {
+                        let pct = (it.size_bytes as f64 / total_tm as f64) * 100.0;
+                        let action_tip = if it.is_dir {
+                            i18n::tr(l, "点开查看 · 右键更多", "Click to open · Right-click for more")
+                        } else {
+                            i18n::tr(l, "点击打开 · 右键更多", "Click to reveal · Right-click for more")
+                        };
+                        let t1 = format!("{} · {} ({pct:.1}%)", it.name, engine::fmt_bytes(it.size_bytes));
+                        let tip_w = (est_text_w(&t1, 11.8).max(est_text_w(action_tip, 10.4)) + 26.0).clamp(150.0, 380.0);
+                        let tip_h = 44.0;
+                        let tx = (sc.mx + 14.0).clamp(bounds[0], (bounds[0] + bounds[2] - tip_w).max(bounds[0]));
+                        let ty = if sc.my + 16.0 + tip_h <= bounds[1] + bounds[3] { sc.my + 16.0 } else { (sc.my - tip_h - 10.0).max(bounds[1]) };
+                        sc.ov_i.push(GlassInstance {
+                            rect: [tx, ty, tip_w, tip_h],
+                            radii: [10.0; 4],
+                            fill: if self.dark_mode { rgba(18, 22, 34, 0.96) } else { rgba(255, 255, 255, 0.97) },
+                            border: sc.t.glass_border,
+                            glass: [1.0, 1.0, 18.0, if self.dark_mode { 0.50 } else { 0.22 }],
+                            meta: [0.0, 6.0, 0.0, sc.t.sat],
+                        });
+                        sc.ov_t.push(TextItem { text: fit_single_line(&t1, tip_w - 20.0, 11.6, false), x: tx + 11.0, y: ty + 7.0, max_w: tip_w - 20.0, size: 11.6, line_h: 15.0, bold: true, color: sc.t.fg1, align_right: false });
+                        sc.ov_t.push(TextItem { text: action_tip.into(), x: tx + 11.0, y: ty + 24.5, max_w: tip_w - 20.0, size: 10.4, line_h: 14.0, bold: false, color: sc.t.fg3, align_right: false });
                     }
                     return;
                 }
@@ -312,8 +338,8 @@ impl App {
                     let safe = self.is_safe_ui(&it.path);
                     let show_mig = it.is_dir && self.active_drive == "C:" && safe && has_data_drv;
                     let text_cut = if show_mig { 460.0 } else { 404.0 };
-                    sc.text(true, it.name.clone(), off_x + 26.0, ry + 10.0, pw - text_cut, 13.0, true, if it.is_dir { sc.t.blue_u } else { sc.t.fg1 }, false);
-                    sc.text(true, i18n::tr_hint_en(l, it.hint), off_x + 26.0, ry + 31.0, pw - text_cut, 11.5, false, sc.t.fg3, false);
+                    sc.text(true, fit_single_line(&it.name, (pw - text_cut).max(120.0), 13.0, false), off_x + 26.0, ry + 10.0, (pw - text_cut).max(120.0), 13.0, true, if it.is_dir { sc.t.blue_u } else { sc.t.fg1 }, false);
+                    sc.text(true, fit_single_line(i18n::tr_hint_en(l, it.hint), (pw - text_cut).max(120.0), 11.5, false), off_x + 26.0, ry + 31.0, (pw - text_cut).max(120.0), 11.5, false, sc.t.fg3, false);
                     let frac = (it.size_bytes as f32 / max_sz as f32).clamp(0.015, 1.0);
                     let bar_y = sc.snap(ry + 49.0);
                     sc.list_i.push(GlassInstance { rect: [off_x + 26.0, bar_y, 200.0, 4.0], radii: [2.0; 4], fill: sc.fade_f(sc.t.track), border: [0.0; 4], glass: [0.0; 4], meta: [0.0; 4] });
