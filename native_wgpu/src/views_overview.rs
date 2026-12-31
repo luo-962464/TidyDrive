@@ -355,23 +355,41 @@ impl App {
                     let ry = sc.snap(list_top + i as f32 * row_h - snap_scroll);
                     if ry + row_h < list_top - 4.0 || ry > list_bot + 4.0 { continue; }
                     if i > 0 { sc.divider(true, px, ry, pw); }
-                    let tw_a = (pw - 340.0).max(120.0);
-                    sc.text(true, fit_single_line(&a.name, tw_a, 13.0, false), px, ry + 11.0, tw_a, 13.0, true, sc.t.fg1, false);
-                    let sub_a = if !a.install_path.is_empty() { a.install_path.as_str() } else { a.publisher.as_str() };
-                    sc.text(true, fit_single_line(sub_a, tw_a, 11.5, false), px, ry + 32.0, tw_a, 11.5, false, sc.t.fg3, false);
                     sc.row_ctx([px, ry, pw, row_h], a.install_path.clone(), a.name.clone(), Some(format!("{} · {}", a.name, engine::fmt_bytes(a.total_bytes))), !a.install_path.is_empty());
-                    let bx_end = c2[0] + c2[2] - 28.0;
+                    let mut rx = c2[0] + c2[2] - 28.0;
                     if !a.install_path.is_empty() {
-                        sc.btn(true, [bx_end - 80.0, ry + 15.0, 80.0, 29.0], i18n::tr(l, "去搬家", "Move"), 0, false, HitAction::SelectAppForMig { name: a.name.clone(), path: a.install_path.clone() });
-                        sc.btn(true, [bx_end - 142.0, ry + 15.0, 56.0, 29.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(a.install_path.clone()));
+                        let w_mv = if i18n::is_en(l) { 54.0 } else { 62.0 };
+                        rx -= w_mv;
+                        sc.btn(true, [rx, ry + 15.0, w_mv, 29.0], i18n::tr(l, "去搬家", "Move"), 0, false, HitAction::SelectAppForMig { name: a.name.clone(), path: a.install_path.clone() });
+                        rx -= 6.0;
+                        let w_op = 46.0;
+                        rx -= w_op;
+                        sc.btn(true, [rx, ry + 15.0, w_op, 29.0], i18n::tr(l, "打开", "Open"), 0, false, HitAction::Open(a.install_path.clone()));
+                        rx -= 6.0;
                     }
-                    sc.text(true, engine::fmt_bytes(a.total_bytes), bx_end - 242.0, ry + 21.0, 88.0, 13.0, true, sc.t.fg1, true);
+                    let w_un = if i18n::is_en(l) { 64.0 } else { 46.0 };
+                    rx -= w_un;
+                    sc.btn(true, [rx, ry + 15.0, w_un, 29.0], i18n::tr(l, "卸载", "Uninstall"), 0, false, HitAction::OpenMsSettings("ms-settings:appsfeatures"));
+                    rx -= 6.0;
+                    let w_or = if i18n::is_en(l) { 68.0 } else { 54.0 };
+                    rx -= w_or;
+                    sc.btn(true, [rx, ry + 15.0, w_or, 29.0], i18n::tr(l, "搜残留", "Leftovers"), 0, false, HitAction::JumpOrphans);
+                    rx -= 8.0;
+                    let w_sz = 76.0;
+                    rx -= w_sz;
+                    sc.text(true, engine::fmt_bytes(a.total_bytes), rx, ry + 21.0, w_sz, 13.0, true, sc.t.fg1, true);
                     let src_lbl = match a.source {
                         "注册表" => i18n::tr(l, "注册表", "Registry"),
                         "建议清理" => i18n::tr(l, "建议清理", "Cache"),
                         other => other,
                     };
-                    sc.pill(true, bx_end - 314.0, ry + 18.0, 62.0, 23.0, src_lbl, sc.t.blue_u, if sc.t.dark { rgba(10, 132, 255, 0.22) } else { rgba(0, 122, 255, 0.12) }, [0.0; 4]);
+                    let pill_w = if i18n::is_en(l) { 58.0 } else { 54.0 };
+                    rx -= pill_w + 8.0;
+                    sc.pill(true, rx, ry + 18.0, pill_w, 23.0, src_lbl, sc.t.blue_u, if sc.t.dark { rgba(10, 132, 255, 0.22) } else { rgba(0, 122, 255, 0.12) }, [0.0; 4]);
+                    let tw_a = (rx - px - 12.0).max(110.0);
+                    sc.text(true, fit_single_line(&a.name, tw_a, 13.0, false), px, ry + 11.0, tw_a, 13.0, true, sc.t.fg1, false);
+                    let sub_a = if !a.install_path.is_empty() { a.install_path.as_str() } else { a.publisher.as_str() };
+                    sc.text(true, fit_single_line(sub_a, tw_a, 11.5, false), px, ry + 32.0, tw_a, 11.5, false, sc.t.fg3, false);
                 }
             }
             OvSub::Snapshots => {
@@ -613,7 +631,62 @@ impl App {
                     sc.text(true, i18n::tr(l, "• 普通模式即可安全清理和搬家；如果某些系统文件夹打不开，可点右上开启高速管理员模式。", "• Standard mode covers daily cleanup & moves; elevate only for locked system dirs."), px + 16.0, info_y + 62.0, pw - 32.0, 11.8, false, sc.t.fg2, false);
                     sc.text(true, i18n::tr(l, "• 已自动保护云盘未下载文件，也不会把同一份文件的快捷链接误删。", "• Cloud placeholders and hard-linked files are automatically protected."), px + 16.0, info_y + 84.0, pw - 32.0, 11.8, false, sc.t.fg2, false);
                 }
-                let hidden_y = sc.snap(yc + grid_rows as f32 * (ch + gap) + 132.0);
+                // Card: Top File Extensions (instant in-memory Arena breakdown, click any pill to search!)
+                let ext_y = sc.snap(info_y + 124.0);
+                let ext_cols = if pw < 760.0 { 3usize } else { 4usize };
+                let ext_rows = if self.top_exts.is_empty() { 0usize } else { self.top_exts.len().div_ceil(ext_cols) };
+                let ext_h = if self.top_exts.is_empty() { 54.0 } else { 46.0 + ext_rows as f32 * 36.0 };
+                if ext_y + ext_h >= list_top - 4.0 && ext_y <= list_bot + 4.0 {
+                    sc.list_i.push(GlassInstance { rect: [px, ext_y, pw, ext_h], radii: [14.0; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0, 1.0, 0.0, 0.0], meta: [0.0; 4] });
+                    if self.top_exts.is_empty() {
+                        sc.text(true, format!("{} ({})", i18n::tr(l, "按后缀看占用：尚未建立索引，建好后点一下就能秒搜", "Top File Types: build index once to browse & click to search"), self.active_drive), px + 16.0, ext_y + 18.0, (pw - 180.0).max(160.0), 12.2, false, sc.t.fg2, false);
+                        sc.btn(true, [px + pw - 144.0, ext_y + 13.0, 128.0, 28.0], i18n::tr(l, "去搜文件建索引 ›", "Open Search ›"), 0, false, HitAction::Nav(2));
+                    } else {
+                        sc.text(true, format!("{} ({})", i18n::tr(l, "按文件后缀看占用（点任意标签立即搜索）", "Top File Types (click any pill to search instantly)"), self.active_drive), px + 16.0, ext_y + 12.0, pw - 32.0, 12.8, true, sc.t.fg1, false);
+                        let pgap = 10.0_f32;
+                        let cell_w = (pw - 32.0 - pgap * (ext_cols as f32 - 1.0)) / ext_cols as f32;
+                        for (ei, (ext, bytes, cnt)) in self.top_exts.iter().enumerate() {
+                            let col = ei % ext_cols;
+                            let row = ei / ext_cols;
+                            let ex_x = px + 16.0 + col as f32 * (cell_w + pgap);
+                            let ex_y = ext_y + 38.0 + row as f32 * 36.0;
+                            let lbl = format!("{ext} · {} ({cnt})", engine::fmt_bytes(*bytes));
+                            sc.btn(true, [ex_x, ex_y, cell_w, 28.0], &fit_single_line(&lbl, cell_w - 10.0, 11.2, false), 0, false, HitAction::JumpSearchExt(ext.clone()));
+                        }
+                    }
+                }
+                // Card: Startup Apps (read-only HKCU/HKLM Run inspection + official Settings shortcut)
+                let su_y = sc.snap(ext_y + ext_h + 10.0);
+                let su_shown = self.startup_apps.len().min(12);
+                let su_extra_h = if self.startup_apps.len() > 12 { 26.0 } else { 0.0 };
+                let su_h = 48.0 + if su_shown == 0 { 26.0 } else { su_shown as f32 * 32.0 } + su_extra_h;
+                if su_y + su_h >= list_top - 4.0 && su_y <= list_bot + 4.0 {
+                    sc.list_i.push(GlassInstance { rect: [px, su_y, pw, su_h], radii: [14.0; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0, 1.0, 0.0, 0.0], meta: [0.0; 4] });
+                    sc.text(true, format!("{} ({})", i18n::tr(l, "开机自启项（只读检查，想关请点右侧去系统设置）", "Startup Apps (read-only · toggle safely in Windows Settings)"), self.startup_apps.len()), px + 16.0, su_y + 13.0, (pw - 200.0).max(160.0), 12.8, true, sc.t.fg1, false);
+                    sc.btn(true, [px + pw - 166.0, su_y + 9.0, 150.0, 27.0], i18n::tr(l, "打开开机启动设置", "Startup Settings"), 0, false, HitAction::OpenMsSettings("ms-settings:startupapps"));
+                    if su_shown == 0 {
+                        sc.text(true, i18n::tr(l, "暂未发现常规开机启动项（或正在读取中）", "No classic Run startup entries found (or loading…)"), px + 16.0, su_y + 42.0, pw - 32.0, 11.4, false, sc.t.fg3, false);
+                    } else {
+                        for (si, ent) in self.startup_apps.iter().take(12).enumerate() {
+                            let sy = su_y + 44.0 + si as f32 * 32.0;
+                            sc.divider(true, px + 14.0, sy - 2.0, pw - 28.0);
+                            let sc_lbl = if i18n::is_en(l) {
+                                if ent.scope == "当前用户" { "User" } else { "System" }
+                            } else { ent.scope };
+                            let sc_bg = if ent.scope == "当前用户" { rgba(0, 122, 255, 0.14) } else { rgba(255, 159, 10, 0.14) };
+                            let sc_fg = if ent.scope == "当前用户" { sc.t.blue_u } else { sc.t.amber_u };
+                            sc.pill(true, px + 16.0, sy + 5.0, 62.0, 20.0, sc_lbl, sc_fg, sc_bg, [0.0; 4]);
+                            sc.text(true, fit_single_line(&ent.name, 190.0, 12.0, false), px + 88.0, sy + 6.0, 190.0, 12.0, true, sc.t.fg1, false);
+                            let cmd_w = (pw - 306.0).max(120.0);
+                            sc.text(true, fit_single_line(&ent.command, cmd_w, 10.8, false), px + 288.0, sy + 7.5, cmd_w, 10.8, false, sc.t.fg3, false);
+                            sc.row_ctx([px, sy, pw, 32.0], ent.command.clone(), ent.name.clone(), Some(format!("{} · {}", ent.name, ent.command)), false);
+                        }
+                        if self.startup_apps.len() > 12 {
+                            sc.text(true, format!("+{} {}", self.startup_apps.len() - 12, i18n::tr(l, "项未展开，请点右上「打开开机启动设置」查看全部", "more — click Startup Settings to manage all")), px + 16.0, su_y + 46.0 + su_shown as f32 * 32.0, pw - 32.0, 10.8, false, sc.t.fg3, false);
+                        }
+                    }
+                }
+                let hidden_y = sc.snap(su_y + su_h + 10.0);
                 let hidden_h = if self.hidden_space.is_empty() { 0.0 } else { 44.0 + self.hidden_space.len() as f32 * 44.0 };
                 if !self.hidden_space.is_empty() && hidden_y + hidden_h >= list_top - 4.0 && hidden_y <= list_bot + 4.0 {
                     sc.list_i.push(GlassInstance { rect: [px, hidden_y, pw, hidden_h], radii: [14.0; 4], fill: sc.t.btn_fill, border: sc.t.subtle_border, glass: [0.0, 1.0, 0.0, 0.0], meta: [0.0; 4] });
@@ -644,7 +717,7 @@ impl App {
                         sc.text(true, ellipsize_end(&tl.detail, 58), px + 394.0, ty + 6.0, pw - 410.0, 11.2, false, sc.t.fg2, false);
                     }
                 }
-                self.scroll_max = (grid_rows as f32 * (ch + gap) + 158.0 + hidden_h + tools_h - sc.list_clip[3]).max(0.0);
+                self.scroll_max = (tools_y + tools_h + 16.0 - (list_top - snap_scroll) - sc.list_clip[3]).max(0.0);
             }
         }
     }

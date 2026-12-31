@@ -660,6 +660,9 @@ struct App {
     hygiene_busy: bool,
     drive_health: Vec<v24_features::DriveHealthMeta>,
     hidden_space: Vec<v24_features::HiddenSpaceRow>,
+    top_exts: Vec<(String, u64, u64)>,
+    startup_apps: Vec<everyday_helpers::StartupEntry>,
+    health_meta_loaded: bool,
     large_files: Vec<LargeFileItem>,
     large_ms: f64,
     large_busy: bool,
@@ -990,6 +993,9 @@ impl App {
             hygiene_busy: false,
             drive_health: Vec::new(),
             hidden_space: Vec::new(),
+            top_exts: Vec::new(),
+            startup_apps: Vec::new(),
+            health_meta_loaded: false,
             large_ms: 0.0,
             large_busy: false,
             dup_lock: String::new(),
@@ -1440,6 +1446,9 @@ impl ApplicationHandler for App {
                                     self.toast(i18n::tr(&self.lang, "Base URL 已变，已自动清空旧 API Key 防错发", "Base URL changed; previous API key cleared"), false);
                                 }
                                 self.ai_last_ep_fp = new_fp;
+                            } else if f == FocusField::SearchQuery && self.arena.as_ref().is_some_and(|a| !a.is_empty()) {
+                                let q = self.search_query.clone();
+                                self.run_search(q);
                             }
                             self.request_redraw_once();
                         }
@@ -1468,6 +1477,7 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if let Some(f) = self.input.focused {
+                    let prev_q = (f == FocusField::SearchQuery).then(|| self.search_query.clone());
                     let ctrl = self.modifiers.control_key();
                     let mut handled = true;
                     if ctrl {
@@ -1588,6 +1598,12 @@ impl ApplicationHandler for App {
                                 self.toast(i18n::tr(&self.lang, "Base URL 已变，已自动清空旧 API Key 防错发", "Base URL changed; previous API key cleared"), false);
                             }
                             self.ai_last_ep_fp = new_fp;
+                        } else if prev_q.as_deref().is_some_and(|pq| pq != self.search_query)
+                            && self.arena.as_ref().is_some_and(|a| !a.is_empty())
+                        {
+                            // Instant Everything-style search-as-you-type in pure memory (<5 ms)
+                            let q = self.search_query.clone();
+                            self.run_search(q);
                         }
                         self.request_redraw_once();
                     }
@@ -1844,6 +1860,7 @@ fn main() {
     let mut show_treemap = false;
     let mut readonly_cli = false;
     let mut smoke_shot: Option<PathBuf> = None;
+    let mut init_scroll_y: f32 = 0.0;
     let mut win_size: (f64, f64) = (1240.0, 820.0);
     let mut i = 1;
     while i < args.len() {
@@ -1851,6 +1868,7 @@ fn main() {
             "--dark" => dark_cli = Some(true),
             "--light" => dark_cli = Some(false),
             "--lang" if i + 1 < args.len() => { lang_cli = Some(args[i + 1].clone()); i += 1; }
+            "--scroll-y" if i + 1 < args.len() => { init_scroll_y = args[i + 1].parse::<f32>().unwrap_or(0.0).max(0.0); i += 1; }
             "--win-size" if i + 1 < args.len() => {
                 if let Some((ws, hs)) = args[i + 1].split_once('x') {
                     if let (Ok(w), Ok(h)) = (ws.parse::<f64>(), hs.parse::<f64>()) {
@@ -1892,6 +1910,10 @@ fn main() {
     let mut app = App::new(start_instant, dark_cli, lang_cli, nav, sub, smoke_shot, singleton_mutex);
     app.init_win_size = win_size;
     app.readonly_mode = readonly_cli;
+    if init_scroll_y > 0.0 {
+        app.scroll_y = init_scroll_y;
+        app.scroll_target_y = init_scroll_y;
+    }
     if show_treemap {
         app.ov_treemap_mode = true;
     }

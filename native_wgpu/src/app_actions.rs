@@ -52,7 +52,7 @@ impl App {
                     self.snapshots = engine::load_snapshots(&self.active_drive);
                     self.spawn_suspects();
                 }
-                if sub == OvSub::Health && (self.drive_health.is_empty() || self.hidden_space.is_empty()) {
+                if sub == OvSub::Health && !self.health_meta_loaded {
                     self.spawn_health_meta();
                 }
             }
@@ -156,6 +156,7 @@ impl App {
                 self.bd_cat_filter = None;
                 self.snap_base_idx = None;
                 self.spawn_breakdown(&d);
+                self.refresh_top_exts();
             }
             HitAction::RescanBreakdown => { self.bd_cat_filter = None; let d = self.active_drive.clone(); self.spawn_breakdown(&d); }
             HitAction::SetTheme(d) => {
@@ -1404,6 +1405,26 @@ impl App {
                         self.toast(msg, false);
                     }
                     Err(e) => self.toast(e, true),
+                }
+            }
+            HitAction::OpenMsSettings(uri) => {
+                let ok = everyday_helpers::open_ms_settings(uri);
+                if !ok {
+                    self.toast(i18n::tr(&self.lang, "未能打开系统设置页，可从开始菜单打开「设置」", "Failed to open Windows Settings"), true);
+                }
+            }
+            HitAction::JumpSearchExt(ext) => {
+                self.nav = 2;
+                self.exp_sub = ExpSub::Search;
+                self.exp_root = self.active_drive.clone();
+                self.run_search(ext);
+            }
+            HitAction::JumpOrphans => {
+                self.nav = 1;
+                self.clean_sub = CleanSub::Orphans;
+                self.reset_scroll(0.0);
+                if !self.orphans_loaded {
+                    self.spawn_orphans();
                 }
             }
             HitAction::ShowLastCleanupDetails => {

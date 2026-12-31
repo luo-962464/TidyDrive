@@ -570,6 +570,50 @@ impl ArenaTree {
         }).collect();
         (out, t0.elapsed().as_secs_f64() * 1000.0)
     }
+
+    /// Instant `<5 ms` top-extension breakdown directly from the in-memory SoA ArenaTree.
+    /// Returns `(ext_lowercase_with_dot, total_bytes, file_count)` sorted descending by bytes.
+    pub fn top_extensions_arena(&self, drive_filter: Option<&str>, limit: usize) -> Vec<(String, u64, u64)> {
+        let drv_want = drive_filter
+            .map(|d| d.trim().trim_end_matches('\\').to_ascii_lowercase())
+            .filter(|d| !d.is_empty() && d != "all");
+        let mut by_ext: HashMap<String, (u64, u64)> = HashMap::new();
+        for i in 1..self.len() {
+            let id = i as u32;
+            if self.is_deleted(id) || self.is_dir(id) { continue; }
+            let sz = self.size[i];
+            if sz == 0 { continue; }
+            if let Some(ref want) = drv_want {
+                let mut drv_node = id;
+                let mut cur = id;
+                let mut steps = 0u32;
+                while cur != NO_NODE && (cur as usize) < self.parent.len() && steps < 64 {
+                    if !self.node_name(cur).is_empty() {
+                        drv_node = cur;
+                    }
+                    cur = self.parent[cur as usize];
+                    steps += 1;
+                }
+                let root_nm = self.node_name(drv_node).trim_end_matches('\\');
+                if !root_nm.eq_ignore_ascii_case(want.as_str()) { continue; }
+            }
+            let nm = self.node_name(id);
+            let Some(dot) = nm.rfind('.') else { continue; };
+            if dot == 0 || dot + 1 >= nm.len() { continue; }
+            let raw_ext = &nm[dot + 1..];
+            if raw_ext.len() > 10 || !raw_ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let ext = format!(".{}", raw_ext.to_ascii_lowercase());
+            let entry = by_ext.entry(ext).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(sz);
+            entry.1 = entry.1.saturating_add(1);
+        }
+        let mut out: Vec<(String, u64, u64)> = by_ext.into_iter().map(|(e, (b, c))| (e, b, c)).collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(limit);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -630,5 +674,24 @@ mod tests {
         let mmap_loaded = ArenaTree::load_bin(&fp).unwrap();
         let _ = fs::remove_file(&fp);
         assert_eq!(mmap_loaded.len(), a.len());
+    }
+
+    #[test]
+    fn arena_top_extensions_groups_filters_drive_and_skips_noise() {
+        let entries = vec![
+            crate::store::IndexedEntry { drive: "C:".into(), size_bytes: 40_000, category: "media_video".into(), name: "movie.MP4".into(), path: r"C:\V\movie.MP4".into(), is_dir: false, mtime_secs: 1 },
+            crate::store::IndexedEntry { drive: "C:".into(), size_bytes: 60_000, category: "media_video".into(), name: "clip.mp4".into(), path: r"C:\V\clip.mp4".into(), is_dir: false, mtime_secs: 1 },
+            crate::store::IndexedEntry { drive: "C:".into(), size_bytes: 25_000, category: "apps_archives".into(), name: "pack.zip".into(), path: r"C:\Z\pack.zip".into(), is_dir: false, mtime_secs: 1 },
+            crate::store::IndexedEntry { drive: "C:".into(), size_bytes: 99_000, category: "other_used".into(), name: ".gitignore".into(), path: r"C:\R\.gitignore".into(), is_dir: false, mtime_secs: 1 },
+            crate::store::IndexedEntry { drive: "C:".into(), size_bytes: 80_000, category: "other_used".into(), name: "README".into(), path: r"C:\R\README".into(), is_dir: false, mtime_secs: 1 },
+            crate::store::IndexedEntry { drive: "D:".into(), size_bytes: 900_000, category: "apps_archives".into(), name: "big.iso".into(), path: r"D:\big.iso".into(), is_dir: false, mtime_secs: 1 },
+        ];
+        let a = ArenaTree::build_from_indexed_entries(&entries);
+        let c_exts = a.top_extensions_arena(Some("C:"), 5);
+        assert_eq!(c_exts.len(), 2);
+        assert_eq!(c_exts[0], (".mp4".to_string(), 100_000, 2));
+        assert_eq!(c_exts[1], (".zip".to_string(), 25_000, 1));
+        let all_exts = a.top_extensions_arena(None, 5);
+        assert_eq!(all_exts[0].0, ".iso");
     }
 }

@@ -447,12 +447,23 @@ impl App {
         });
     }
 
-    pub(crate) fn spawn_health_meta(&self) {
+    pub(crate) fn refresh_top_exts(&mut self) {
+        self.top_exts = self
+            .arena
+            .as_ref()
+            .filter(|a| !a.is_empty())
+            .map(|a| a.top_extensions_arena(Some(&self.active_drive), 12))
+            .unwrap_or_default();
+    }
+
+    pub(crate) fn spawn_health_meta(&mut self) {
+        self.health_meta_loaded = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
             let drives = v24_features::query_drive_health_infos();
             let hidden = v24_features::scan_hidden_system_space();
-            let _ = tx.send(BgMsg::HealthMeta { drives, hidden });
+            let startup = everyday_helpers::query_startup_apps();
+            let _ = tx.send(BgMsg::HealthMeta { drives, hidden, startup });
         });
     }
 
@@ -1368,6 +1379,7 @@ impl App {
                 }
                 BgMsg::ArenaReady { tree } => {
                     self.arena = Some(tree);
+                    self.refresh_top_exts();
                     // Memory diet: drop duplicate Vec<IndexedEntry> once compact SoA ArenaTree is live!
                     if !self.file_index.is_empty() {
                         self.file_index.clear();
@@ -1413,6 +1425,7 @@ impl App {
                     }
                     if let Some(a) = arena {
                         self.arena = Some(a);
+                        self.refresh_top_exts();
                         self.file_index.clear();
                         self.file_index.shrink_to_fit();
                     }
@@ -1467,9 +1480,10 @@ impl App {
                         false,
                     );
                 }
-                BgMsg::HealthMeta { drives, hidden } => {
+                BgMsg::HealthMeta { drives, hidden, startup } => {
                     self.drive_health = drives;
                     self.hidden_space = hidden;
+                    self.startup_apps = startup;
                 }
                 BgMsg::DomesticApps(list) => {
                     self.domestic_apps = list;

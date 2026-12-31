@@ -78,7 +78,7 @@ pub(crate) enum BgMsg {
     UpdateChecked(Result<(String, String, bool), String>),
     SimilarPhotos { groups: Vec<media_sim::SimilarPhotoGroup>, elapsed_ms: f64 },
     HygieneDone { items: Vec<v24_features::HygieneItem> },
-    HealthMeta { drives: Vec<v24_features::DriveHealthMeta>, hidden: Vec<v24_features::HiddenSpaceRow> },
+    HealthMeta { drives: Vec<v24_features::DriveHealthMeta>, hidden: Vec<v24_features::HiddenSpaceRow>, startup: Vec<everyday_helpers::StartupEntry> },
     DomesticApps(Vec<everyday_helpers::DomesticAppRow>),
     StartupHydrate {
         arena: Option<arena_index::ArenaTree>,
@@ -294,6 +294,9 @@ pub(crate) enum HitAction {
     OpenUpdateDownload,
     ToggleWeeklyReminder,
     ShowLastCleanupDetails,
+    OpenMsSettings(&'static str),
+    JumpSearchExt(String),
+    JumpOrphans,
     SelectEmptyRbDrive(Option<String>),
     CleanupHistoryBackup { id: String, label: String },
     RollbackHistoryMig { id: String, src: String },

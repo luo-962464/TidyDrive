@@ -174,6 +174,87 @@ pub fn open_task_manager() -> bool {
     unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 }
 }
 
+/// Opens only strictly allowlisted Windows Settings pages (`appsfeatures` / `startupapps`).
+pub fn open_ms_settings(uri: &str) -> bool {
+    if !matches!(uri, "ms-settings:appsfeatures" | "ms-settings:startupapps") {
+        return false;
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = OsStr::new(uri).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupEntry {
+    pub name: String,
+    pub scope: &'static str,
+    pub command: String,
+}
+
+/// Pure parser for `reg.exe query ...\Run` output (read-only).
+pub fn parse_reg_run_output(raw: &str, scope: &'static str) -> Vec<StartupEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("HKEY_") || trimmed.starts_with("ERROR:") {
+            continue;
+        }
+        let marker = if let Some(idx) = trimmed.find("    REG_EXPAND_SZ    ") {
+            Some((idx, "    REG_EXPAND_SZ    ".len()))
+        } else if let Some(idx) = trimmed.find("    REG_SZ    ") {
+            Some((idx, "    REG_SZ    ".len()))
+        } else {
+            None
+        };
+        let Some((idx, mlen)) = marker else { continue; };
+        let name = trimmed[..idx].trim();
+        let cmd = trimmed[idx + mlen..].trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("(Default)") || name == "(默认)" || cmd.is_empty() {
+            continue;
+        }
+        out.push(StartupEntry {
+            name: name.to_string(),
+            scope,
+            command: cmd.to_string(),
+        });
+    }
+    out
+}
+
+/// Read-only inspection of `HKCU` / `HKLM` Run keys. Never modifies the registry.
+pub fn query_startup_apps() -> Vec<StartupEntry> {
+    let keys = [
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "当前用户"),
+        (r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", "系统全局"),
+        (r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "系统全局"),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (key, scope) in keys {
+        let Ok(res) = Command::new("reg")
+            .args(["query", key])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        if !res.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&res.stdout);
+        for item in parse_reg_run_output(&text, scope) {
+            let dk = format!("{}|{}", item.scope, item.name.to_lowercase());
+            if seen.insert(dk) {
+                out.push(item);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.scope.cmp(b.scope).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out
+}
+
 // ─── Dedicated Domestic App Cleaner (WeChat / QQ / Feishu / JianyingPro) ───
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -666,5 +747,23 @@ mod tests {
         assert!(!msix_hits.iter().any(|h| h.path.contains("ShellExperienceHost")));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn startup_parser_and_ms_settings_allowlist_work() {
+        assert!(!open_ms_settings("cmd.exe"));
+        assert!(!open_ms_settings("ms-settings:windowsupdate"));
+        let sample = "\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n\
+    (Default)    REG_SZ    (value not set)\r\n\
+    OneDrive    REG_SZ    \"C:\\Users\\A\\OneDrive.exe\" /background\r\n\
+    CustomTool    REG_EXPAND_SZ    %LOCALAPPDATA%\\Custom\\tool.exe\r\n\
+    BadLineWithoutMarker\r\n";
+        let rows = parse_reg_run_output(sample, "当前用户");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "OneDrive");
+        assert_eq!(rows[0].scope, "当前用户");
+        assert_eq!(rows[1].name, "CustomTool");
+        assert!(rows[1].command.contains("tool.exe"));
     }
 }
