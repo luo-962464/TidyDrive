@@ -154,13 +154,13 @@ impl App {
         }
         self.list_clip_rect = sc.list_clip;
 
-        // ─── FLOATING LIQUID GLASS TOAST (top-safe clearance above bottom FAB, full readable width, click × to close) ───
+        // ─── FLOATING LIQUID GLASS TOAST (sits cleanly in bottom dock strip, never brushes FAB) ───
         if let Some((msg, err, _)) = &self.toast {
-            let fab_reserve = if self.nav != 4 && self.modal.is_none() { 116.0 } else { 24.0 };
+            let fab_reserve = if self.nav != 4 && self.modal.is_none() { 138.0 } else { 24.0 };
             let avail_w = (log_w - sb_w - fab_reserve - 28.0).max(260.0);
             let tw = (est_text_w(msg, 11.6) * 1.18 + 56.0).clamp(200.0, avail_w.min(600.0));
             let tx = sb_w + 16.0 + ((avail_w - tw) * 0.5).max(0.0);
-            let tr = [tx, log_h - 48.0, tw, 32.0];
+            let tr = [tx, log_h - 47.0, tw, 32.0];
             sc.ov_i.push(GlassInstance {
                 rect: tr,
                 radii: [16.0; 4],
@@ -178,9 +178,9 @@ impl App {
         // ─── FLOATING STAGING BASKET BAR (CROSS-PAGE) ───
         if !self.basket.is_empty() && self.modal.is_none() {
             let total_b: u64 = self.basket.iter().map(|b| b.bytes).sum();
-            let fab_reserve = if self.nav != 4 { 118.0 } else { 24.0 };
+            let fab_reserve = if self.nav != 4 { 138.0 } else { 24.0 };
             let bar_w = (log_w - sb_w - fab_reserve - 28.0).clamp(320.0, 520.0);
-            let bar_y = if self.toast.is_some() { log_h - 90.0 } else { log_h - 52.0 };
+            let bar_y = if self.toast.is_some() { log_h - 88.0 } else { log_h - 49.0 };
             let bx = sb_w + 18.0 + ((log_w - sb_w - fab_reserve - 28.0 - bar_w).max(0.0) * 0.5);
             let br = [bx, bar_y, bar_w, 36.0];
             sc.ov_i.push(GlassInstance {
@@ -216,7 +216,7 @@ impl App {
         if self.nav != 4 && self.modal.is_none() {
             let fab_lbl = i18n::tr(&self.lang, "AI 助手", "AI Help");
             let fab_w = est_text_w(fab_lbl, 12.2) + 32.0;
-            let fab_r = [log_w - fab_w - 22.0, log_h - 52.0, fab_w, 34.0];
+            let fab_r = [log_w - fab_w - 22.0, log_h - 48.0, fab_w, 34.0];
             let hov = in_rect(self.mx, self.my, fab_r);
             sc.ov_i.push(GlassInstance {
                 rect: fab_r,

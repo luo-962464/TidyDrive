@@ -700,6 +700,9 @@ struct App {
     mig_custom_src: String,
     mig_custom_dst: String,
     mig_safety: Vec<migrator::SafetyCheckRow>,
+    mig_safety_dirty_at: Option<Instant>,
+    mig_safety_seq: u64,
+    mig_safety_confirm_seq: Option<u64>,
     mig_items: Vec<MigrationCandidate>,
     mig_soft_rec_only: bool,
     mig_guide_open: bool,
@@ -1023,6 +1026,9 @@ impl App {
             mig_custom_src: default_mig_src.clone(),
             mig_custom_dst: default_mig_dst.clone(),
             mig_safety: Vec::new(),
+            mig_safety_dirty_at: None,
+            mig_safety_seq: 0,
+            mig_safety_confirm_seq: None,
             mig_items: Vec::new(),
             mig_soft_rec_only: true,
             mig_guide_open: true,
@@ -1655,7 +1661,7 @@ impl ApplicationHandler for App {
                     }
                     if handled {
                         if matches!(f, FocusField::MigSrc | FocusField::MigDst) {
-                            self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
+                            self.mig_safety_dirty_at = Some(Instant::now());
                         } else if f == FocusField::ApiUrl {
                             let new_fp = ai_client::endpoint_fingerprint(&self.ai_cfg.provider, &self.ai_cfg.base_url);
                             if new_fp != self.ai_last_ep_fp && !self.ai_cfg.api_key.is_empty() {
@@ -1892,7 +1898,13 @@ impl ApplicationHandler for App {
                 self.spawn_drill_prewarm(&p_clone);
             }
         }
-        let anim_due = (self.is_animating() || self.input.focused.is_some() || (self.smoke_shot.is_some() && !self.shot_taken))
+        if let Some(at) = self.mig_safety_dirty_at {
+            if at.elapsed() >= Duration::from_millis(180) {
+                self.mig_safety_dirty_at = None;
+                self.spawn_mig_safety_check(false);
+            }
+        }
+        let anim_due = (self.is_animating() || self.input.focused.is_some() || (self.smoke_shot.is_some() && !self.shot_taken) || self.mig_safety_dirty_at.is_some())
             && now >= self.next_anim_at;
         if bg_dirty || anim_due {
             self.request_redraw_once();

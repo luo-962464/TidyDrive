@@ -455,10 +455,10 @@ impl App {
                 if self.mig_target != "C:" && !leaf.is_empty() {
                     self.mig_custom_dst = format!("{}\\TidyDrive\\Apps\\{leaf}", self.mig_target);
                 }
-                self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
+                self.spawn_mig_safety_check(false);
                 self.mig_sub = MigSub::Folders;
                 self.reset_scroll(0.0);
-                self.toast("已填入搬家工作台并运行 5 项安全安检", false);
+                self.toast("已填入搬家工作台，正在运行 5 项安全安检…", false);
             }
             HitAction::CaptureSnapshot => {
                 if let Some(bd) = &self.breakdown {
@@ -740,7 +740,7 @@ impl App {
                 let lk = self.dup_lock.clone();
                 let excl = self.exclusions.clone();
                 let tx = self.tx.clone();
-                thread::spawn(move || {
+                self.spawn_guarded("dup", move || {
                     let (raw_items, kept_forced, changed_blocked) = engine::enforce_dup_keep_one(&sel, &groups, &lk);
                     let items: Vec<native_cleanup::CleanupItem> = raw_items
                         .into_iter()
@@ -827,30 +827,11 @@ impl App {
                 });
             }
             HitAction::AskRepairJunction { src, dst } => {
-                let conflicts = migrator::preview_junction_merge_conflicts(&src, &dst);
-                let (line1, line2, confirm_label, policy): (String, String, &'static str, &'static str) = if !conflicts.is_empty() {
-                    let sample = &conflicts[0];
-                    (
-                        format!("发现 {} 个同名冲突文件（如 {}：C盘 {} vs 目标 {}）", conflicts.len(), sample.rel_path, engine::fmt_bytes(sample.src_size), engine::fmt_bytes(sample.dst_size)),
-                        "可在下方选择冲突处理策略（默认「保留双份」绝不覆盖任一版本）：".into(),
-                        "执行合并并重连".into(),
-                        "keep_both",
-                    )
-                } else {
-                    (
-                        format!("将把 {src} 中新增文件合入 {dst}，保留 .bak 后重建联接。"),
-                        "不覆盖同名文件，解决软件更新后两边各存一份的占空间问题。".into(),
-                        "合并并重连".into(),
-                        "keep_newer",
-                    )
-                };
-                self.modal = Some(PendingModal {
-                    title: i18n::tr(&self.lang, "确认合并新文件并重新连好", "Merge & Reconnect Folder").into(),
-                    line1,
-                    line2,
-                    confirm_label: confirm_label.into(),
-                    is_danger: false,
-                    kind: ModalKind::RepairJunction { src, dst, policy },
+                let tx = self.tx.clone();
+                self.toast(i18n::tr(&self.lang, "正在后台比对同名文件冲突…", "Checking merge conflicts in background…"), false);
+                self.spawn_guarded("mig_preview", move || {
+                    let conflicts = migrator::preview_junction_merge_conflicts(&src, &dst);
+                    let _ = tx.send(BgMsg::JunctionMergePreview { src, dst, conflicts });
                 });
             }
             HitAction::AskRelinkKeep { src, dst } => {
@@ -1052,25 +1033,25 @@ impl App {
                 if self.mig_target != "C:" {
                     self.mig_custom_dst = format!("{}\\TidyDrive\\Custom\\{leaf}", self.mig_target);
                 }
-                self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
+                self.spawn_mig_safety_check(false);
             }
             HitAction::ScanMig => { self.spawn_mig(); self.spawn_junctions(); }
             HitAction::InspectCustomMig => {
-                self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
-                self.toast("已运行 5 项安全与进程占用安检", false);
+                self.spawn_mig_safety_check(false);
+                self.toast("正在后台运行 5 项安全与进程占用安检…", false);
             }
             HitAction::ResetMigDst => {
                 let leaf = Path::new(self.mig_custom_src.trim()).file_name().and_then(|s| s.to_str()).unwrap_or("CustomFolder");
                 if self.mig_target != "C:" {
                     self.mig_custom_dst = format!("{}\\TidyDrive\\Custom\\{leaf}", self.mig_target);
-                    self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
+                    self.spawn_mig_safety_check(false);
                     self.toast("已恢复推荐目标路径", false);
                 }
             }
             HitAction::RefreshMigHistory => self.spawn_mig_history(),
             HitAction::RefreshLedger => {
-                self.ledger_entries = extras::load_ledger(60);
-                self.toast(i18n::tr(&self.lang, "已刷新本地操作账本", "Ledger refreshed"), false);
+                self.spawn_ledger_refresh(60);
+                self.toast(i18n::tr(&self.lang, "正在刷新本地操作账本…", "Refreshing ledger…"), false);
             }
             HitAction::ToggleFaq360 => { self.faq_360_open = !self.faq_360_open; }
             HitAction::PinCustomMig => self.handle_pin_custom_mig(),
@@ -1082,21 +1063,7 @@ impl App {
                 }
             }
             HitAction::StartCustomMig => {
-                self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
-                if self.mig_safety.iter().all(|s| s.ok) {
-                    let name = Path::new(self.mig_custom_src.trim()).file_name().and_then(|s| s.to_str()).unwrap_or("自定义目录").to_string();
-                    self.modal = Some(PendingModal {
-                        title: "确认自定义无损搬家".into(),
-                        line1: format!("将把「{name}」迁至 {}", self.mig_custom_dst),
-                        line2: "已通过 5 项安全安检；将自动保留 .bak 备份，失败自动回滚。".into(),
-                        confirm_label: "确认开始搬家".into(),
-                        is_danger: false,
-                        kind: ModalKind::Migrate { src: self.mig_custom_src.trim().to_string(), dst: self.mig_custom_dst.trim().to_string() },
-                    });
-                } else {
-                    let fail_msg = self.mig_safety.iter().find(|s| !s.ok).map(|s| format!("{}：{}", s.label, s.detail)).unwrap_or_else(|| "5 项安全安检未通过".into());
-                    self.toast(fail_msg, true);
-                }
+                self.spawn_mig_safety_check(true);
             }
             HitAction::SelectAiPreset(pid) => {
                 if let Some(&(id, _lbl, url, model)) = ai_client::AI_PRESETS.iter().find(|p| p.0 == pid) {
@@ -1169,7 +1136,7 @@ impl App {
                 self.ai_test_badge = Some((i18n::tr(&self.lang, "测试中...", "Testing...").into(), true));
                 let cfg = self.ai_cfg.clone();
                 let tx = self.tx.clone();
-                thread::spawn(move || {
+                self.spawn_guarded("ai", move || {
                     let res = ai_client::test_ai_connection_timed(&cfg);
                     let _ = tx.send(BgMsg::AiTestDone(res));
                 });
@@ -1432,15 +1399,14 @@ impl App {
             }
             HitAction::ToggleWeeklyReminder => {
                 let next = !self.app_cfg.weekly_reminder;
+                let threshold = self.app_cfg.low_space_gb;
                 let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("TidyDriveGlass.exe"));
-                match everyday_helpers::set_weekly_low_space_task(next, self.app_cfg.low_space_gb, &exe) {
-                    Ok(msg) => {
-                        self.app_cfg.weekly_reminder = next;
-                        let _ = store::save_settings(&self.app_cfg);
-                        self.toast(msg, false);
-                    }
-                    Err(e) => self.toast(e, true),
-                }
+                let tx = self.tx.clone();
+                self.toast(i18n::tr(&self.lang, "正在更新系统计划任务…", "Updating scheduled task…"), false);
+                self.spawn_guarded("weekly_task", move || {
+                    let res = everyday_helpers::set_weekly_low_space_task(next, threshold, &exe);
+                    let _ = tx.send(BgMsg::WeeklyTaskDone { next, res });
+                });
             }
             HitAction::OpenMsSettings(uri) => {
                 let ok = everyday_helpers::open_ms_settings(uri);
@@ -1567,7 +1533,7 @@ impl App {
                     self.update_checking = true;
                     let tx = self.tx.clone();
                     let cur = env!("CARGO_PKG_VERSION");
-                    thread::spawn(move || {
+                    self.spawn_guarded("update", move || {
                         let _ = tx.send(BgMsg::UpdateChecked(tools::check_github_latest_release(cur)));
                     });
                 }
@@ -1602,7 +1568,7 @@ impl App {
                         let cfg = self.ai_cfg.clone();
                         let target = PathBuf::from(&f.path);
                         let tx = self.tx.clone();
-                        thread::spawn(move || {
+                        self.spawn_guarded("ai", move || {
                             let sys = "你是 TidyDrive Windows 文件安全助手。请用普通人看得懂的大白话，仅根据结构信息判断能否清理，严禁把个人数据判为安全，严格返回 JSON。";
                             let text = match ai_client::call_chat_completion(&cfg, sys, &dossier) {
                                 Ok(raw) => {
@@ -1620,15 +1586,20 @@ impl App {
                     }
                 }
             }
-            HitAction::ExportRulepack => match rulepack::export_starter_rulepack() {
-                Ok(fp) => {
-                    self.rulepack_summary = rulepack::active_rulepack_summary();
-                    let s = fp.to_string_lossy().into_owned();
-                    self.toast(format!("已导出自定义深查规则模板：{s}"), false);
-                    engine::open_path_in_explorer(&s);
-                }
-                Err(e) => self.toast(e, true),
-            },
+            HitAction::ExportRulepack => {
+                let tx = self.tx.clone();
+                self.spawn_guarded("rulepack", move || {
+                    let msg = match rulepack::export_starter_rulepack() {
+                        Ok(fp) => {
+                            let s = fp.to_string_lossy().into_owned();
+                            let summary = rulepack::active_rulepack_summary();
+                            BgMsg::RulepackOpDone { msg: Some(format!("已导出自定义深查规则模板：{s}")), is_err: false, summary, close_modal: false, open_path: Some(s) }
+                        }
+                        Err(e) => BgMsg::RulepackOpDone { msg: Some(e), is_err: true, summary: rulepack::active_rulepack_summary(), close_modal: false, open_path: None },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
             HitAction::OpenRulepackModal => {
                 self.rulepack_summary = rulepack::active_rulepack_summary();
                 let (cnt, sha, custom) = &self.rulepack_summary;
@@ -1648,15 +1619,15 @@ impl App {
             HitAction::ImportRulepackClipboard => {
                 match data::read_clipboard_text() {
                     Some(txt) if !txt.trim().is_empty() => {
-                        let sha_opt = if self.rulepack_sha_in.trim().is_empty() { None } else { Some(self.rulepack_sha_in.trim()) };
-                        match rulepack::import_rulepack_json_verified(&txt, sha_opt) {
-                            Ok(cnt) => {
-                                self.rulepack_summary = rulepack::active_rulepack_summary();
-                                self.toast(format!("已导入规则：{cnt} 条（默认需你确认才会删）"), false);
-                                self.modal = None;
-                            }
-                            Err(e) => self.toast(e, true),
-                        }
+                        let sha_owned = if self.rulepack_sha_in.trim().is_empty() { None } else { Some(self.rulepack_sha_in.trim().to_string()) };
+                        let tx = self.tx.clone();
+                        self.spawn_guarded("rulepack", move || {
+                            let msg = match rulepack::import_rulepack_json_verified(&txt, sha_owned.as_deref()) {
+                                Ok(cnt) => BgMsg::RulepackOpDone { msg: Some(format!("已导入规则：{cnt} 条（默认需你确认才会删）")), is_err: false, summary: rulepack::active_rulepack_summary(), close_modal: true, open_path: None },
+                                Err(e) => BgMsg::RulepackOpDone { msg: Some(e), is_err: true, summary: rulepack::active_rulepack_summary(), close_modal: false, open_path: None },
+                            };
+                            let _ = tx.send(msg);
+                        });
                     }
                     _ => self.toast(i18n::tr(&self.lang, "剪贴板为空，请先复制 rulepack.json 内容", "Clipboard is empty; copy rulepack.json first"), true),
                 }
@@ -1667,7 +1638,7 @@ impl App {
                 let url = self.rulepack_url_in.clone();
                 let sha = self.rulepack_sha_in.clone();
                 let tx = self.tx.clone();
-                thread::spawn(move || {
+                self.spawn_guarded("rulepack", move || {
                     let res = rulepack::fetch_rulepack_from_https(&url, &sha);
                     let _ = tx.send(BgMsg::RulepackSynced(res));
                 });

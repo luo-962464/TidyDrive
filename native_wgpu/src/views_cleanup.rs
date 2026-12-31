@@ -112,7 +112,7 @@ impl App {
             250.0
         };
 
-        let c2 = [mx, c2_top, mw, (log_h - c2_top - 22.0).max(180.0)];
+        let c2 = [mx, c2_top, mw, (log_h - c2_top - 60.0).max(180.0)];
         sc.glass_card(c2, 18.0);
         let px = c2[0] + 20.0;
         let pw = c2[2] - 40.0;
@@ -231,16 +231,16 @@ impl App {
                 bx_cur -= w_clr;
                 sc.btn(false, [bx_cur, c2[1] + 13.0, w_clr, 30.0], i18n::tr(l, "清空", "None"), 0, false, HitAction::SelectCachesPreset(0));
                 bx_cur -= 6.0;
-                let w_all = if compact_c { 56.0 } else { 64.0 };
+                let w_all = if compact_c { 64.0 } else { 66.0 };
                 bx_cur -= w_all;
                 sc.btn(false, [bx_cur, c2[1] + 13.0, w_all, 30.0], i18n::tr(l, "全选可清", "All Safe"), 0, false, HitAction::SelectCachesPreset(2));
                 bx_cur -= 6.0;
-                let w_safe = if compact_c { 44.0 } else { 68.0 };
+                let w_safe = if compact_c { 64.0 } else { 68.0 };
                 bx_cur -= w_safe;
                 sc.btn(false, [bx_cur, c2[1] + 13.0, w_safe, 30.0], i18n::tr(l, "选安全项", "Safe"), 0, false, HitAction::SelectCachesPreset(1));
                 bx_cur -= 6.0;
                 let age_lbl = if self.cache_age7 { i18n::tr(l, "✓ ≥7天", "✓ ≥7d") } else { i18n::tr(l, "全部新旧", "All Age") };
-                let w_age = if compact_c { 56.0 } else { 76.0 };
+                let w_age = if compact_c { 68.0 } else { 76.0 };
                 bx_cur -= w_age;
                 sc.btn(false, [bx_cur, c2[1] + 13.0, w_age, 30.0], age_lbl, 0, self.cache_age7, HitAction::ToggleCacheAge7);
 

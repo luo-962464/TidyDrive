@@ -36,6 +36,27 @@ impl App {
         });
     }
 
+    pub(crate) fn spawn_mig_safety_check(&mut self, confirm_after: bool) {
+        self.mig_safety_seq = self.mig_safety_seq.wrapping_add(1);
+        let seq = self.mig_safety_seq;
+        self.mig_safety_confirm_seq = if confirm_after { Some(seq) } else { None };
+        let src = self.mig_custom_src.clone();
+        let dst = self.mig_custom_dst.clone();
+        let tx = self.tx.clone();
+        self.spawn_guarded("mig_safety", move || {
+            let rows = migrator::inspect_migration_safety(&src, &dst);
+            let _ = tx.send(BgMsg::MigSafetyReady { seq, rows });
+        });
+    }
+
+    pub(crate) fn spawn_ledger_refresh(&self, limit: usize) {
+        let tx = self.tx.clone();
+        self.spawn_guarded("ledger", move || {
+            let entries = extras::load_ledger(limit);
+            let _ = tx.send(BgMsg::LedgerReady { entries });
+        });
+    }
+
     pub(crate) fn spawn_overview_refresh(&self) {
         let tx = self.tx.clone();
         self.spawn_guarded("overview", move || {
@@ -118,7 +139,7 @@ impl App {
         let p = path.to_string();
         let excl = self.exclusions.clone();
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("drill_prewarm", move || {
             let (items, elapsed_ms) = engine::list_children_measured_opts(Path::new(&p), 6_000, 20, &excl, None);
             let _ = tx.send(BgMsg::DrillPrewarm { path: p, items, elapsed_ms });
         });
@@ -137,7 +158,7 @@ impl App {
         }
         let tx = self.tx.clone();
         let elev = self.is_elevated;
-        thread::spawn(move || {
+        self.spawn_guarded("prewarm", move || {
             thread::sleep(Duration::from_millis(1500));
             for d in targets {
                 let bd = if elev {
@@ -200,7 +221,7 @@ impl App {
         let cancel = self.drill_cancel.clone();
         let tx = self.tx.clone();
         let epoch = self.drill_epoch;
-        thread::spawn(move || {
+        self.spawn_guarded("drill", move || {
             let (items, elapsed_ms) = engine::list_children_measured_opts(Path::new(&p), 14_000, 30, &excl, Some(&cancel));
             if !cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(BgMsg::Children { epoch, path: p, items, elapsed_ms, is_exp: false });
@@ -297,7 +318,7 @@ impl App {
         let cancel = self.cancel_flag.clone();
         let tx = self.tx.clone();
         let epoch = self.cancel_epoch;
-        thread::spawn(move || {
+        self.spawn_guarded("caches", move || {
             let (mut items, elapsed_ms) = if is_eod {
                 engine::scan_eod_caches_opts(&allowed_drv, &excl, Some(&cancel))
             } else {
@@ -323,7 +344,7 @@ impl App {
         let p = dir.to_string();
         let act = action.to_string();
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("cache_sub", move || {
             let items = engine::inspect_cache_children_for(Path::new(&p), &act, 25);
             let _ = tx.send(BgMsg::CacheChildren { parent_path: p, items });
         });
@@ -337,7 +358,7 @@ impl App {
         let cancel = self.cancel_flag.clone();
         let tx = self.tx.clone();
         let epoch = self.cancel_epoch;
-        thread::spawn(move || {
+        self.spawn_guarded("orphans", move || {
             let (items, elapsed_ms) = engine::scan_uninstall_orphans_opts(&excl, Some(&cancel));
             let _ = tx.send(BgMsg::Orphans { epoch, items, elapsed_ms });
         });
@@ -394,7 +415,7 @@ impl App {
         let cancel = self.cancel_flag.clone();
         let tx = self.tx.clone();
         let epoch = self.cancel_epoch;
-        thread::spawn(move || {
+        self.spawn_guarded("large", move || {
             let age_filter = |mut items: Vec<LargeFileItem>| -> Vec<LargeFileItem> {
                 if min_age_days == 0 {
                     return items;
@@ -452,7 +473,7 @@ impl App {
         self.reset_scroll(0.0);
         let root_in = self.exp_root.trim().to_string();
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("hygiene", move || {
             let mut items = Vec::new();
             if !root_in.is_empty() && !root_in.eq_ignore_ascii_case("ALL") && Path::new(&root_in).is_dir() {
                 let p = Path::new(&root_in);
@@ -490,7 +511,7 @@ impl App {
     pub(crate) fn spawn_health_meta(&mut self) {
         self.health_meta_loaded = true;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("health_meta", move || {
             let drives = v24_features::query_drive_health_infos();
             let hidden = v24_features::scan_hidden_system_space();
             let startup = everyday_helpers::query_startup_apps();
@@ -518,7 +539,7 @@ impl App {
         let drv = self.active_drive.clone();
         let base_items = self.breakdown.as_ref().map(|b| b.items.clone()).unwrap_or_default();
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("hotspots", move || {
             let items = engine::collect_category_hotspots(&drv, cat, &base_items);
             let _ = tx.send(BgMsg::Hotspots { drive: drv, cat, items });
         });
@@ -528,7 +549,7 @@ impl App {
         self.suspects_busy = true;
         let drv = self.active_drive.clone();
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("suspects", move || {
             let items = extras::scan_sudden_bloat_suspects(&drv);
             let _ = tx.send(BgMsg::SpaceSuspects { drive: drv, items });
         });
@@ -548,7 +569,7 @@ impl App {
         let cancel = self.cancel_flag.clone();
         let tx = self.tx.clone();
         let epoch = self.cancel_epoch;
-        thread::spawn(move || {
+        self.spawn_guarded("dup", move || {
             let roots: Vec<PathBuf> = if root.eq_ignore_ascii_case("ALL") || root.trim().is_empty() {
                 let all_d = win_native::list_fixed_drives();
                 let use_d: Vec<String> = if allowed.is_empty() {
@@ -599,7 +620,7 @@ impl App {
         let ai_path_init = self.ai_path.clone();
         let wk_on = self.app_cfg.weekly_reminder;
         let wk_gb = self.app_cfg.low_space_gb;
-        thread::spawn(move || {
+        self.spawn_guarded("hydrate", move || {
             // Kick off Recycle Bin policy/sizes refresh asynchronously too!
             let drv_list: Vec<VolumeStats> = win_native::list_fixed_drives()
                 .into_iter()
@@ -715,7 +736,7 @@ impl App {
 
     pub(crate) fn spawn_arena_rebuild(&self, entries: Vec<IndexedEntry>) {
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("arena", move || {
             let tree = arena_index::ArenaTree::build_from_indexed_entries(&entries);
             if let Some(fp) = arena_index::ArenaTree::snapshot_path() {
                 let _ = tree.save_bin(&fp);
@@ -843,7 +864,7 @@ impl App {
         self.domestic_busy = true;
         self.domestic_loaded = true;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("domestic", move || {
             let list = everyday_helpers::scan_domestic_apps();
             let _ = tx.send(BgMsg::DomesticApps(list));
         });
@@ -857,7 +878,7 @@ impl App {
         let dry = self.app_cfg.dry_run;
         let tx = self.tx.clone();
         let check_app_guard = !matches!(tag, "caches" | "orphans" | "mig_bak" | "domestic");
-        thread::spawn(move || {
+        self.spawn_guarded("cleanup", move || {
             let _sleep_guard = SleepGuard::acquire();
             let c_free_before = win_native::get_volume_stats("C:").map(|v| v.free_bytes).unwrap_or(0);
             let mut gated = Vec::new();
@@ -895,14 +916,14 @@ impl App {
         if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.empty_rb_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || { let _ = tx.send(BgMsg::EmptyRbDone(native_cleanup::empty_recycle_bin_for(drive.as_deref()))); });
+        self.spawn_guarded("empty_rb", move || { let _ = tx.send(BgMsg::EmptyRbDone(native_cleanup::empty_recycle_bin_for(drive.as_deref()))); });
     }
 
     pub(crate) fn spawn_cleanup_mig_backup(&mut self, id: String, label: String) {
         if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("migrate", move || {
             let res = migrator::cleanup_backup_by_id(&id).map(|b| (label, b));
             let _ = tx.send(BgMsg::MigBakDone(res));
         });
@@ -912,7 +933,7 @@ impl App {
         if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("migrate", move || {
             let _ = tx.send(BgMsg::MigRollbackDone(migrator::rollback_migration_by_id(&id)));
         });
     }
@@ -921,7 +942,7 @@ impl App {
         if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("migrate", move || {
             let _sleep_guard = SleepGuard::acquire();
             let _ = tx.send(BgMsg::MigrationDone(migrator::migrate_folder_junction(&src, &dst)));
         });
@@ -931,7 +952,7 @@ impl App {
         if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("restore", move || {
             let _sleep_guard = SleepGuard::acquire();
             let _ = tx.send(BgMsg::RestoreDone(migrator::restore_junction_migration(&src)));
         });
@@ -941,21 +962,21 @@ impl App {
         if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.junctions_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || { let _ = tx.send(BgMsg::UnmountDone(migrator::unmount_broken_junction(&path))); });
+        self.spawn_guarded("unmount", move || { let _ = tx.send(BgMsg::UnmountDone(migrator::unmount_broken_junction(&path))); });
     }
 
     pub(crate) fn spawn_repair_junction(&mut self, src: String, dst: String, policy: &'static str) {
         if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.junctions_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || { let _ = tx.send(BgMsg::RepairDone(migrator::repair_junction_merge_mode(&src, &dst, policy))); });
+        self.spawn_guarded("repair", move || { let _ = tx.send(BgMsg::RepairDone(migrator::repair_junction_merge_mode(&src, &dst, policy))); });
     }
 
     pub(crate) fn spawn_relink_keep(&mut self, src: String, dst: String) {
         if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.junctions_busy = true;
         let tx = self.tx.clone();
-        thread::spawn(move || { let _ = tx.send(BgMsg::RelinkDone(migrator::relink_keep_target(&src, &dst))); });
+        self.spawn_guarded("relink", move || { let _ = tx.send(BgMsg::RelinkDone(migrator::relink_keep_target(&src, &dst))); });
     }
 
     pub(crate) fn spawn_mig_history(&mut self) {
@@ -965,7 +986,7 @@ impl App {
         let mut origins: Vec<String> = self.mig_history.iter().map(|h| h.src.clone()).collect();
         origins.extend(self.mig_items.iter().map(|c| c.path.clone()));
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("mig_history", move || {
             let baks = migrator::scan_all_migration_backups(&origins);
             let _ = tx.send(BgMsg::Backups(baks));
         });
@@ -1003,7 +1024,7 @@ impl App {
     pub(crate) fn spawn_browse_folder(&self, target: FocusField, title: &'static str) {
         let hwnd = self.hwnd_raw();
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("dialog", move || {
             if let Some(p) = data::browse_folder_dialog(hwnd, title) {
                 let _ = tx.send(BgMsg::PickedFolder { target, path: p });
             }
@@ -1015,7 +1036,7 @@ impl App {
         self.ai_res = Some(engine::explain_path_offline(raw));
         let p = raw.to_string();
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("inspect", move || {
             let stats = engine::inspect_path_deep(&p);
             let _ = tx.send(BgMsg::DeepInspect { path: p, stats });
         });
@@ -1032,7 +1053,7 @@ impl App {
         let deep = self.ai_deep.clone();
         let hint = self.ai_res.as_ref().map(|r| r.title).unwrap_or("");
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("ai", move || {
             let ext_info = deep.map(|d| {
                 let exts: Vec<String> = d.top_exts.iter().map(|(e, b)| format!("{e} {}", engine::fmt_bytes(*b))).collect();
                 format!("存在={}, 测算体积={}, 文件数={}, 后缀分布=[{}]", d.exists, engine::fmt_bytes(d.total_bytes), d.file_count, exts.join(", "))
@@ -1074,7 +1095,7 @@ impl App {
             .collect::<Vec<_>>()
             .join("\n");
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        self.spawn_guarded("ai", move || {
             let sys = "你是 TidyDrive Windows 磁盘整理顾问，回答需安全保守：普通清理走回收站，大户推荐无损搬家到数据盘，个人媒体与聊天记录提醒先核对。";
             let usr = if prior_ctx.is_empty() {
                 format!("本机磁盘概览：{summary}\n用户问题：{q}")
@@ -1614,18 +1635,96 @@ impl App {
                         "breakdown" | "drill" => self.bd_busy = false,
                         "exp_tree" => self.exp_tree_busy = false,
                         "apps" => self.apps_busy = false,
+                        "caches" => self.cache_busy = false,
+                        "orphans" => self.orphans_busy = false,
+                        "large" => self.large_busy = false,
+                        "search" => self.search_busy = false,
+                        "domestic" => self.domestic_busy = false,
+                        "hygiene" => self.hygiene_busy = false,
                         "heuristic" => self.heur_busy = false,
                         "similar" => self.sim_busy = false,
                         "index" => self.index_busy = false,
                         "hot_cold" => self.hot_cold_busy = false,
-                        "junctions" => self.junctions_busy = false,
-                        "mig" => self.mig_busy = false,
+                        "hotspots" => self.cat_hotspot_busy = false,
+                        "suspects" => self.suspects_busy = false,
+                        "junctions" | "unmount" | "repair" | "relink" => self.junctions_busy = false,
+                        "mig" | "migrate" | "restore" => self.mig_busy = false,
+                        "mig_history" => self.mig_backups_busy = false,
+                        "mig_safety" => self.mig_safety_confirm_seq = None,
                         "dup" => { self.dup_busy = false; self.dup_progress = None; }
                         "cleanup" => self.cleanup_busy = false,
                         "empty_rb" => self.empty_rb_busy = false,
+                        "ai" => { self.ai_busy = false; self.judge_busy = false; }
+                        "update" => self.update_checking = false,
+                        "rulepack" => self.rulepack_busy = false,
                         _ => {}
                     }
                     self.toast(format!("后台任务 ({task}) 异常已安全隔离：{}", ellipsize_end(&msg, 48)), true);
+                }
+                BgMsg::JunctionMergePreview { src, dst, conflicts } => {
+                    let (line1, line2, confirm_label, policy): (String, String, &'static str, &'static str) = if !conflicts.is_empty() {
+                        let sample = &conflicts[0];
+                        (
+                            format!("发现 {} 个同名冲突文件（如 {}：C盘 {} vs 目标 {}）", conflicts.len(), sample.rel_path, engine::fmt_bytes(sample.src_size), engine::fmt_bytes(sample.dst_size)),
+                            "可在下方选择冲突处理策略（默认「保留双份」绝不覆盖任一版本）：".into(),
+                            "执行合并并重连".into(),
+                            "keep_both",
+                        )
+                    } else {
+                        (
+                            format!("将把 {src} 中新增文件合入 {dst}，保留 .bak 后重建联接。"),
+                            "不覆盖同名文件，解决软件更新后两边各存一份的占空间问题。".into(),
+                            "合并并重连".into(),
+                            "keep_newer",
+                        )
+                    };
+                    self.modal = Some(PendingModal {
+                        title: i18n::tr(&self.lang, "确认合并新文件并重新连好", "Merge & Reconnect Folder").into(),
+                        line1,
+                        line2,
+                        confirm_label: confirm_label.into(),
+                        is_danger: false,
+                        kind: ModalKind::RepairJunction { src, dst, policy },
+                    });
+                }
+                BgMsg::MigSafetyReady { seq, rows } => {
+                    if seq >= self.mig_safety_seq {
+                        self.mig_safety = rows;
+                        if self.mig_safety_confirm_seq == Some(seq) {
+                            self.mig_safety_confirm_seq = None;
+                            if self.mig_safety.iter().all(|s| s.ok) {
+                                let name = Path::new(self.mig_custom_src.trim()).file_name().and_then(|s| s.to_str()).unwrap_or("自定义目录").to_string();
+                                self.modal = Some(PendingModal {
+                                    title: "确认自定义无损搬家".into(),
+                                    line1: format!("将把「{name}」迁至 {}", self.mig_custom_dst),
+                                    line2: "已通过 5 项安全安检；将自动保留 .bak 备份，失败自动回滚。".into(),
+                                    confirm_label: "确认开始搬家".into(),
+                                    is_danger: false,
+                                    kind: ModalKind::Migrate { src: self.mig_custom_src.trim().to_string(), dst: self.mig_custom_dst.trim().to_string() },
+                                });
+                            } else {
+                                let fail_msg = self.mig_safety.iter().find(|s| !s.ok).map(|s| format!("{}：{}", s.label, s.detail)).unwrap_or_else(|| "5 项安全安检未通过".into());
+                                self.toast(fail_msg, true);
+                            }
+                        }
+                    }
+                }
+                BgMsg::WeeklyTaskDone { next, res } => match res {
+                    Ok(msg) => {
+                        self.app_cfg.weekly_reminder = next;
+                        let _ = store::save_settings(&self.app_cfg);
+                        self.toast(msg, false);
+                    }
+                    Err(e) => self.toast(e, true),
+                },
+                BgMsg::RulepackOpDone { msg, is_err, summary, close_modal, open_path } => {
+                    self.rulepack_summary = summary;
+                    if close_modal { self.modal = None; }
+                    if let Some(p) = open_path { engine::open_path_in_explorer(&p); }
+                    if let Some(m) = msg { self.toast(m, is_err); }
+                }
+                BgMsg::LedgerReady { entries } => {
+                    self.ledger_entries = entries;
                 }
                 BgMsg::BentoExported(res) => match res {
                     Ok(out) => {
@@ -1832,7 +1931,7 @@ impl App {
                             if self.mig_target != "C:" {
                                 self.mig_custom_dst = format!("{}\\TidyDrive\\Custom\\{leaf}", self.mig_target);
                             }
-                            self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
+                            self.spawn_mig_safety_check(false);
                         }
                         FocusField::AiPath => self.run_local_ai_inspect(&clean),
                         _ => {}
@@ -1937,7 +2036,7 @@ impl App {
                 self.toast(format!("已预览归档目录：{} 项", self.archive_preview.len()), false);
             }
             FocusField::MigSrc | FocusField::MigDst => {
-                self.mig_safety = migrator::inspect_migration_safety(&self.mig_custom_src, &self.mig_custom_dst);
+                self.spawn_mig_safety_check(false);
             }
             FocusField::MigPinName => self.handle_pin_custom_mig(),
             FocusField::AiPath => { let p = self.ai_path.clone(); self.run_local_ai_inspect(&p); }
@@ -1973,7 +2072,7 @@ impl App {
                     let url = self.rulepack_url_in.clone();
                     let sha = self.rulepack_sha_in.clone();
                     let tx = self.tx.clone();
-                    thread::spawn(move || {
+                    self.spawn_guarded("rulepack", move || {
                         let _ = tx.send(BgMsg::RulepackSynced(rulepack::fetch_rulepack_from_https(&url, &sha)));
                     });
                 }

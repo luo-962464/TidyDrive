@@ -106,7 +106,7 @@ impl App {
             sc.btn(false, [ex - 96.0, top_card[1] + 54.0, 96.0, 31.0], if self.dup_busy { i18n::tr(l, "停止", "Stop") } else { i18n::tr(l, "开始查重", "Find Dups") }, if self.dup_busy { 3 } else { 1 }, false, if self.dup_busy { HitAction::CancelScans } else { HitAction::ScanDups });
         }
 
-        let c2 = [mx, 212.0, mw, (log_h - 234.0).max(200.0)];
+        let c2 = [mx, 212.0, mw, (log_h - 272.0).max(200.0)];
         sc.glass_card(c2, 18.0);
         let list_top = c2[1] + 46.0;
         let list_bot = c2[1] + c2[3] - 12.0;
@@ -510,7 +510,7 @@ impl App {
                             sc.pill(true, px + 72.0, yc + 13.0, 74.0, 21.0, &res_s, sc.t.fg2, sc.t.track, [0.0; 4]);
                             let tw = (pw - 406.0).max(110.0);
                             sc.text(true, fit_single_line(&it.name, tw, 12.4, false), px + 154.0, yc + 7.0, tw, 12.4, true, sc.t.fg1, false);
-                            sc.text(true, ellipsize_head(&it.path, (tw / 6.6).max(18.0) as usize), px + 154.0, yc + 25.0, tw, 10.6, false, sc.t.fg3, false);
+                            sc.text(true, fit_single_line(&it.path, tw, 10.6, true), px + 154.0, yc + 25.0, tw, 10.6, false, sc.t.fg3, false);
                             sc.row_ctx([px, yc, pw, 48.0], it.path.clone(), it.name.clone(), Some(format!("{res_s} · {}", engine::fmt_bytes(it.size_bytes))), true);
                             let bx_end = c2[0] + c2[2] - 28.0;
                             sc.text(true, engine::fmt_bytes(it.size_bytes), bx_end - 246.0, yc + 15.0, 74.0, 11.8, true, sc.t.fg1, true);

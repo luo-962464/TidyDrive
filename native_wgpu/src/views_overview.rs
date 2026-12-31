@@ -22,11 +22,15 @@ impl App {
         sc.text(false, format!("{} {}", self.active_drive, i18n::tr(l, "占用分析", "Usage Breakdown")), px, c1[1] + 17.0, 260.0, 16.0, true, sc.t.fg1, false);
         let sub = if let Some(bd) = &self.breakdown {
             let eng = if self.bd_used_mft { i18n::tr(l, "高速扫描", "Fast") } else { i18n::tr(l, "常规扫描", "Std") };
-            if pw < 760.0 && i18n::is_en(l) {
+            if pw < 760.0 {
                 let used_g = bd.volume.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let tot_g = bd.volume.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let free_g = bd.volume.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                format!("{used_g:.1} / {tot_g:.1} GB ({:.1}%) · {free_g:.1} GB free", bd.volume.used_pct)
+                if i18n::is_en(l) {
+                    format!("{used_g:.1} / {tot_g:.1} GB ({:.1}%) · {free_g:.1} GB free", bd.volume.used_pct)
+                } else {
+                    format!("{used_g:.1}/{tot_g:.1} GB ({:.1}%) · 剩 {free_g:.1} GB · {:.0} ms", bd.volume.used_pct, bd.elapsed_ms)
+                }
             } else {
                 format!("{} {} / {} ({:.1}%) · {} {} · {:.0} ms ({eng})", i18n::tr(l, "本盘已用", "Disk Used"), engine::fmt_bytes(bd.volume.used_bytes), engine::fmt_bytes(bd.volume.total_bytes), bd.volume.used_pct, i18n::tr(l, "可用", "Free"), engine::fmt_bytes(bd.volume.free_bytes), bd.elapsed_ms)
             }
@@ -113,7 +117,7 @@ impl App {
             (i18n::tr(l, "硬盘状态", "Disk Health"), 104.0, self.ov_sub == OvSub::Health, HitAction::OvSub(OvSub::Health)),
         ]);
 
-        let c2 = [mx, 358.0, mw, (log_h - 380.0).max(180.0)];
+        let c2 = [mx, 358.0, mw, (log_h - 418.0).max(180.0)];
         sc.glass_card(c2, 18.0);
         let list_top = c2[1] + 64.0;
         let list_bot = c2[1] + c2[3] - 12.0;
@@ -262,7 +266,7 @@ impl App {
                             i18n::tr(l, "点击打开 · 右键更多", "Click to reveal · Right-click for more")
                         };
                         let t1 = format!("{} · {} ({pct:.1}%)", it.name, engine::fmt_bytes(it.size_bytes));
-                        let tip_w = (est_text_w(&t1, 11.8).max(est_text_w(action_tip, 10.4)) + 26.0).clamp(150.0, 380.0);
+                        let tip_w = ((est_text_w(&t1, 11.6) * 1.18).max(est_text_w(action_tip, 10.4)) + 30.0).clamp(160.0, 480.0);
                         let tip_h = 44.0;
                         let tx = (sc.mx + 14.0).clamp(bounds[0], (bounds[0] + bounds[2] - tip_w).max(bounds[0]));
                         let ty = if sc.my + 16.0 + tip_h <= bounds[1] + bounds[3] { sc.my + 16.0 } else { (sc.my - tip_h - 10.0).max(bounds[1]) };

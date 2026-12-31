@@ -507,9 +507,14 @@ fn fill_round_rect(img: &mut RgbaImage, x0: f32, y0: f32, w: f32, h: f32, r: f32
     }
 }
 
-fn raster_font_ctx() -> &'static Mutex<(FontSystem, SwashCache, String)> {
-    static CTX: OnceLock<Mutex<(FontSystem, SwashCache, String)>> = OnceLock::new();
-    CTX.get_or_init(|| {
+struct RasterFontCtx {
+    fs: FontSystem,
+    sc: SwashCache,
+    fam: String,
+}
+
+impl RasterFontCtx {
+    fn new() -> Self {
         let mut fs = FontSystem::new();
         let mut fam = "sans-serif".to_string();
         for p in [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyhbd.ttc"] {
@@ -518,13 +523,12 @@ fn raster_font_ctx() -> &'static Mutex<(FontSystem, SwashCache, String)> {
                 fam = "Microsoft YaHei".to_string();
             }
         }
-        Mutex::new((fs, SwashCache::new(), fam))
-    })
+        Self { fs, sc: SwashCache::new(), fam }
+    }
 }
 
-fn draw_text_png(img: &mut RgbaImage, text: &str, x0: f32, y0: f32, max_w: f32, size: f32, bold: bool, color: [u8; 4]) {
-    let Ok(mut guard) = raster_font_ctx().lock() else { return; };
-    let (fs, sc, fam) = &mut *guard;
+fn draw_text_png(ctx: &mut RasterFontCtx, img: &mut RgbaImage, text: &str, x0: f32, y0: f32, max_w: f32, size: f32, bold: bool, color: [u8; 4]) {
+    let RasterFontCtx { fs, sc, fam } = ctx;
     let fam_owned = fam.clone();
     let mut buf = Buffer::new(fs, Metrics::new(size, size * 1.25));
     buf.set_size(fs, Some(max_w), None);
@@ -558,6 +562,7 @@ fn draw_text_png(img: &mut RgbaImage, text: &str, x0: f32, y0: f32, max_w: f32, 
 }
 
 pub fn build_bento_share_card_image_opts(bd: Option<&DriveBreakdown>, ratio: &str, hide_top_names: bool) -> RgbaImage {
+    let mut font_ctx = RasterFontCtx::new();
     let (w, h): (u32, u32) = match ratio {
         "16:9" => (1600, 900),
         "1:1" => (1080, 1080),
@@ -592,8 +597,8 @@ pub fn build_bento_share_card_image_opts(bd: Option<&DriveBreakdown>, ratio: &st
     // Header badge + real Chinese typography
     fill_round_rect(&mut img, 112.0, 108.0, 72.0, 72.0, 20.0, [0, 122, 255, 255]);
     fill_round_rect(&mut img, 130.0, 126.0, 36.0, 36.0, 8.0, [255, 255, 255, 235]);
-    draw_text_png(&mut img, "TidyDrive · 磁盘空间健康战报", 204.0, 110.0, cw - 260.0, 34.0, true, [20, 24, 34, 255]);
-    draw_text_png(&mut img, "纯原生 Liquid Glass 引擎生成 · 已自动隐去用户名与敏感目录", 204.0, 152.0, cw - 260.0, 20.0, false, [84, 92, 108, 255]);
+    draw_text_png(&mut font_ctx, &mut img, "TidyDrive · 磁盘空间健康战报", 204.0, 110.0, cw - 260.0, 34.0, true, [20, 24, 34, 255]);
+    draw_text_png(&mut font_ctx, &mut img, "纯原生 Liquid Glass 引擎生成 · 已自动隐去用户名与敏感目录", 204.0, 152.0, cw - 260.0, 20.0, false, [84, 92, 108, 255]);
 
     // Redacted Bento drive tiles
     let drives = win_native::list_fixed_drives();
@@ -613,8 +618,9 @@ pub fn build_bento_share_card_image_opts(bd: Option<&DriveBreakdown>, ratio: &st
         fill_round_rect(&mut img, tx, ty, tile_w, tile_h, 24.0, [242, 246, 252, 242]);
         let low = s.free_bytes <= 20 * 1024 * 1024 * 1024;
         let bar_col = if low { [255, 59, 48, 255] } else { [0, 122, 255, 255] };
-        draw_text_png(&mut img, &format!("{} 盘", s.drive.trim_end_matches(':')), tx + 24.0, ty + 22.0, 160.0, 28.0, true, [20, 24, 34, 255]);
+        draw_text_png(&mut font_ctx, &mut img, &format!("{} 盘", s.drive.trim_end_matches(':')), tx + 24.0, ty + 22.0, 160.0, 28.0, true, [20, 24, 34, 255]);
         draw_text_png(
+            &mut font_ctx,
             &mut img,
             if low { "空间偏紧" } else { "健康" },
             tx + tile_w - 130.0,
@@ -625,6 +631,7 @@ pub fn build_bento_share_card_image_opts(bd: Option<&DriveBreakdown>, ratio: &st
             if low { [218, 42, 34, 255] } else { [20, 148, 56, 255] },
         );
         draw_text_png(
+            &mut font_ctx,
             &mut img,
             &format!("已用 {} / {} ({:.1}%)", engine::fmt_bytes(s.used_bytes), engine::fmt_bytes(s.total_bytes), s.used_pct),
             tx + 24.0,
@@ -635,6 +642,7 @@ pub fn build_bento_share_card_image_opts(bd: Option<&DriveBreakdown>, ratio: &st
             [68, 76, 92, 255],
         );
         draw_text_png(
+            &mut font_ctx,
             &mut img,
             &format!("可用 {}", engine::fmt_bytes(s.free_bytes)),
             tx + 24.0,
@@ -659,7 +667,7 @@ pub fn build_bento_share_card_image_opts(bd: Option<&DriveBreakdown>, ratio: &st
     } else {
         bd.map(|b| format!("{}（已脱敏明细）", b.volume.drive)).unwrap_or_else(|| "C:".into())
     };
-    draw_text_png(&mut img, &format!("{drv_lbl} 占用分布"), 148.0, bar_y + 24.0, grid_w - 80.0, 26.0, true, [20, 24, 34, 255]);
+    draw_text_png(&mut font_ctx, &mut img, &format!("{drv_lbl} 占用分布"), 148.0, bar_y + 24.0, grid_w - 80.0, 26.0, true, [20, 24, 34, 255]);
 
     let track_w = grid_w - 72.0;
     fill_round_rect(&mut img, 148.0, bar_y + 74.0, track_w, 40.0, 14.0, [218, 226, 238, 255]);
@@ -693,7 +701,7 @@ pub fn build_bento_share_card_image_opts(bd: Option<&DriveBreakdown>, ratio: &st
                 palette.iter().find(|(k, _)| *k == seg.id).map(|(_, c)| *c).unwrap_or([148, 158, 174, 255])
             };
             fill_round_rect(&mut img, lx, ly + 6.0, 16.0, 16.0, 8.0, dc);
-            draw_text_png(&mut img, &format!("{} {}", seg.label, engine::fmt_bytes(seg.bytes)), lx + 26.0, ly, lw - 34.0, 20.0, false, [48, 56, 72, 255]);
+            draw_text_png(&mut font_ctx, &mut img, &format!("{} {}", seg.label, engine::fmt_bytes(seg.bytes)), lx + 26.0, ly, lw - 34.0, 20.0, false, [48, 56, 72, 255]);
         }
     }
 
@@ -702,6 +710,7 @@ pub fn build_bento_share_card_image_opts(bd: Option<&DriveBreakdown>, ratio: &st
     fill_round_rect(&mut img, 112.0, fy, grid_w, 64.0, 20.0, [0, 122, 255, 22]);
     let ts_secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     draw_text_png(
+        &mut font_ctx,
         &mut img,
         &format!("TidyDrive Pure-Rust v2.5 · 本地极速扫盘 · 零隐私上传 (ts:{ts_secs})"),
         142.0,

@@ -61,7 +61,7 @@ impl Default for TaskManager {
 impl TaskManager {
     pub fn new() -> Self {
         Self {
-            scan_gate: Arc::new(LaneGate::new(6)),
+            scan_gate: Arc::new(LaneGate::new(8)),
             mutate_gate: Arc::new(LaneGate::new(1)),
             net_gate: Arc::new(LaneGate::new(3)),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -70,7 +70,7 @@ impl TaskManager {
 
     pub fn lane_for(task: &'static str) -> TaskLane {
         match task {
-            "cleanup" | "empty_rb" | "archive" | "vault" | "migrate" | "restore" | "repair" | "unmount" | "relink" | "dup_hl" => TaskLane::Mutate,
+            "cleanup" | "empty_rb" | "archive" | "vault" | "migrate" | "restore" | "repair" | "unmount" | "relink" | "dup_hl" | "weekly_task" => TaskLane::Mutate,
             "ai" | "net" | "rulepack" | "update" => TaskLane::Net,
             _ => TaskLane::Scan,
         }

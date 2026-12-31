@@ -501,6 +501,16 @@ fn should_skip_hygiene_dir(p: &Path, skip_appdata: bool) -> bool {
         || low.contains("\\my videos")
         || low.contains("\\ebwebview\\")
         || low.contains("\\webview2\\")
+        || low.ends_with("\\my games")
+        || low.contains("\\my games\\")
+        || low.ends_with("\\mods")
+        || low.contains("\\mods\\")
+        || low.ends_with("\\moduserdata")
+        || low.contains("\\moduserdata\\")
+        || low.ends_with("\\tencentmeeting")
+        || low.contains("\\tencentmeeting\\")
+        || low.ends_with("\\sunlogin files")
+        || low.contains("\\sunlogin files\\")
         || (skip_appdata && low.contains("\\appdata\\"))
 }
 
@@ -747,5 +757,14 @@ mod tests {
     fn broken_lnk_skips_unmounted_drive_letter() {
         assert!(!is_shortcut_target_genuinely_broken(r"Q:\MissingUSB\Tool.exe"));
         assert!(!is_shortcut_target_genuinely_broken(r"C:\"));
+    }
+
+    #[test]
+    fn hygiene_skips_game_mods_and_meeting_default_dirs() {
+        assert!(should_skip_hygiene_dir(Path::new(r"C:\Users\Demo\Documents\My Games\Sid Meier's Civilization VI\Mods"), false));
+        assert!(should_skip_hygiene_dir(Path::new(r"C:\Users\Demo\Documents\My Games\Civ\ModUserData"), false));
+        assert!(should_skip_hygiene_dir(Path::new(r"C:\Users\Demo\Documents\TencentMeeting"), false));
+        assert!(should_skip_hygiene_dir(Path::new(r"C:\Users\Demo\Documents\Sunlogin Files"), false));
+        assert!(!should_skip_hygiene_dir(Path::new(r"C:\Users\Demo\Documents\RandomEmptyDir"), false));
     }
 }

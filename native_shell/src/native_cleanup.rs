@@ -2206,77 +2206,28 @@ pub fn resolve_dynamic_cache_spec_path(spec: &DynamicCacheSpec) -> Option<PathBu
     }
 }
 
-fn mini_json_str(obj: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = obj.find(&needle)?;
-    let bytes = obj.as_bytes();
-    let mut i = pos + needle.len();
-    while i < bytes.len() && (bytes[i] == b':' || bytes[i].is_ascii_whitespace()) { i += 1; }
-    if i >= bytes.len() || bytes[i] != b'"' { return None; }
-    i += 1;
-    let mut out = String::new();
-    while i < bytes.len() {
-        let ch = obj[i..].chars().next()?;
-        i += ch.len_utf8();
-        if ch == '\\' {
-            let esc = obj[i..].chars().next()?;
-            i += esc.len_utf8();
-            match esc {
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex = obj.get(i..i + 4)?;
-                    let cp = u32::from_str_radix(hex, 16).ok()?;
-                    if let Some(c) = char::from_u32(cp) { out.push(c); }
-                    i += 4;
-                }
-                other => out.push(other),
-            }
-            continue;
-        }
-        if ch == '"' { break; }
-        out.push(ch);
-    }
-    Some(out)
-}
-
-fn mini_json_bool(obj: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let pos = obj.find(&needle)?;
-    let bytes = obj.as_bytes();
-    let mut i = pos + needle.len();
-    while i < bytes.len() && (bytes[i] == b':' || bytes[i].is_ascii_whitespace()) { i += 1; }
-    if obj[i..].starts_with("true") { Some(true) }
-    else if obj[i..].starts_with("false") { Some(false) }
-    else { None }
-}
-
-/// Parses optional external `rules_windows.json` cache rule overrides/additions.
+/// Parses optional external `rules_windows.json` cache rule overrides/additions using strict
+/// RFC 8259 `json_min::parse_json` (handles escaped braces, unicode surrogates & nested fields).
 /// Security invariant: rejects `..` traversal, unknown `env_base`, and clamps new/overridden
 /// cleanable risk to `"L2"` so external files can never silently auto-check or weaken `"L3"` guards.
 pub fn parse_rules_windows_json(text: &str) -> Result<Vec<DynamicCacheSpec>, String> {
-    let arr_start = text.find('[').ok_or("rules_windows.json 缺少规则数组 '['")?;
-    let tail = &text[arr_start..];
+    use crate::json_min::{parse_json, JsonVal};
+    let root = parse_json(text).map_err(|e| format!("rules_windows.json 解析失败：{e}"))?;
+    let arr = root
+        .as_arr()
+        .or_else(|| root.get("rules").and_then(JsonVal::as_arr))
+        .ok_or("rules_windows.json 缺少规则数组 '['")?;
     let mut out = Vec::new();
-    let mut cur = 0usize;
-    while let Some(rel_s) = tail[cur..].find('{') {
-        let s = cur + rel_s;
-        let Some(rel_e) = tail[s..].find('}') else { break; };
-        let obj = &tail[s..=s + rel_e];
-        cur = s + rel_e + 1;
-        let Some(id) = mini_json_str(obj, "id").map(|x| x.trim().to_string()).filter(|x| !x.is_empty()) else {
+    for item in arr {
+        let Some(id) = item.get("id").and_then(JsonVal::as_str).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()) else {
             continue;
         };
-        let enabled = mini_json_bool(obj, "enabled").unwrap_or(true);
-        let env_base = mini_json_str(obj, "env_base").unwrap_or_else(|| "LOCALAPPDATA".into()).trim().to_uppercase();
+        let enabled = item.get("enabled").and_then(JsonVal::as_bool).unwrap_or(true);
+        let env_base = item.get("env_base").and_then(JsonVal::as_str).unwrap_or("LOCALAPPDATA").trim().to_uppercase();
         if !matches!(env_base.as_str(), "LOCALAPPDATA" | "APPDATA" | "USERPROFILE" | "PROGRAMDATA" | "TEMP" | "NONE") {
             continue;
         }
-        let rel = mini_json_str(obj, "rel").unwrap_or_default().trim().to_string();
+        let rel = item.get("rel").and_then(JsonVal::as_str).unwrap_or("").trim().to_string();
         if enabled && (rel.is_empty() || rel.contains("..")) {
             continue;
         }
@@ -2286,16 +2237,16 @@ pub fn parse_rules_windows_json(text: &str) -> Result<Vec<DynamicCacheSpec>, Str
         if enabled && env_base == "NONE" && !is_safe_to_recycle(Path::new(&rel)) {
             continue;
         }
-        let raw_action = mini_json_str(obj, "action").unwrap_or_else(|| "inspect_only".into());
-        let action = if matches!(raw_action.as_str(), "clean_children" | "clean_file" | "inspect_only" | "migrate_candidate") {
-            raw_action
+        let raw_action = item.get("action").and_then(JsonVal::as_str).unwrap_or("inspect_only");
+        let action = if matches!(raw_action, "clean_children" | "clean_file" | "inspect_only" | "migrate_candidate") {
+            raw_action.to_string()
         } else {
             "inspect_only".to_string()
         };
-        let category = mini_json_str(obj, "category").unwrap_or_else(|| "app".into());
-        let name = mini_json_str(obj, "name").unwrap_or_else(|| id.clone());
-        let reason = mini_json_str(obj, "reason").unwrap_or_else(|| "来自 rules_windows.json 外部规则（默认保守 L2）".into());
-        let risk = match mini_json_str(obj, "risk").as_deref() {
+        let category = item.get("category").and_then(JsonVal::as_str).unwrap_or("app").to_string();
+        let name = item.get("name").and_then(JsonVal::as_str).map(ToOwned::to_owned).unwrap_or_else(|| id.clone());
+        let reason = item.get("reason").and_then(JsonVal::as_str).unwrap_or("来自 rules_windows.json 外部规则（默认保守 L2）").to_string();
+        let risk = match item.get("risk").and_then(JsonVal::as_str) {
             Some("L3") => "L3".to_string(),
             _ => "L2".to_string(),
         };

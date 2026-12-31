@@ -41,7 +41,7 @@ impl App {
             sc.seg_bar(mx + sub_w + 8.0, 96.0, 32.0, &segs);
         }
 
-        let c2 = [mx, 140.0, mw, (log_h - 162.0).max(200.0)];
+        let c2 = [mx, 140.0, mw, (log_h - 200.0).max(200.0)];
         sc.glass_card(c2, 18.0);
         let px = c2[0] + 20.0;
         let pw = c2[2] - 40.0;
@@ -365,7 +365,18 @@ impl App {
             }
             self.scroll_max = (total_h - sc.list_clip[3]).max(0.0);
         } else if self.mig_sub == MigSub::Links {
-            sc.text(false, format!("{} ({}, {} {})", i18n::tr(l, "已搬家文件夹健康检查", "Moved Folder Health Check"), self.junctions.len(), self.junction_broken_count, i18n::tr(l, "处需留意", "issues")), px, c2[1] + 20.0, pw - 130.0, 12.0, false, if self.junction_broken_count > 0 { sc.t.red_u } else { sc.t.fg2 }, false);
+            let lnk_summary = if i18n::is_en(l) {
+                if self.junction_broken_count == 0 {
+                    format!("Moved Folder Health · {} total, all healthy", self.junctions.len())
+                } else {
+                    format!("Moved Folder Health · {} total, {} issues", self.junctions.len(), self.junction_broken_count)
+                }
+            } else if self.junction_broken_count == 0 {
+                format!("已搬家文件夹健康检查 · 共 {} 处，全部正常", self.junctions.len())
+            } else {
+                format!("已搬家文件夹健康检查 · 共 {} 处，{} 处需留意", self.junctions.len(), self.junction_broken_count)
+            };
+            sc.text(false, fit_single_line(&lnk_summary, (pw - 130.0).max(160.0), 12.0, false), px, c2[1] + 20.0, (pw - 130.0).max(160.0), 12.0, false, if self.junction_broken_count > 0 { sc.t.red_u } else { sc.t.fg2 }, false);
             sc.btn(false, [c2[0] + c2[2] - 120.0, c2[1] + 15.0, 100.0, 30.0], if self.junctions_busy { "..." } else { i18n::tr(l, "重新检查", "Rescan") }, 1, false, HitAction::RefreshJunctions);
             let row_h = 62.0;
             let faq_h = 62.0;
@@ -407,7 +418,8 @@ impl App {
                 sc.text(true, i18n::tr(l, "FAQ：① 软件更新覆盖联接 → 点「合并重连」默认保留双份冲突副本。 ② 外盘盘符变化 → 先插回盘或重定盘符。 ③ 孤立目标 → 点「指定原位重连」零覆盖接回。", "FAQ: 1) Updater overwrote link → Merge Fix keeps both copies. 2) Drive letter changed → reconnect disk first. 3) Orphan target → Relink Source without overwriting."), px, fy + 6.0, pw, 10.9, false, sc.t.fg3, false);
             }
         } else if self.mig_sub == MigSub::EnvVars {
-            sc.text(false, format!("{} ({} {})", i18n::tr(l, "新软件默认存到数据盘（推荐 · 省心防 C 盘爆满）", "Route Future App Data to Data Drive"), migrator::premount_specs().len(), i18n::tr(l, "项", "items")), px, c2[1] + 20.0, pw - 360.0, 12.0, false, sc.t.fg2, false);
+            let env_hdr = format!("{}（{} {}）", i18n::tr(l, "新软件默认存到数据盘 · 防 C 盘爆满", "Route Future App Data to Data Drive"), migrator::premount_specs().len(), i18n::tr(l, "项", "items"));
+            sc.text(false, fit_single_line(&env_hdr, (pw - 344.0).max(160.0), 12.0, false), px, c2[1] + 20.0, (pw - 344.0).max(160.0), 12.0, false, sc.t.fg2, false);
             if has_other_drive {
                 let bx_r = c2[0] + c2[2] - 20.0;
                 sc.btn(false, [bx_r - 166.0, c2[1] + 15.0, 166.0, 30.0], &format!("{} {}", i18n::tr(l, "一键存到", "Route to"), self.mig_target), 1, false, HitAction::AskConfirm {

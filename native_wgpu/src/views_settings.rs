@@ -8,7 +8,7 @@ impl App {
         sc.text(false, i18n::tr(l, "设置与保护名单", "Settings & Protection"), mx, 26.0, 460.0, 25.0, true, sc.t.fg1, false);
         sc.text(false, i18n::tr(l, "调整主题、语言、清理门槛、不能碰的文件夹以及 AI 助手连接", "Theme, language, thresholds, protected folders and AI assistant"), mx, 60.0, 640.0, 12.5, false, sc.t.fg2, false);
 
-        let c_main = [mx, 96.0, mw, (log_h - 118.0).max(320.0)];
+        let c_main = [mx, 96.0, mw, (log_h - 156.0).max(320.0)];
         sc.glass_card(c_main, 18.0);
         let px = c_main[0] + 22.0;
         let pw = c_main[2] - 44.0;
@@ -147,7 +147,7 @@ impl App {
             let wk_lbl = if self.app_cfg.weekly_reminder {
                 i18n::tr(l, "✓ 每周提醒(开)", "✓ Weekly Reminder")
             } else {
-                i18n::tr(l, "每周 C 盘提醒(关)", "Weekly Alert (Off)")
+                i18n::tr(l, "每周提醒(关)", "Weekly Alert (Off)")
             };
             let ro_lbl = if self.readonly_mode {
                 i18n::tr(l, "✓ 只读急救箱", "✓ Read-Only")
@@ -161,7 +161,7 @@ impl App {
                 (wk_lbl, HitAction::ToggleWeeklyReminder, self.app_cfg.weekly_reminder),
                 (ro_lbl, HitAction::ToggleReadonlyMode, self.readonly_mode),
             ] {
-                let bw = est_text_w(lbl, 11.2) + 20.0;
+                let bw = est_text_w(lbl, 11.2) + 14.0;
                 sc.btn(true, [tx, y + 7.0, bw, 27.0], lbl, 0, on, act);
                 tx += bw + 7.0;
             }

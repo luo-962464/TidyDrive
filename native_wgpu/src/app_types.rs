@@ -87,6 +87,11 @@ pub(crate) enum BgMsg {
     ReportReady { title: String, line1: String, md: String },
     MigCatalogReady(Vec<migrator::CatalogAppCard>),
     ToastNotice { msg: String, is_err: bool },
+    JunctionMergePreview { src: String, dst: String, conflicts: Vec<migrator::MergeConflict> },
+    MigSafetyReady { seq: u64, rows: Vec<migrator::SafetyCheckRow> },
+    WeeklyTaskDone { next: bool, res: Result<String, String> },
+    RulepackOpDone { msg: Option<String>, is_err: bool, summary: (usize, String, bool), close_modal: bool, open_path: Option<String> },
+    LedgerReady { entries: Vec<extras::LedgerEntry> },
     StartupHydrate {
         arena: Option<arena_index::ArenaTree>,
         index_summary: Option<IndexSummary>,

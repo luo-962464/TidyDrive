@@ -12,6 +12,9 @@
 //!   (cleanup, migration, hardlink dedup, smart archive, DPAPI AI, MCP) cleanly.
 
 #[allow(dead_code)]
+#[path = "../../native_wgpu/src/json_min.rs"]
+mod json_min;
+#[allow(dead_code)]
 mod atomic_io;
 #[allow(dead_code)]
 mod native_cleanup;
