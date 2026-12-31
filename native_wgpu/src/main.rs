@@ -525,6 +525,9 @@ struct App {
     cleanup_c_before_after: Option<(u64, u64)>,
     cleanup_blocking_apps: Vec<(String, &'static str)>,
     mig_blocking_apps: Vec<(String, &'static str)>,
+    cleanup_busy: bool,
+    empty_rb_busy: bool,
+    last_cleanup_paths: Vec<String>,
 
     nav: usize,
     ov_sub: OvSub,
@@ -860,6 +863,9 @@ impl App {
             cleanup_c_before_after: None,
             cleanup_blocking_apps: Vec::new(),
             mig_blocking_apps: Vec::new(),
+            cleanup_busy: false,
+            empty_rb_busy: false,
+            last_cleanup_paths: Vec::new(),
             nav,
             ov_sub,
             drill_mode: DrillMode::Folders,
@@ -1231,6 +1237,18 @@ impl App {
         }
     }
 
+    fn block_if_dry_run(&mut self) -> bool {
+        if self.app_cfg.dry_run {
+            self.toast(
+                i18n::tr(&self.lang, "演练模式已开启：仅预览，未实际修改磁盘", "Dry-Run active: preview only, nothing changed on disk"),
+                false,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     fn redraw(&mut self) {
         self.drain_bg();
         let now = Instant::now();
@@ -1438,7 +1456,14 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if event.logical_key == Key::Named(NamedKey::Enter) && self.input.focused.is_none() && self.modal.is_some() {
-                    self.handle_action(HitAction::ConfirmModal, event_loop);
+                    if self.modal.as_ref().is_some_and(|m| m.is_danger) {
+                        self.toast(
+                            i18n::tr(&self.lang, "为防误触，高危操作请用鼠标点击确认按钮", "For safety, click the button to confirm destructive actions"),
+                            true,
+                        );
+                    } else {
+                        self.handle_action(HitAction::ConfirmModal, event_loop);
+                    }
                     self.request_redraw_once();
                     return;
                 }

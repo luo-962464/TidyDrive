@@ -196,6 +196,12 @@ pub fn quarantine_path(
     if native_cleanup::is_reparse_point_path(src) {
         return Err("软连接 / Junction 不可隔离，请到搬家页管理".into());
     }
+    if native_cleanup::is_game_or_program_asset_blocked(src) {
+        return Err("命中游戏/已安装软件资产保护，禁止移入暂存箱".into());
+    }
+    if src.is_dir() && native_cleanup::contains_nested_reparse_point(src) {
+        return Err("目录内部包含软连接 / Junction，已阻断隔离以防误伤目标盘".into());
+    }
     if native_cleanup::is_cloud_placeholder(src) {
         return Err("OneDrive/云盘按需占位符不可隔离".into());
     }
@@ -234,7 +240,10 @@ pub fn quarantine_path(
         "id={}\norig={}\nbytes={}\ncreated={}\nexpires={}\nreason={}\n",
         item.id, item.orig_path, item.bytes, item.created_ts, item.expires_ts, item.reason
     );
-    let _ = atomic_io::write_text_atomic(&slot_dir.join("meta.txt"), &meta_txt);
+    if let Err(e) = atomic_io::write_text_atomic(&slot_dir.join("meta.txt"), &meta_txt) {
+        let _ = fs::remove_dir_all(&slot_dir);
+        return Err(format!("写入隔离元数据失败（可能磁盘空间不足）: {e}"));
+    }
 
     if let Err(e) = atomic_io::rename_path_with_retry(src, &payload, 5) {
         let _ = fs::remove_dir_all(&slot_dir);
@@ -409,5 +418,11 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_file(fp);
+    }
+
+    #[test]
+    fn quarantine_blocks_game_and_program_assets() {
+        let fake_game = PathBuf::from(r"C:\SteamLibrary\steamapps\common\DemoGame");
+        assert!(native_cleanup::is_game_or_program_asset_blocked(&fake_game));
     }
 }

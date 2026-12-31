@@ -491,17 +491,19 @@ impl App {
                 if items.is_empty() {
                     self.toast("请先勾选要移入回收站的子项", true);
                 } else {
+                    let names: Vec<&str> = items.iter().take(3).map(|it| Path::new(&it.path).file_name().and_then(|s| s.to_str()).unwrap_or(&it.path)).collect();
+                    let big = bytes >= 25 * 1024 * 1024 * 1024 || items.len() >= 30;
                     self.modal = Some(PendingModal {
-                        title: "确认把勾选子项移入回收站".into(),
+                        title: if big { "⚠ 超大批量 · 确认把勾选子项移入回收站".into() } else { "确认把勾选子项移入回收站".into() },
                         line1: format!("共选 {} 个内部子项（预计 {}），强制经由回收站随时可还原。", items.len(), engine::fmt_bytes(bytes)),
-                        line2: "仅清理勾选条目，不触碰同级其它文件或正在占用的进程文件。".into(),
+                        line2: format!("样本：{} · 高危确认需鼠标点击。", names.join("、")),
                         confirm_label: "确认移入回收站".into(),
                         is_danger: true,
                         kind: ModalKind::Recycle { items, tag: "caches" },
                     });
                 }
             }
-            HitAction::DismissCleanupReport => { self.cleanup_report = None; self.cleanup_report_detail = None; self.cleanup_c_before_after = None; self.cleanup_blocking_apps.clear(); }
+            HitAction::DismissCleanupReport => { self.cleanup_report = None; self.cleanup_report_detail = None; self.cleanup_c_before_after = None; self.cleanup_blocking_apps.clear(); self.last_cleanup_paths.clear(); }
             HitAction::ExcludePathQuick(p) => {
                 if !self.exclusions.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
                     self.exclusions.push(p.clone());
@@ -538,10 +540,12 @@ impl App {
                 let picked: Vec<_> = self.caches.iter().filter(|c| c.selected).collect();
                 let bytes: u64 = picked.iter().map(|c| c.size_bytes).sum();
                 if !picked.is_empty() {
+                    let sample = picked.iter().take(3).map(|c| c.name.as_str()).collect::<Vec<_>>().join("、");
+                    let big = bytes >= 25 * 1024 * 1024 * 1024 || picked.len() >= 30;
                     self.modal = Some(PendingModal {
-                        title: "确认移入 Windows 回收站".into(),
+                        title: if big { "⚠ 超大批量 · 确认移入回收站".into() } else { "确认移入 Windows 回收站".into() },
                         line1: format!("即将清理 {} 个勾选项（预计 {}）。", picked.len(), engine::fmt_bytes(bytes)),
-                        line2: "所有合法操作强制经由回收站，随时可还原；占用中文件自动跳过。".into(),
+                        line2: format!("含：{sample} · 强制走回收站（需鼠标点击确认）。"),
                         confirm_label: "确认移入回收站".into(),
                         is_danger: true,
                         kind: ModalKind::Recycle {
@@ -557,10 +561,12 @@ impl App {
                 let picked: Vec<_> = self.orphans.iter().filter(|c| c.selected).collect();
                 let bytes: u64 = picked.iter().map(|c| c.size_bytes).sum();
                 if !picked.is_empty() {
+                    let sample = picked.iter().take(3).map(|c| c.name.as_str()).collect::<Vec<_>>().join("、");
+                    let big = bytes >= 25 * 1024 * 1024 * 1024 || picked.len() >= 30;
                     self.modal = Some(PendingModal {
-                        title: "确认将疑似卸载残留移入回收站".into(),
+                        title: if big { "⚠ 超大批量 · 确认清理疑似残留".into() } else { "确认将疑似卸载残留移入回收站".into() },
                         line1: format!("共选 {} 个残留目录（预计 {}），均先送入回收站可随时还原。", picked.len(), engine::fmt_bytes(bytes)),
-                        line2: "注意核对是否为绿色免安装软件配置后再放行。".into(),
+                        line2: format!("含：{sample} · 请核对是否为绿色免安装配置（需鼠标点击确认）。"),
                         confirm_label: "确认移入回收站".into(),
                         is_danger: true,
                         kind: ModalKind::Recycle {
@@ -638,10 +644,17 @@ impl App {
                 }
             }
             HitAction::AskRecycleSingle { path, action, label, tag } => {
+                let blocks = everyday_helpers::find_blocking_apps_friendly(&path);
+                let line2 = if blocks.is_empty() {
+                    path.clone()
+                } else {
+                    let names: Vec<&str> = blocks.iter().map(|(_, n)| *n).collect();
+                    format!("⚠ 检测到【{}】仍在运行，建议先退出再清理 · {path}", names.join(" / "))
+                };
                 self.modal = Some(PendingModal {
                     title: "确认移入回收站".into(),
-                    line1: format!("将把「{label}」安全移入 Windows 回收站："),
-                    line2: path.clone(),
+                    line1: format!("将把「{label}」安全移入 Windows 回收站（需鼠标点击确认）："),
+                    line2,
                     confirm_label: "确认移入回收站".into(),
                     is_danger: true,
                     kind: ModalKind::Recycle { items: vec![native_cleanup::CleanupItem { path, action }], tag },
@@ -881,7 +894,9 @@ impl App {
                                 self.toast(i18n::tr(&self.lang, "请输入有效的原位路径", "Enter a valid source path"), true);
                             }
                         }
-                        ModalKind::Archive(dir) => match extras::execute_smart_archive_selected_filtered(&dir, &self.exclusions, self.archive_min_age_days, &self.archive_excluded, self.archive_cat_filter) {
+                        ModalKind::Archive(dir) => {
+                            if self.block_if_readonly() || self.block_if_dry_run() { return; }
+                            match extras::execute_smart_archive_selected_filtered(&dir, &self.exclusions, self.archive_min_age_days, &self.archive_excluded, self.archive_cat_filter) {
                             Ok((n, b, sk)) => {
                                 self.ledger_entries = extras::load_ledger(40);
                                 self.archive_excluded.clear();
@@ -894,6 +909,7 @@ impl App {
                                 self.toast(msg, sk > 0 && n == 0);
                             }
                             Err(e) => self.toast(e, true),
+                        }
                         },
                         ModalKind::BentoStudio => self.handle_action(HitAction::ExportBentoCard, event_loop),
                         ModalKind::AiQuick => self.handle_action(HitAction::JumpAiFullPage, event_loop),
@@ -1304,11 +1320,16 @@ impl App {
                     self.toast(i18n::tr(&self.lang, "篮子里没有可通过安全检查的项目", "No safe items left in Basket"), true);
                     self.basket.clear();
                 } else {
-                    let sample = self.basket.iter().take(2).map(|b| b.name.as_str()).collect::<Vec<_>>().join("、");
+                    let sample = self.basket.iter().take(3).map(|b| b.name.as_str()).collect::<Vec<_>>().join("、");
+                    let big = est >= 25 * 1024 * 1024 * 1024 || items.len() >= 30;
                     self.modal = Some(PendingModal {
-                        title: i18n::tr(&self.lang, "确认将篮子里全部项目移入回收站", "Move All Basket Items to Recycle Bin").into(),
+                        title: if big {
+                            i18n::tr(&self.lang, "⚠ 超大批量 · 确认将篮子全部移入回收站", "⚠ Large Batch · Recycle All Basket Items").into()
+                        } else {
+                            i18n::tr(&self.lang, "确认将篮子里全部项目移入回收站", "Move All Basket Items to Recycle Bin").into()
+                        },
                         line1: format!("{} {} {} ({})", i18n::tr(&self.lang, "共", "Total"), items.len(), i18n::tr(&self.lang, "项，预计释放", "items, est."), engine::fmt_bytes(est)),
-                        line2: format!("{sample} · {}", i18n::tr(&self.lang, "仅移入 Windows 回收站，随时可恢复；受保护目录会自动跳过。", "Recycle Bin first (restorable); protected dirs are auto-skipped.")),
+                        line2: format!("{sample} · {}", i18n::tr(&self.lang, "仅移入回收站（高危确认需鼠标点击）。", "Recycle Bin first (click button to confirm).")),
                         confirm_label: i18n::tr(&self.lang, "全部回收", "Recycle All").into(),
                         is_danger: true,
                         kind: ModalKind::Recycle { items, tag: "basket" },
@@ -1385,6 +1406,34 @@ impl App {
                     Err(e) => self.toast(e, true),
                 }
             }
+            HitAction::ShowLastCleanupDetails => {
+                let mut md = String::from("# 本次清理明细（点击任意行可复制路径）\n\n");
+                if self.last_cleanup_paths.is_empty() {
+                    md.push_str("暂无成功移入回收站的路径记录。\n");
+                } else {
+                    for p in &self.last_cleanup_paths {
+                        md.push_str(&format!("- {p}\n"));
+                    }
+                }
+                if let Some((_, _, ref skips, _, _)) = self.cleanup_report_detail {
+                    if !skips.is_empty() {
+                        md.push_str("\n## 跳过项\n");
+                        for (p, r) in skips.iter().take(40) {
+                            md.push_str(&format!("- {p} ({r})\n"));
+                        }
+                    }
+                }
+                self.report_preview_md = md;
+                self.report_scroll = 0;
+                self.modal = Some(PendingModal {
+                    title: i18n::tr(&self.lang, "本次移入回收站明细", "Last Cleanup Details").into(),
+                    line1: i18n::tr(&self.lang, "可直接复制路径去 Windows 回收站定位恢复。", "Click any line to copy path for quick restore.").into(),
+                    line2: String::new(),
+                    confirm_label: i18n::tr(&self.lang, "关闭", "Close").into(),
+                    is_danger: false,
+                    kind: ModalKind::ReportPreview,
+                });
+            }
             HitAction::PreviewWinappRules => {
                 let mut md = String::new();
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -1434,7 +1483,7 @@ impl App {
             HitAction::ScanHeuristic => self.spawn_heuristic(),
             HitAction::SetHeuristicFilter(f) => { self.heur_filter = f; self.reset_scroll(0.0); }
             HitAction::QuarantineNow { path, reason } => {
-                if self.block_if_readonly() { return; }
+                if self.block_if_readonly() || self.block_if_dry_run() { return; }
                 match quarantine::quarantine_path(&path, &reason, &self.exclusions, quarantine::DEFAULT_TTL_DAYS) {
                     Ok(it) => {
                         self.vault_items = quarantine::load_active_quarantine();
@@ -1535,7 +1584,9 @@ impl App {
                 self.vault_items = quarantine::load_active_quarantine();
                 self.toast(format!("暂存箱共有 {} 项", self.vault_items.len()), false);
             }
-            HitAction::RestoreVault(id) => match quarantine::restore_quarantine_item(&id) {
+            HitAction::RestoreVault(id) => {
+                if self.block_if_readonly() || self.block_if_dry_run() { return; }
+                match quarantine::restore_quarantine_item(&id) {
                 Ok(orig) => {
                     self.vault_items = quarantine::load_active_quarantine();
                     self.ledger_entries = extras::load_ledger(40);
@@ -1543,16 +1594,21 @@ impl App {
                     self.toast(format!("已 1 秒无损恢复至：{orig}"), false);
                 }
                 Err(e) => self.toast(e, true),
-            },
-            HitAction::PurgeVault(id) => match quarantine::purge_quarantine_item(&id) {
+            }
+            }
+            HitAction::PurgeVault(id) => {
+                if self.block_if_readonly() || self.block_if_dry_run() { return; }
+                match quarantine::purge_quarantine_item(&id) {
                 Ok(b) => {
                     self.vault_items = quarantine::load_active_quarantine();
                     self.ledger_entries = extras::load_ledger(40);
                     self.toast(format!("已彻底释放物理空间 {}", engine::fmt_bytes(b)), false);
                 }
                 Err(e) => self.toast(e, true),
-            },
+            }
+            }
             HitAction::PurgeExpiredVault => {
+                if self.block_if_readonly() || self.block_if_dry_run() { return; }
                 let (cnt, b) = quarantine::purge_expired_quarantine();
                 self.vault_items = quarantine::load_active_quarantine();
                 self.ledger_entries = extras::load_ledger(40);

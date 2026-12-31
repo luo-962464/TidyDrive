@@ -554,7 +554,14 @@ impl App {
         let src = self.mig_custom_src.clone();
         let dst = self.mig_custom_dst.clone();
         let active_drv = self.active_drive.clone();
+        let wk_on = self.app_cfg.weekly_reminder;
+        let wk_gb = self.app_cfg.low_space_gb;
         thread::spawn(move || {
+            if wk_on {
+                if let Ok(exe) = std::env::current_exe() {
+                    everyday_helpers::refresh_weekly_script_if_enabled(true, wk_gb, &exe);
+                }
+            }
             let mut arena = arena_index::ArenaTree::snapshot_path()
                 .and_then(|p| arena_index::ArenaTree::load_bin(&p).ok());
             // Layer 3: wire live USN Journal delta sync into ArenaTree when elevated!
@@ -767,6 +774,7 @@ impl App {
 
     pub(crate) fn spawn_cleanup(&mut self, items: Vec<native_cleanup::CleanupItem>, tag: &'static str) {
         if self.block_if_readonly() { return; }
+        self.cleanup_busy = true;
         let excl = self.exclusions.clone();
         let app_roots = self.installed_app_roots.clone();
         let dry = self.app_cfg.dry_run;
@@ -786,8 +794,11 @@ impl App {
                     gated.push(it);
                 }
             }
+            let attempted_paths: Vec<String> = gated.iter().take(60).map(|i| i.path.clone()).collect();
             let mut out = native_cleanup::execute_cleanup_items_with_exclusions(&gated, &excl, dry);
             out.skipped.extend(blocked);
+            let skip_low: std::collections::HashSet<String> = out.skipped.iter().map(|(p, _)| p.to_lowercase()).collect();
+            let cleaned_paths: Vec<String> = attempted_paths.into_iter().filter(|p| !skip_low.contains(&p.to_lowercase())).collect();
             let c_free_after = win_native::get_volume_stats("C:").map(|v| v.free_bytes).unwrap_or(c_free_before);
             let _ = tx.send(BgMsg::CleanupDone {
                 moved: out.moved_count,
@@ -798,18 +809,20 @@ impl App {
                 tag,
                 c_free_before,
                 c_free_after,
+                cleaned_paths,
             });
         });
     }
 
     pub(crate) fn spawn_empty_rb(&mut self, drive: Option<String>) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
+        self.empty_rb_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || { let _ = tx.send(BgMsg::EmptyRbDone(native_cleanup::empty_recycle_bin_for(drive.as_deref()))); });
     }
 
     pub(crate) fn spawn_cleanup_mig_backup(&mut self, id: String, label: String) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -819,7 +832,7 @@ impl App {
     }
 
     pub(crate) fn spawn_rollback_mig(&mut self, id: String) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -828,7 +841,7 @@ impl App {
     }
 
     pub(crate) fn spawn_migrate(&mut self, src: String, dst: String) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -838,7 +851,7 @@ impl App {
     }
 
     pub(crate) fn spawn_restore(&mut self, src: String) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.mig_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -848,21 +861,21 @@ impl App {
     }
 
     pub(crate) fn spawn_unmount_junction(&mut self, path: String) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.junctions_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || { let _ = tx.send(BgMsg::UnmountDone(migrator::unmount_broken_junction(&path))); });
     }
 
     pub(crate) fn spawn_repair_junction(&mut self, src: String, dst: String, policy: &'static str) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.junctions_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || { let _ = tx.send(BgMsg::RepairDone(migrator::repair_junction_merge_mode(&src, &dst, policy))); });
     }
 
     pub(crate) fn spawn_relink_keep(&mut self, src: String, dst: String) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.junctions_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || { let _ = tx.send(BgMsg::RelinkDone(migrator::relink_keep_target(&src, &dst))); });
@@ -882,14 +895,14 @@ impl App {
     }
 
     pub(crate) fn spawn_hardlink(&mut self, keep: String, dup: String) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.dup_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || { let _ = tx.send(BgMsg::HardlinkDone(extras::merge_duplicate_hardlink(&keep, &dup))); });
     }
 
     pub(crate) fn spawn_batch_hardlink(&mut self, pairs: Vec<(String, String)>) {
-        if self.block_if_readonly() { return; }
+        if self.block_if_readonly() || self.block_if_dry_run() { return; }
         self.dup_busy = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -997,6 +1010,7 @@ impl App {
             || self.dup_busy || self.search_busy || self.index_busy || self.exp_tree_busy
             || self.hot_cold_busy || self.mig_busy || self.junctions_busy || self.mig_backups_busy || self.ai_busy
             || self.heur_busy || self.judge_busy || self.sim_busy || self.hygiene_busy || self.domestic_busy
+            || self.cleanup_busy || self.empty_rb_busy
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -1311,17 +1325,20 @@ impl App {
                     self.ledger_entries = extras::load_ledger(40);
                     self.spawn_dups();
                 }
-                BgMsg::EmptyRbDone(res) => match res {
-                    Ok(()) => {
-                        self.refresh_recycle_bin_now();
-                        self.toast(i18n::tr(&self.lang, "Windows 回收站已安全清空", "Windows Recycle Bin emptied"), false);
-                        self.spawn_overview_refresh();
+                BgMsg::EmptyRbDone(res) => {
+                    self.empty_rb_busy = false;
+                    match res {
+                        Ok(()) => {
+                            self.refresh_recycle_bin_now();
+                            self.toast(i18n::tr(&self.lang, "Windows 回收站已安全清空", "Windows Recycle Bin emptied"), false);
+                            self.spawn_overview_refresh();
+                        }
+                        Err(e) => {
+                            self.refresh_recycle_bin_now();
+                            self.toast(e, true);
+                        }
                     }
-                    Err(e) => {
-                        self.refresh_recycle_bin_now();
-                        self.toast(e, true);
-                    }
-                },
+                }
                 BgMsg::Heuristic(stats) => {
                     let n = stats.findings.len();
                     let gb = stats.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -1617,7 +1634,9 @@ impl App {
                         _ => {}
                     }
                 }
-                BgMsg::CleanupDone { moved, bytes, skipped, vol_deltas, verified, tag, c_free_before, c_free_after } => {
+                BgMsg::CleanupDone { moved, bytes, skipped, vol_deltas, verified, tag, c_free_before, c_free_after, cleaned_paths } => {
+                    self.cleanup_busy = false;
+                    self.last_cleanup_paths = cleaned_paths;
                     self.cleanup_report = Some((moved, bytes, skipped.len()));
                     self.cleanup_report_detail = Some((moved, bytes, skipped.clone(), vol_deltas, verified));
                     self.cleanup_c_before_after = if c_free_before > 0 { Some((c_free_before, c_free_after)) } else { None };

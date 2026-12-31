@@ -75,7 +75,9 @@ impl App {
             } else {
                 String::new()
             };
-            sc.text(false, fit_single_line(&format!("✅ {mv} {} ({}){ba_s} · {ver_s}", i18n::tr(l, "项已处理", "processed"), engine::fmt_bytes(bytes)), (mw - 386.0).max(160.0), 11.8, false), br[0] + 16.0, br[1] + 10.0, (mw - 386.0).max(160.0), 11.8, true, sc.t.green_u, false);
+            let has_detail = !self.last_cleanup_paths.is_empty() || !skips.is_empty();
+            let extra_reserve = if has_detail { 460.0 } else { 386.0 };
+            sc.text(false, fit_single_line(&format!("✅ {mv} {} ({}){ba_s} · {ver_s}", i18n::tr(l, "项已处理", "processed"), engine::fmt_bytes(bytes)), (mw - extra_reserve).max(120.0), 11.8, false), br[0] + 16.0, br[1] + 10.0, (mw - extra_reserve).max(120.0), 11.8, true, sc.t.green_u, false);
             if has_blocks {
                 let names: Vec<&str> = self.cleanup_blocking_apps.iter().map(|(_, n)| *n).collect();
                 let exes: Vec<String> = self.cleanup_blocking_apps.iter().map(|(e, _)| e.clone()).collect();
@@ -88,7 +90,7 @@ impl App {
             }
             sc.btn(false, [br[0] + br[2] - 48.0, br[1] + 7.0, 36.0, 28.0], i18n::tr(l, "关", "X"), 0, false, HitAction::DismissCleanupReport);
             sc.btn(false, [br[0] + br[2] - 170.0, br[1] + 7.0, 116.0, 28.0], i18n::tr(l, "删错了？点我找回", "Undo in Bin"), 0, false, HitAction::OpenRecycleBin);
-            if !self.is_elevated && !skips.is_empty() {
+            let left_btn_x = if !self.is_elevated && !skips.is_empty() {
                 sc.btn(false, [br[0] + br[2] - 274.0, br[1] + 7.0, 98.0, 28.0], i18n::tr(l, "管理员重试", "Retry Admin"), 1, false, HitAction::AskConfirm {
                     title: i18n::tr(l, "以管理员权限重启", "Relaunch as Administrator").into(),
                     line1: i18n::tr(l, "将弹出系统确认框，允许后可清理需要更高权限的缓存。", "Triggers Windows UAC for elevated cleanup and fast reads.").into(),
@@ -97,8 +99,13 @@ impl App {
                     danger: false,
                     action: Box::new(HitAction::RelaunchAdminMft),
                 });
+                br[0] + br[2] - 280.0
             } else {
                 sc.btn(false, [br[0] + br[2] - 268.0, br[1] + 7.0, 92.0, 28.0], i18n::tr(l, "分享战绩", "Share Card"), 1, false, HitAction::OpenBentoStudio);
+                br[0] + br[2] - 274.0
+            };
+            if has_detail {
+                sc.btn(false, [left_btn_x - 68.0, br[1] + 7.0, 68.0, 28.0], i18n::tr(l, "本次明细", "Details"), 0, false, HitAction::ShowLastCleanupDetails);
             }
             256.0 + bh
         } else {

@@ -506,6 +506,18 @@ fn extract_lnk_drive_target(bytes: &[u8]) -> Option<String> {
     None
 }
 
+pub fn is_shortcut_target_genuinely_broken(target: &str) -> bool {
+    if target.len() < 6 || !target.as_bytes()[0].is_ascii_alphabetic() || target.as_bytes()[1] != b':' {
+        return false;
+    }
+    let drv_root = format!("{}\\", &target[..2]);
+    // Unmounted USB / external / mapped network drive: never false-positive as broken!
+    if !Path::new(&drv_root).exists() {
+        return false;
+    }
+    !Path::new(target).exists()
+}
+
 pub fn scan_broken_shortcuts_safe(root: &Path, limit: usize) -> Vec<HygieneItem> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(root) else { return out; };
@@ -518,8 +530,7 @@ pub fn scan_broken_shortcuts_safe(root: &Path, limit: usize) -> Vec<HygieneItem>
         }
         if let Ok(bytes) = fs::read(&p) {
             if let Some(target) = extract_lnk_drive_target(&bytes) {
-                let tp = Path::new(&target);
-                if target.len() >= 6 && !tp.exists() && native_cleanup::is_safe_to_recycle(&p) {
+                if is_shortcut_target_genuinely_broken(&target) && native_cleanup::is_safe_to_recycle(&p) {
                     out.push(HygieneItem {
                         kind: "broken_lnk",
                         name: p.file_name().and_then(|s| s.to_str()).unwrap_or("shortcut.lnk").to_string(),
@@ -602,5 +613,11 @@ mod tests {
         assert!(found.iter().any(|h| h.name == "empty_one"));
         assert!(!found.iter().any(|h| h.name == "non_empty"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn broken_lnk_skips_unmounted_drive_letter() {
+        assert!(!is_shortcut_target_genuinely_broken(r"Q:\MissingUSB\Tool.exe"));
+        assert!(!is_shortcut_target_genuinely_broken(r"C:\"));
     }
 }

@@ -302,6 +302,18 @@ if ($free -lt {threshold_gb}) {{\r\n\
     )
 }
 
+pub fn refresh_weekly_script_if_enabled(enabled: bool, threshold_gb: u64, exe_path: &Path) {
+    if !enabled {
+        return;
+    }
+    if let Some(sp) = weekly_reminder_script_path() {
+        if sp.is_file() {
+            let body = build_weekly_check_script(threshold_gb.clamp(5, 200), exe_path);
+            let _ = fs::write(&sp, body);
+        }
+    }
+}
+
 pub fn set_weekly_low_space_task(enabled: bool, threshold_gb: u64, exe_path: &Path) -> Result<String, String> {
     if !enabled {
         let _ = Command::new("schtasks")

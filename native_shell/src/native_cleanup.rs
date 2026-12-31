@@ -1234,6 +1234,16 @@ fn check_recycle_policy_capacity(raw: &str, est_bytes: u64) -> Result<(), String
                         pol.max_capacity_mb
                     ));
                 }
+                if let Some(cur) = win_native::query_recycle_bin(Some(&drv)) {
+                    if cur.bytes.saturating_add(est_bytes) > cap_bytes {
+                        let used_mb = cur.bytes / (1024 * 1024);
+                        let add_mb = est_bytes / (1024 * 1024);
+                        return Err(format!(
+                            "{drv} 盘回收站已占 {used_mb} MB + 本次 {add_mb} MB 超出上限 {} MB（可能挤掉旧回收站项目），请先核对或清理回收站",
+                            pol.max_capacity_mb
+                        ));
+                    }
+                }
             }
         }
     }
