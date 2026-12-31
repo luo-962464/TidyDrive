@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -20,7 +20,7 @@
     (function () {
       try {
         var saved = localStorage.getItem('tidydrive_theme');
-        var dark = saved ? saved === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var dark = saved ? saved === 'dark' : true;
         document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
       } catch (e) {}
     })();
@@ -69,8 +69,8 @@
       <div class="nav-right">
         <div class="theme-toggle" role="group" aria-label="切换浅色或深色主题">
           <span class="theme-thumb" aria-hidden="true"></span>
-          <button type="button" data-set-theme="light" aria-pressed="true">浅色</button>
-          <button type="button" data-set-theme="dark" aria-pressed="false">深色</button>
+          <button type="button" data-set-theme="light" aria-pressed="false">浅色</button>
+          <button type="button" data-set-theme="dark" aria-pressed="true">深色</button>
         </div>
         <a id="nav-download" class="btn btn-primary btn-sm" href="https://cnb.cool/luo-962464/TidyDrive/-/releases/download/v2.3.1/TidyDrive-Glass-win64.exe">下载</a>
         <button type="button" id="menu-btn" class="menu-btn" aria-expanded="false" aria-controls="mobile-nav" aria-label="打开导航菜单">
@@ -262,7 +262,7 @@
               </ul>
             </div>
             <div class="feature-media">
-              <img class="theme-shot" data-light="./assets/crop-overview-light.webp" data-dark="./assets/crop-overview-dark.webp" src="./assets/crop-overview-light.webp" alt="C 盘占用分析与一键体检清理按钮" width="1209" height="272" loading="lazy">
+              <img class="theme-shot" data-light="./assets/crop-overview-light.webp" data-dark="./assets/crop-overview-dark.webp" src="./assets/crop-overview-dark.webp" alt="C 盘占用分析与一键体检清理按钮" width="1209" height="272" loading="lazy">
             </div>
           </div>
 
@@ -277,7 +277,7 @@
               </ul>
             </div>
             <div class="feature-media">
-              <img class="theme-shot" data-light="./assets/crop-list-light.webp" data-dark="./assets/crop-list-dark.webp" src="./assets/crop-list-light.webp" alt="受保护系统目录列表与打开识别按钮" width="1209" height="462" loading="lazy">
+              <img class="theme-shot" data-light="./assets/crop-list-light.webp" data-dark="./assets/crop-list-dark.webp" src="./assets/crop-list-dark.webp" alt="受保护系统目录列表与打开识别按钮" width="1209" height="462" loading="lazy">
             </div>
           </div>
 
@@ -292,8 +292,8 @@
               </ul>
             </div>
             <div class="feature-media sidebar-stage">
-              <img class="theme-shot" data-light="./assets/crop-sidebar-nav-light.webp" data-dark="./assets/crop-sidebar-nav-dark.webp" src="./assets/crop-sidebar-nav-light.webp" alt="侧栏模块导航（概览、瘦身、整理、搬家）" width="298" height="425" loading="lazy">
-              <img class="theme-shot" data-light="./assets/crop-sidebar-drives-light.webp" data-dark="./assets/crop-sidebar-drives-dark.webp" src="./assets/crop-sidebar-drives-light.webp" alt="多盘剩余空间条与浅深色外观切换" width="298" height="364" loading="lazy">
+              <img class="theme-shot" data-light="./assets/crop-sidebar-nav-light.webp" data-dark="./assets/crop-sidebar-nav-dark.webp" src="./assets/crop-sidebar-nav-dark.webp" alt="侧栏模块导航（概览、瘦身、整理、搬家）" width="298" height="425" loading="lazy">
+              <img class="theme-shot" data-light="./assets/crop-sidebar-drives-light.webp" data-dark="./assets/crop-sidebar-drives-dark.webp" src="./assets/crop-sidebar-drives-dark.webp" alt="多盘剩余空间条与浅深色外观切换" width="298" height="364" loading="lazy">
             </div>
           </div>
         </div>
@@ -653,7 +653,7 @@ cargo build --release
   <!-- Lightbox -->
   <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="截图放大预览">
     <button type="button" id="lightbox-close" class="lightbox-close">关闭 (Esc)</button>
-    <img id="lightbox-img" src="./assets/overview-light.webp" alt="放大预览">
+    <img id="lightbox-img" src="./assets/overview-dark.webp" alt="放大预览">
   </div>
 
   <!-- Theater Video Modal (lazy-loaded on click) -->

@@ -110,8 +110,8 @@
   const savedTheme = (() => {
     try { return localStorage.getItem('tidydrive_theme'); } catch { return null; }
   })();
-  // Default to clean crisp light mode unless the user explicitly toggled or prefers dark
-  const initialTheme = savedTheme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  // Default to flagship obsidian dark mode unless the user explicitly saved light
+  const initialTheme = savedTheme || 'dark';
   applyTheme(initialTheme, false);
 
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
